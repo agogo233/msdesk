@@ -1,0 +1,7 @@
+# @author kongweiguang
+# 与 code/nndesk 工具链 1.98.1 严格对齐（domain/protocol 声明 rust-version = 1.98），并自动拉取浏览器目标。
+[toolchain]
+channel = "1.98.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
