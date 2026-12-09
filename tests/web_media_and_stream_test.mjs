@@ -12,6 +12,10 @@ import {
   splitAnnexBNalus,
 } from "../web/media_codec.js";
 import { STREAM_CHUNK_BYTES, readFileIn64KiBChunks } from "../web/files.js";
+import { computeDiagProbeStats, sanitizeRelayUrlsForPage } from "../web/api.js";
+import { RemoteCursorRenderer } from "../web/cursor.js";
+import { waitDataChannelDrain } from "../web/webrtc_bulk.js";
+import { DC_KIND_AUDIO_DG, DC_KIND_VIDEO, WebRtcP2pUpgrade } from "../web/webrtc_p2p.js";
 
 test("splitAnnexBNalus 与 buildAvcConfig 解析 3/4 字节起始码并构造 avcC", () => {
   const sps = new Uint8Array([0x67, 0x64, 0x00, 0x2a, 0xac, 0xd9]);
@@ -108,4 +112,159 @@ test("readFileIn64KiBChunks 严格按 64 KiB 稳定分片且支持断点续传�
     resumedBytes += data.byteLength;
   }
   assert.equal(resumedBytes, total - STREAM_CHUNK_BYTES);
+});
+
+test("sanitizeRelayUrlsForPage 在 HTTPS 页面剔除非环回明文中继并优先同源 /relay", () => {
+  const out = sanitizeRelayUrlsForPage(
+    [
+      "http://desk.example.com:3340",
+      "http://192.168.1.50:3340",
+      "http://127.0.0.1:3340",
+      "https://backup.example.com/relay",
+    ],
+    {
+      pageOrigin: "https://desk.example.com",
+      pageProtocol: "https:",
+      serverUrl: "https://desk.example.com",
+      customRelayUrl: "",
+    }
+  );
+  assert.equal(out[0], "https://desk.example.com/relay");
+  assert.ok(out.includes("https://backup.example.com/relay"));
+  assert.ok(out.every((u) => u.startsWith("https://")));
+
+  // 本机 http://localhost 调试页保留本地环回中继
+  const localOut = sanitizeRelayUrlsForPage(["http://127.0.0.1:3340"], {
+    pageOrigin: "http://localhost:8080",
+    pageProtocol: "http:",
+    serverUrl: "http://localhost:8080",
+    customRelayUrl: "",
+  });
+  assert.ok(localOut.includes("http://127.0.0.1:3340"));
+});
+
+test("computeDiagProbeStats 准确计算多包 RTT 抖动与独立上下行吞吐", () => {
+  const stats = computeDiagProbeStats({
+    rttSamplesMs: [20, 26, 22],
+    uplinkBytes: 128 * 1024,
+    uplinkElapsedUs: 40_000, // 扣除 20ms 基线 RTT -> 有效 20ms -> ~52.43 Mbps
+    downlinkBytes: 128 * 1024,
+    downlinkElapsedUs: 30_000, // 扣除 20ms 基线 RTT -> 有效 10ms -> ~104.86 Mbps
+  });
+  assert.equal(stats.rtt_min_ms, 20);
+  assert.equal(stats.rtt_max_ms, 26);
+  assert.equal(stats.rtt_avg_ms, 23);
+  assert.equal(stats.jitter_ms, 5); // (|26-20| + |22-26|) / 2 = 5
+  assert.ok(stats.downlink_mbps > stats.uplink_mbps * 1.8);
+});
+
+test("waitDataChannelDrain 严格遵守高水位背压，超时不盲放行且断连报错", async () => {
+  const listeners = new Map();
+  const fakeDc = {
+    readyState: "open",
+    bufferedAmount: 2 * 1024 * 1024,
+    bufferedAmountLowThreshold: 0,
+    addEventListener(name, fn) {
+      listeners.set(name, fn);
+    },
+    removeEventListener(name) {
+      listeners.delete(name);
+    },
+  };
+
+  let resolved = false;
+  const drainPromise = waitDataChannelDrain(fakeDc, 1024 * 1024, 256 * 1024).then(() => {
+    resolved = true;
+  });
+
+  // 即使超过 260ms，只要 bufferedAmount 仍高于高水位绝不可盲放行
+  await new Promise((r) => setTimeout(r, 270));
+  assert.equal(resolved, false);
+
+  fakeDc.bufferedAmount = 128 * 1024;
+  listeners.get("bufferedamountlow")?.();
+  await drainPromise;
+  assert.equal(resolved, true);
+
+  // 通道关闭时应立即抛错唤醒等待者
+  fakeDc.bufferedAmount = 2 * 1024 * 1024;
+  const closedPromise = waitDataChannelDrain(fakeDc, 1024 * 1024, 256 * 1024);
+  fakeDc.readyState = "closed";
+  listeners.get("close")?.();
+  await assert.rejects(closedPromise, /已断开/);
+});
+
+test("WebRtcP2pUpgrade 忽略已开通道时的迟到 soft_timeout 且音视频重组隔离不触发 IDR 风暴", async () => {
+  const signals = [];
+  const idrReqs = [];
+  const receivedVideos = [];
+  const receivedDatagrams = [];
+
+  const up = new WebRtcP2pUpgrade({
+    wasm: {
+      wasm_parse_video_header: (payload) => ({
+        frame_seq: 1,
+        capture_timestamp_us: 100,
+        display_id: payload[0],
+        codec: 0,
+        flags: payload[1],
+        encode_time_us: 500,
+        header_len: 2,
+        payload_len: payload.length - 2,
+      }),
+    },
+    getDisplays: () => [{ id: 0 }, { id: 1 }],
+    getActiveDisplayId: () => 1,
+    sendSignal: (kind, payload) => signals.push({ kind, payload }),
+    requestIdr: (dispId, reason) => idrReqs.push({ dispId, reason }),
+    onVideo: (pkt) => receivedVideos.push(pkt),
+    onDatagram: (dg) => receivedDatagrams.push(dg),
+  });
+
+  // 模拟三条通道均已打开且 P2P 活跃
+  up.pc = {};
+  up.dcCtrl = { readyState: "open" };
+  up.dcBulk = { readyState: "open" };
+  up.dcMedia = { readyState: "open" };
+  up.active = true;
+
+  // 迟到 soft_timeout 绝不可把已开启的 P2P 关成黑屏
+  await up.handleSignal({ kind: "FallbackRelay", payload: "soft_timeout" });
+  assert.equal(up.active, true);
+  assert.equal(signals[0]?.kind, "UpgradeReady");
+
+  // 音频重组器丢片绝不可触发视频 IDR 请求
+  up.audioReasm = {
+    push: () => ({ done: false, kind: DC_KIND_AUDIO_DG, dropped_delta: 2 }),
+    reset() {},
+  };
+  up.videoReasm = {
+    push: () => ({
+      done: true,
+      kind: DC_KIND_VIDEO,
+      dropped_delta: 1,
+      payload: new Uint8Array([1, 0x01, 0xaa, 0xbb]), // display 1, KEYFRAME=0x01
+    }),
+    reset() {},
+  };
+  const audioChunk = new Uint8Array(12);
+  audioChunk[0] = DC_KIND_AUDIO_DG;
+  up.handleMediaChunk({ data: audioChunk.buffer });
+  assert.equal(idrReqs.length, 0);
+
+  // 新关键帧到达触发旧残片淘汰（dropped_delta = 1）时直接解锁并交付，不误发 IDR
+  const videoChunk = new Uint8Array(12);
+  videoChunk[0] = DC_KIND_VIDEO;
+  up.handleMediaChunk({ data: videoChunk.buffer });
+  assert.equal(idrReqs.length, 0);
+  assert.equal(receivedVideos.length, 1);
+
+  // 硬回退信号应关闭 P2P 活跃态
+  await up.handleSignal({ kind: "FallbackRelay", payload: "ice_failed" });
+  assert.equal(up.active, false);
+
+  // 验证 CursorShape 不可见/空尺寸分支
+  const cursor = new RemoteCursorRenderer();
+  assert.equal(cursor.toCssCursor({ visible: false }), "none");
+  assert.equal(cursor.toCssCursor({ visible: true, width: 0, height: 0, rgba_pixels: [] }), "default");
 });

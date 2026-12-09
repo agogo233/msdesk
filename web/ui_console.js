@@ -19,6 +19,22 @@ const RECENT_KEY = "nndesk_web_recent_v1";
 const $ = (id) => document.getElementById(id);
 
 /**
+ * 异步操作期间禁用触发按钮并切换加载文案，杜绝连点重复提交。
+ */
+async function withButtonBusy(btn, busyText, fn) {
+  if (!btn || btn.disabled) return;
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = busyText;
+  try {
+    return await fn();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+/**
  * 切换主控制台视图（`assist` / `devices` / `account` / `settings`）。
  */
 export function switchConsoleView(view) {
@@ -213,15 +229,16 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
   }
   $("acc-server-url").value = state.settings.serverUrl || "";
 
-  $("btn-test-server").onclick = async () => {
-    try {
-      const res = await probeServerHealth($("set-server-url").value);
-      const relayOn = res.embedded_relay_enabled ?? res.relay_enabled;
-      $("set-server-probe").textContent = `连通正常（${res.rttMs} ms）· 内置中继：${relayOn ? "已启用" : "未启用"}`;
-    } catch (err) {
-      $("set-server-probe").textContent = `探测失败：${err.message}`;
-    }
-  };
+  $("btn-test-server").onclick = () =>
+    withButtonBusy($("btn-test-server"), "探测中...", async () => {
+      try {
+        const res = await probeServerHealth($("set-server-url").value);
+        const relayOn = res.embedded_relay_enabled ?? res.relay_enabled;
+        $("set-server-probe").textContent = `连通正常（${res.rttMs} ms）· 内置中继：${relayOn ? "已启用" : "未启用"}`;
+      } catch (err) {
+        $("set-server-probe").textContent = `探测失败：${err.message}`;
+      }
+    });
 
   $("assist-target").addEventListener("paste", () => {
     setTimeout(async () => {
@@ -234,7 +251,9 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
     }, 0);
   });
   $("btn-assist-connect").onclick = () =>
-    startSession({ rawTarget: $("assist-target").value, credential: $("assist-cred").value });
+    withButtonBusy($("btn-assist-connect"), "连接中...", () =>
+      startSession({ rawTarget: $("assist-target").value, credential: $("assist-cred").value })
+    );
   $("btn-copy-local-ep").onclick = async () => {
     const wasm = await ensureWasmLoaded();
     const id = wasm.get_or_create_browser_identity();
@@ -249,25 +268,28 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
     $("btn-acc-submit").textContent = state.registerMode ? "注册并登录" : "登录";
     $("btn-acc-toggle-mode").textContent = state.registerMode ? "已有账号？去登录" : "切换为注册新账号";
   };
-  $("btn-acc-submit").onclick = async () => {
-    const server = $("acc-server-url").value.trim() || window.location.origin;
-    state.settings = saveServerSettings({ serverUrl: server });
-    $("set-server-url").value = server;
-    try {
-      if (state.registerMode) {
-        await registerAccount(server, $("acc-username").value, $("acc-password").value, $("acc-invite").value);
-      } else {
-        await loginAccount(server, $("acc-username").value, $("acc-password").value);
+  $("btn-acc-submit").onclick = () =>
+    withButtonBusy($("btn-acc-submit"), state.registerMode ? "注册中..." : "登录中...", async () => {
+      const server = $("acc-server-url").value.trim() || window.location.origin;
+      state.settings = saveServerSettings({ serverUrl: server });
+      $("set-server-url").value = server;
+      try {
+        if (state.registerMode) {
+          await registerAccount(server, $("acc-username").value, $("acc-password").value, $("acc-invite").value);
+        } else {
+          await loginAccount(server, $("acc-username").value, $("acc-password").value);
+        }
+        state.auth = loadAuthSession();
+        await syncAccountAndDevices(state, showToast, false);
+        switchConsoleView("devices");
+      } catch (err) {
+        showToast(err.message, 3500);
       }
-      state.auth = loadAuthSession();
-      await syncAccountAndDevices(state, showToast, false);
-      switchConsoleView("devices");
-    } catch (err) {
-      showToast(err.message, 3500);
-    }
-  };
-  $("btn-acc-sync-now").onclick = () => syncAccountAndDevices(state, showToast, false);
-  $("btn-sync-devices").onclick = () => syncAccountAndDevices(state, showToast, false);
+    });
+  $("btn-acc-sync-now").onclick = () =>
+    withButtonBusy($("btn-acc-sync-now"), "同步中...", () => syncAccountAndDevices(state, showToast, false));
+  $("btn-sync-devices").onclick = () =>
+    withButtonBusy($("btn-sync-devices"), "同步中...", () => syncAccountAndDevices(state, showToast, false));
   $("btn-acc-logout").onclick = async () => {
     await logoutAccount(state.auth?.serverUrl, state.auth?.token);
     state.auth = null;

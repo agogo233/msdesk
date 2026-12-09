@@ -4,17 +4,20 @@
 
 import { WebRtcP2pUpgrade } from "./webrtc_p2p.js";
 
+// 由 build.ps1 / build.sh 按产物内容哈希注入，确保 JS 胶水与 .wasm 原子成对加载，零版本失配
+const WASM_BUILD_ID = "__NNDESK_BUILD_ID__";
 let wasmModulePromise = null;
 
 /**
- * 按需懒加载 WASM 模块（由 Service Worker 缓存二进制），避免未连接时拖慢首屏加载。
+ * 按需懒加载 WASM 模块（带构建哈希查询串与 SW 原子绑定），避免发版升级后胶水与二进制错配。
  */
 export async function ensureWasmLoaded() {
   if (!wasmModulePromise) {
     wasmModulePromise = (async () => {
-      const mod = await import("./pkg/nndesk_web.js");
+      const suffix = WASM_BUILD_ID && !WASM_BUILD_ID.startsWith("__") ? `?v=${WASM_BUILD_ID}` : "";
+      const mod = await import(`./pkg/nndesk_web.js${suffix}`);
       await mod.default({
-        module_or_path: new URL("./pkg/nndesk_web_bg.wasm", import.meta.url),
+        module_or_path: new URL(`./pkg/nndesk_web_bg.wasm${suffix}`, import.meta.url),
       });
       return mod;
     })();
@@ -143,6 +146,7 @@ export class NnDeskHybridTransport {
       this.webrtc = new WebRtcP2pUpgrade({
         wasm: this.wasm,
         getDisplays: () => this.bootstrap?.displays || [{ id: 0 }],
+        getActiveDisplayId: () => this.callbacks.getActiveDisplayId?.() ?? this.bootstrap?.displays?.[0]?.id ?? 0,
         sendSignal: (k, p, mid, ml) => this.sendWebRtcSignal(k, p, mid, ml),
         requestIdr: (dispId, code) => this.requestIdrThrottled(dispId, code),
         onControl: (msg, raw) => this.handleIncomingControl(msg, raw, "webrtc"),
@@ -207,12 +211,34 @@ export class NnDeskHybridTransport {
   }
 
   /**
-   * 统一分发入站 Plane 0 控制消息（拦截 `WebRtcSignal` 交给 P2P 升级引擎）。
+   * 统一分发入站 Plane 0 控制消息：拦截 `WebRtcSignal` 与 `Ping`（沿原路立即回传 `Pong` 供被控端测算 P2P RTT）。
    */
   handleIncomingControl(msgObj, _rawBytes, source) {
     if (this.closed || !msgObj || typeof msgObj !== "object") return;
     if (msgObj.WebRtcSignal) {
       this.webrtc?.handleSignal(msgObj.WebRtcSignal);
+      return;
+    }
+    if (msgObj.Ping && this.wasm) {
+      const rxUs = Math.round(performance.now() * 1000);
+      try {
+        const pongBytes = this.wasm.wasm_encode_pong(
+          msgObj.Ping.seq ?? 0,
+          msgObj.Ping.client_ts_us ?? 0,
+          rxUs
+        );
+        if (source === "webrtc" && this.webrtc?.trySendControl(pongBytes)) return;
+        this.iroh?.send_control_bytes(pongBytes);
+      } catch {}
+      return;
+    }
+    if (msgObj.Pong) {
+      const nowUs = Math.round(performance.now() * 1000);
+      const rtt = Math.max(1, Math.round((nowUs - (msgObj.Pong.client_ts_us || 0)) / 1000));
+      if (rtt < 10_000) {
+        this.rttMs = rtt;
+        this.emitTelemetry();
+      }
       return;
     }
     this.callbacks.onControlEvent?.(msgObj, source);

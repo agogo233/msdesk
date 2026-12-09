@@ -2,7 +2,9 @@
 //!
 //! @author kongweiguang
 
-use nndesk_domain::{DeviceOs, EndpointIdentity, LinkDiagReport, LinkPathMode, NatTopologyKind};
+use nndesk_domain::{
+    DeviceOs, EndpointIdentity, LinkDiagReport, LinkPathMode, LocalEnvStatus, NatTopologyKind,
+};
 use nndesk_protocol::{
     AuthMethod, BulkChannelKind, BulkFrame, ControlMessage, DatagramPacket, FileTransferFrame,
     FrameFlags, KeyState, MobileViewportFitParams, ModifierFlags, ReliableInputEvent,
@@ -13,8 +15,9 @@ use nndesk_web::codec::{
     STREAMING_FILE_CHUNK_BYTES, StreamingBlake3, WebDcReassembler, decode_control_frame_tolerant,
     decode_webrtc_bulk_mux, default_browser_net_env, encode_control_message,
     encode_diag_probe_request, encode_file_chunk_bulk_frame, encode_file_complete_bulk_frame,
-    encode_file_offer_bulk_frame, encode_mouse_move_datagram, encode_webrtc_bulk_mux,
-    evaluate_web_diagnosis, parse_video_header, split_dc_chunks,
+    encode_file_offer_bulk_frame, encode_mouse_move_datagram, encode_pong_frame,
+    encode_webrtc_bulk_mux, evaluate_web_diagnosis, evaluate_web_local_diagnosis,
+    parse_video_header, split_dc_chunks,
 };
 use nndesk_web::keymap_hid::{build_key_event, dom_code_to_hid};
 use nndesk_web::session_auth::{TRUSTED_PEER_CREDENTIAL, WebConnectConfig};
@@ -131,6 +134,16 @@ fn control_extensions_and_tolerant_unknown_enum() {
     assert_eq!(probe_id, 77);
     assert_eq!(uplink_payload.len(), 4096);
     assert_eq!(echo_bytes, 2048);
+
+    let pong_framed = encode_pong_frame(99, 555_000, 556_200).expect("encode pong");
+    assert_eq!(
+        decode_control_frame_tolerant(&pong_framed).expect("decode pong"),
+        Some(ControlMessage::Pong {
+            seq: 99,
+            client_ts_us: 555_000,
+            host_rx_us: 556_200,
+        })
+    );
 
     let fit = MobileViewportFitParams {
         enabled: true,
@@ -338,4 +351,22 @@ fn keymap_and_diagnosis_bundle() {
     assert!(bundle.clash_rules.contains("desk.example.com"));
     assert!(bundle.clash_rules.contains("stun.miwifi.com"));
     assert!(!bundle.diagnosis.headline.is_empty());
+
+    // 验证单机预检真值（未建连浏览器绝不伪造“运营商大内网 / 被控端缺少公网 IPv6”）
+    let local_unprobed = evaluate_web_local_diagnosis(
+        &default_browser_net_env(),
+        false,
+        &["https://desk.example.com".to_owned()],
+    );
+    assert_eq!(local_unprobed.diagnosis.status, LocalEnvStatus::Unprobed);
+    assert!(
+        local_unprobed
+            .ai_prompt_chat
+            .contains("尚未连接远端被控设备")
+    );
+    assert!(
+        !local_unprobed
+            .ai_prompt_chat
+            .contains("被控端缺少公网 IPv6")
+    );
 }

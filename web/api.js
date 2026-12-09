@@ -71,6 +71,17 @@ export function normalizeServerBase(rawUrl) {
 }
 
 /**
+ * 判断主机名是否属于环回地址（`localhost` / `127.0.0.1` / `::1`）。
+ */
+export function isLoopbackHostname(hostname) {
+  const clean = String(hostname || "")
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .toLowerCase();
+  return clean === "localhost" || clean === "127.0.0.1" || clean === "::1";
+}
+
+/**
  * 推导当前站点同源或指定服务器对应的 `iroh-relay` 地址（`https://<origin>/relay`）。
  */
 export function resolveDefaultRelayUrl(serverUrl, customRelayUrl) {
@@ -78,6 +89,143 @@ export function resolveDefaultRelayUrl(serverUrl, customRelayUrl) {
   if (custom) return custom;
   const base = normalizeServerBase(serverUrl);
   return base ? `${base}/relay` : "";
+}
+
+/**
+ * 清洗并按优先级排序浏览器可用的 `iroh-relay` URL 列表（彻底避免 HTTPS Mixed Content 阻断连接）。
+ *
+ * 设计原因：
+ * 1. 非 `localhost` 场景必须以 `https://` 打开 `/web/` 才能使用 WebCodecs，而桌面端票据或设备列表
+ *    可能携带明文 `http://<host>:3340` 内置中继；若排在首位或传入 WASM，浏览器会因 Mixed Content
+ *    直接抛 `SecurityError` 阻断 WebSocket 建连；
+ * 2. 若某 `http://` 中继与当前页面或 `serverUrl` 同主机，自动映射为同源 `https://<origin>/relay` 优先使用，
+ *    其余跨主机非环回 `http://` 地址在 HTTPS 页面下剔除；
+ * 3. 若远端服务器在非本机页面上返回了 `127.0.0.1` / `localhost` 环回中继地址，自动忽略并回退同源 `/relay`。
+ */
+export function sanitizeRelayUrlsForPage(
+  rawRelayUrls,
+  {
+    pageOrigin = typeof window !== "undefined" ? window.location.origin : "",
+    pageProtocol = typeof window !== "undefined" ? window.location.protocol : "http:",
+    serverUrl = "",
+    customRelayUrl = "",
+  } = {}
+) {
+  const isHttpsPage = String(pageProtocol || "").toLowerCase() === "https:";
+  const parsedPage = (() => {
+    try {
+      return pageOrigin ? new URL(pageOrigin) : null;
+    } catch {
+      return null;
+    }
+  })();
+  const parsedServer = (() => {
+    try {
+      const base = normalizeServerBase(serverUrl);
+      return base ? new URL(base) : null;
+    } catch {
+      return null;
+    }
+  })();
+  const pageIsLoopback = parsedPage ? isLoopbackHostname(parsedPage.hostname) : false;
+  const sameOriginRelay = parsedPage ? `${parsedPage.origin}/relay` : "";
+  const defaultRelay = resolveDefaultRelayUrl(serverUrl, customRelayUrl);
+
+  const preferred = [];
+  const fallback = [];
+  const seen = new Set();
+
+  const pushUnique = (bucket, urlStr) => {
+    const clean = String(urlStr || "").trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    bucket.push(clean);
+  };
+
+  const candidates = [];
+  if (isHttpsPage && defaultRelay) candidates.push(defaultRelay);
+  if (isHttpsPage && sameOriginRelay) candidates.push(sameOriginRelay);
+  for (const raw of rawRelayUrls || []) candidates.push(raw);
+  if (!isHttpsPage && defaultRelay) candidates.push(defaultRelay);
+  if (!isHttpsPage && sameOriginRelay) candidates.push(sameOriginRelay);
+
+  for (const raw of candidates) {
+    const clean = String(raw || "").trim();
+    if (!clean) continue;
+    let parsed;
+    try {
+      parsed = new URL(clean);
+    } catch {
+      continue;
+    }
+    const hostLoopback = isLoopbackHostname(parsed.hostname);
+    // 远端页面绝不拨号不可达的 127.0.0.1 中继（对应 server-guard P2-2 客户端兜底）
+    if (hostLoopback && parsedPage && !pageIsLoopback) {
+      if (defaultRelay) pushUnique(preferred, defaultRelay);
+      if (sameOriginRelay) pushUnique(preferred, sameOriginRelay);
+      continue;
+    }
+    if (isHttpsPage && parsed.protocol === "http:") {
+      const sameAsPage = parsedPage && parsed.hostname === parsedPage.hostname;
+      const sameAsServer = parsedServer && parsed.hostname === parsedServer.hostname;
+      if (sameAsPage && sameOriginRelay) {
+        pushUnique(preferred, sameOriginRelay);
+      } else if (sameAsServer && parsedServer?.protocol === "https:") {
+        pushUnique(preferred, `${parsedServer.origin}/relay`);
+      } else if (hostLoopback) {
+        pushUnique(fallback, clean);
+      }
+      // 其他跨主机明文 http:// 在 HTTPS 页面必遭 Mixed Content 拒绝，直接剔除
+      continue;
+    }
+    if (parsed.protocol === "https:") pushUnique(preferred, clean);
+    else if (parsed.protocol === "http:") pushUnique(fallback, clean);
+  }
+
+  return [...preferred, ...fallback];
+}
+
+/**
+ * 根据多包 RTT 采样与独立上/下行突发测速计算真实延迟均值、最小/最大、RFC 3550 均值抖动与吞吐 Mbps。
+ *
+ * 设计原因：单包双向混合回显会把下行字节除以整趟往返时间导致带宽腰斩且无法区分上下行瓶颈，
+ * 拆分为 3 次轻量 RTT 探针 + 独立上行突发 + 独立下行突发，并扣除基线往返 RTT，得到准确速率。
+ */
+export function computeDiagProbeStats({
+  rttSamplesMs = [],
+  uplinkBytes = 0,
+  uplinkElapsedUs = 0,
+  downlinkBytes = 0,
+  downlinkElapsedUs = 0,
+}) {
+  const valid = rttSamplesMs.filter((n) => Number.isFinite(n) && n > 0);
+  const rttMin = valid.length ? Math.round(Math.min(...valid)) : 1;
+  const rttMax = valid.length ? Math.round(Math.max(...valid)) : rttMin;
+  const rttAvg = valid.length
+    ? Math.round(valid.reduce((acc, v) => acc + v, 0) / valid.length)
+    : rttMin;
+
+  let jitter = 0;
+  if (valid.length >= 2) {
+    let diffSum = 0;
+    for (let i = 1; i < valid.length; i++) diffSum += Math.abs(valid[i] - valid[i - 1]);
+    jitter = Math.round(diffSum / (valid.length - 1));
+  }
+
+  const baseRttUs = Math.max(0, rttMin * 1000);
+  const upActiveUs = Math.max(500, uplinkElapsedUs - baseRttUs);
+  const downActiveUs = Math.max(500, downlinkElapsedUs - baseRttUs);
+  const uplinkMbps = uplinkBytes > 0 ? Number(((uplinkBytes * 8) / upActiveUs).toFixed(2)) : 0;
+  const downlinkMbps = downlinkBytes > 0 ? Number(((downlinkBytes * 8) / downActiveUs).toFixed(2)) : 0;
+
+  return {
+    rtt_avg_ms: Math.max(1, rttAvg),
+    rtt_min_ms: Math.max(1, rttMin),
+    rtt_max_ms: Math.max(1, rttMax),
+    jitter_ms: Math.max(0, jitter),
+    uplink_mbps: uplinkMbps,
+    downlink_mbps: downlinkMbps,
+  };
 }
 
 /**

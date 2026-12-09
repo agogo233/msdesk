@@ -2,9 +2,24 @@
 // 远程会话面板渲染器：顶栏显示器页签、穿透式等宽性能 HUD、8 分支白话链路诊断、
 // 拼音搜索应用目录 V2 与右侧 400px 64 KiB 流式文件传输/目录抽屉。
 
+import { startLinkDiagnosis } from "./diag_probe.js";
 import { formatBytes, formatSpeed } from "./files.js";
 
 const $ = (id) => document.getElementById(id);
+
+/**
+ * 为复制按钮提供 1.5 秒内联 `"已复制"` 瞬时态反馈，避免弹层内无感知。
+ */
+function flashCopyButton(btn, doneText = "已复制") {
+  if (!btn) return;
+  const orig = btn.dataset.origLabel || btn.textContent;
+  btn.dataset.origLabel = orig;
+  btn.textContent = doneText;
+  clearTimeout(btn._copyTimer);
+  btn._copyTimer = setTimeout(() => {
+    btn.textContent = orig;
+  }, 1500);
+}
 
 /**
  * 将毫秒会话时长格式化为等宽 `HH:MM:SS`。
@@ -78,18 +93,7 @@ export function updateSignalAndHud(state) {
 }
 
 /**
- * 渲染领域层 8 分支白话链路诊断结论。
- */
-export function renderDiagResult(state) {
-  const b = state.lastDiagBundle;
-  if (!b) return;
-  $("diag-result-box").hidden = false;
-  $("diag-headline").textContent = b.diagnosis.headline;
-  $("diag-detail").textContent = b.diagnosis.detail;
-}
-
-/**
- * 使用 WASM 纯 Rust 拼音引擎过滤并渲染远端应用目录 V2。
+ * 使用 WASM 纯 Rust 拼音引擎过滤并渲染远端应用目录 V2（含空搜索结果安静提示与一键清空）。
  */
 export function renderAppsV2List(state, closePopovers, showToast) {
   const box = $("apps-v2-list");
@@ -99,6 +103,28 @@ export function renderAppsV2List(state, closePopovers, showToast) {
   const matched = state.appsV2.filter((app) =>
     wasm ? wasm.wasm_matches_app_query(query, app.name, app.english_name || null, app.window_titles || []) : true
   );
+  if (!matched.length) {
+    const empty = document.createElement("div");
+    empty.className = "hint";
+    empty.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 2px;";
+    const txt = document.createElement("span");
+    txt.textContent = query.trim() ? "未找到匹配的应用" : "暂无可启动应用或正在同步列表";
+    empty.appendChild(txt);
+    if (query.trim()) {
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "btn btn-sm btn-ghost";
+      clearBtn.textContent = "清空搜索";
+      clearBtn.onclick = () => {
+        $("apps-v2-search").value = "";
+        renderAppsV2List(state, closePopovers, showToast);
+        $("apps-v2-search").focus();
+      };
+      empty.appendChild(clearBtn);
+    }
+    box.appendChild(empty);
+    return;
+  }
   for (const app of matched.slice(0, 30)) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -259,22 +285,25 @@ export function wireSessionEvents({
     state.hudVisible = !state.hudVisible;
     $("perf-hud").hidden = !state.hudVisible;
   };
-  $("btn-run-diag").onclick = () => {
-    if (!state.transport?.wasm) return;
-    const probeId = Date.now();
-    const startUs = Math.round(performance.now() * 1000);
-    state.pendingDiagProbe = { probeId, startUs, upBytes: 64 * 1024 };
-    state.transport.sendControlBytes(
-      state.transport.wasm.wasm_encode_diag_probe_request(probeId, startUs, 64 * 1024, 64 * 1024)
-    );
-    showToast("正在执行无感双向测速与链路诊断...");
-  };
+  $("btn-run-diag").onclick = () => startLinkDiagnosis(state, showToast);
   $("btn-copy-clash").onclick = () =>
-    state.lastDiagBundle && navigator.clipboard?.writeText(state.lastDiagBundle.clash_rules).then(() => showToast("已复制 Clash 规则"));
+    state.lastDiagBundle &&
+    navigator.clipboard?.writeText(state.lastDiagBundle.clash_rules).then(() => {
+      flashCopyButton($("btn-copy-clash"));
+      showToast("已复制 Clash 规则");
+    });
   $("btn-copy-surge").onclick = () =>
-    state.lastDiagBundle && navigator.clipboard?.writeText(state.lastDiagBundle.surge_rules).then(() => showToast("已复制 Surge 规则"));
+    state.lastDiagBundle &&
+    navigator.clipboard?.writeText(state.lastDiagBundle.surge_rules).then(() => {
+      flashCopyButton($("btn-copy-surge"));
+      showToast("已复制 Surge 规则");
+    });
   $("btn-copy-ai-prompt").onclick = () =>
-    state.lastDiagBundle && navigator.clipboard?.writeText(state.lastDiagBundle.ai_prompt_chat).then(() => showToast("已复制 AI 排障提示词"));
+    state.lastDiagBundle &&
+    navigator.clipboard?.writeText(state.lastDiagBundle.ai_prompt_chat).then(() => {
+      flashCopyButton($("btn-copy-ai-prompt"));
+      showToast("已复制 AI 排障提示词");
+    });
 
   document.querySelectorAll("#popover-control [data-quality]").forEach((btn) => {
     btn.onclick = () => {
@@ -359,6 +388,33 @@ export function wireSessionEvents({
   });
   document.querySelectorAll("#mobile-bar [data-shortcut]").forEach((btn) => {
     btn.onclick = () => state.input?.sendQuickShortcut(btn.dataset.shortcut);
+  });
+
+  // 全局 Escape（捕获阶段优先收起本地弹层/抽屉，避免把 Esc 误发给远端）与外点收起悬浮菜单
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key !== "Escape") return;
+      const drawerOpen = !$("file-drawer").hidden;
+      const netOpen = !$("popover-network").hidden;
+      const ctrlOpen = !$("popover-control").hidden;
+      if (drawerOpen || netOpen || ctrlOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (drawerOpen) closeFileDrawer();
+        if (netOpen || ctrlOpen) closePopovers();
+      }
+    },
+    true
+  );
+  document.addEventListener("pointerdown", (e) => {
+    const t = e.target;
+    if (!$("popover-network").hidden && !$("popover-network").contains(t) && !$("btn-signal-pill").contains(t)) {
+      $("popover-network").hidden = true;
+    }
+    if (!$("popover-control").hidden && !$("popover-control").contains(t) && !$("btn-ctrl-center").contains(t)) {
+      $("popover-control").hidden = true;
+    }
   });
 
   document.addEventListener("visibilitychange", () => {

@@ -63,37 +63,16 @@ export function buildModifierBits(ev, latchedMods = 0) {
  * 远程会话输入与剪贴板控制器（挂载在主舞台 canvas 与隐藏 IME `<textarea>` 上）。
  */
 export class RemoteInputController {
-  constructor({
-    canvas,
-    imeInput,
-    getTransport,
-    getActiveDisplayId,
-    getRemoteOs,
-    getLocalOs,
-    isViewOnly,
-    shouldSwapCtrlCmd,
-    onLocalShortcut,
-    onFileDrop,
-  }) {
-    this.canvas = canvas;
-    this.imeInput = imeInput;
-    this.getTransport = getTransport;
-    this.getActiveDisplayId = getActiveDisplayId;
-    this.getRemoteOs = getRemoteOs;
-    this.getLocalOs = getLocalOs;
-    this.isViewOnly = isViewOnly;
-    this.shouldSwapCtrlCmd = shouldSwapCtrlCmd;
-    this.onLocalShortcut = onLocalShortcut;
-    this.onFileDrop = onFileDrop;
-
+  constructor(opts) {
+    Object.assign(this, opts);
     this.mouseSeq = 1;
     this.isComposing = false;
     this.latchedMods = 0;
     this.touchMode = "pointer"; // "pointer" | "scroll"
     this.activeDragButton = null;
     this.lastClipHash = "";
-
-    // 移动端单指惯性滚屏状态
+    this.pasteSyncInFlight = false;
+    this.pendingPasteKeyUp = null;
     this.touchLastY = 0;
     this.touchLastX = 0;
     this.touchVelY = 0;
@@ -102,7 +81,6 @@ export class RemoteInputController {
     this.momentumRaf = 0;
     this.brakedMomentum = false;
     this.touchMoved = false;
-
     this.ac = new AbortController();
     this.bindEvents();
   }
@@ -141,12 +119,14 @@ export class RemoteInputController {
   }
 
   /**
-   * 向远端发送单次快捷键组合（如 `Ctrl/Cmd + C / V / W / Esc / Tab / Ctrl+Alt+Del`）。
+   * 向远端发送单次快捷键组合（`paste` 前先等待本地剪贴板同步，避免远端粘出旧内容）。
    */
-  sendQuickShortcut(name) {
+  async sendQuickShortcut(name) {
     if (this.isViewOnly()) return;
     const transport = this.getTransport();
     if (!transport?.wasm) return;
+    if (name === "paste") await this.pushLocalClipboardTextWithTimeout(150);
+    if (this.isViewOnly() || transport.closed) return;
     const wasm = transport.wasm;
     const remoteOs = this.getRemoteOs();
     const localOs = this.getLocalOs();
@@ -180,16 +160,33 @@ export class RemoteInputController {
   }
 
   /**
+   * 将显式文本同步至远端剪贴板（供主舞台和独立弹窗复用，跳过重复内容防回环）。
+   */
+  pushExplicitClipboardText(text) {
+    if (this.isViewOnly() || !text || text === this.lastClipHash) return;
+    this.lastClipHash = text;
+    this.getTransport()?.sendControlMsg({ ClipboardUpdate: { Text: text } });
+  }
+
+  /**
    * 同步浏览器文本剪贴板到远端（自动跳过与上次远端同步相同的文本，防止回环）。
    */
   async pushLocalClipboardText() {
     if (this.isViewOnly() || !navigator.clipboard?.readText) return;
     try {
       const text = await navigator.clipboard.readText();
-      if (!text || text === this.lastClipHash) return;
-      this.lastClipHash = text;
-      this.getTransport()?.sendControlMsg({ ClipboardUpdate: { Text: text } });
+      this.pushExplicitClipboardText(text);
     } catch {}
+  }
+
+  /**
+   * 带超时兜底的粘贴前剪贴板同步，避免权限弹窗或慢读取阻塞键盘事件。
+   */
+  async pushLocalClipboardTextWithTimeout(timeoutMs = 150) {
+    await Promise.race([
+      this.pushLocalClipboardText(),
+      new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
   }
 
   /**
@@ -287,6 +284,14 @@ export class RemoteInputController {
         this.touchLastY = e.clientY;
         this.touchLastMoveAt = performance.now();
         this.touchMoved = false;
+        // 起滑前先将远端光标锚定至触点位置，确保滚轮作用在手指所指窗口而非旧光标位置
+        const t = this.getTransport();
+        if (t?.wasm) {
+          const pt = pointerToUnitCoord(e, canvas);
+          t.sendDatagramBytes(
+            t.wasm.wasm_encode_mouse_move_dg(this.mouseSeq++, this.getActiveDisplayId(), pt.x, pt.y)
+          );
+        }
         return;
       }
 
@@ -408,10 +413,6 @@ export class RemoteInputController {
       const transport = this.getTransport();
       if (!transport?.wasm) return;
 
-      // 粘贴前尝试抢同步浏览器本地文本剪贴板
-      if (pressed && (e.ctrlKey || e.metaKey) && e.code === "KeyV") {
-        this.pushLocalClipboardText();
-      }
       const mods = buildModifierBits(e, this.latchedMods);
       const frame = transport.wasm.wasm_encode_key_frame(
         e.code,
@@ -421,10 +422,27 @@ export class RemoteInputController {
         this.getRemoteOs(),
         this.shouldSwapCtrlCmd()
       );
-      if (frame) {
-        e.preventDefault();
-        transport.sendControlBytes(frame);
+      if (!frame) return;
+      e.preventDefault();
+      // 粘贴前必须先等本地文本剪贴板发出再下发 KeyV，且保序缓冲期间抬起的 KeyV up
+      if (pressed && (e.ctrlKey || e.metaKey) && e.code === "KeyV") {
+        this.pasteSyncInFlight = true;
+        this.pendingPasteKeyUp = null;
+        this.pushLocalClipboardTextWithTimeout(150).finally(() => {
+          this.pasteSyncInFlight = false;
+          if (!this.isViewOnly() && !transport.closed) {
+            transport.sendControlBytes(frame);
+            if (this.pendingPasteKeyUp) transport.sendControlBytes(this.pendingPasteKeyUp);
+          }
+          this.pendingPasteKeyUp = null;
+        });
+        return;
       }
+      if (!pressed && e.code === "KeyV" && this.pasteSyncInFlight) {
+        this.pendingPasteKeyUp = frame;
+        return;
+      }
+      transport.sendControlBytes(frame);
     };
     const keyTarget = ime || canvas;
     keyTarget.addEventListener("keydown", (e) => onKey(e, true), sig);

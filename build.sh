@@ -41,5 +41,29 @@ if command -v wasm-opt >/dev/null 2>&1; then
     "$PKG_DIR/nndesk_web_bg.wasm" -o "$PKG_DIR/nndesk_web_bg.wasm"
 fi
 
+echo "==> [5/5] 计算产物内容哈希并原子注入 dist/sw.js 与 dist/transport.js ..."
+hash_cmd() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$@" | awk '{print $1}'
+  else
+    shasum -a 256 "$@" | awk '{print $1}'
+  fi
+}
+BUILD_HASH="$(
+  find "$DIST_DIR" -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.html' -o -name '*.css' \) \
+    | LC_ALL=C sort \
+    | while IFS= read -r f; do
+        printf '%s:%s\n' "${f#"$DIST_DIR/"}" "$(hash_cmd "$f")"
+      done \
+    | hash_cmd \
+    | cut -c1-12
+)"
+for target in "$DIST_DIR/sw.js" "$DIST_DIR/transport.js"; do
+  tmp="${target}.tmp"
+  sed "s/__NNDESK_BUILD_ID__/${BUILD_HASH}/g" "$target" > "$tmp"
+  mv "$tmp" "$target"
+done
+echo "    BUILD_ID = $BUILD_HASH"
+
 echo "==> 构建完成！可直接挂载：nndesk-server --web-dir \"$DIST_DIR\""
 ls -lh "$PKG_DIR"

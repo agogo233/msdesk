@@ -49,6 +49,21 @@ pub fn load_or_create_browser_secret_hex() -> String {
     generate_secret_key_hex()
 }
 
+/// 判断当前浏览器页面是否处于 `https:` 安全上下文（用于剔除必被 Mixed Content 拦截的非环回 `http://` 中继）。
+fn is_https_page() -> bool {
+    web_sys::window()
+        .and_then(|w| w.location().protocol().ok())
+        .is_some_and(|p| p.eq_ignore_ascii_case("https:"))
+}
+
+/// 判断中继主机名是否属于环回地址（Chromium 允许在 `https:` 下连接本地环回 WebSocket）。
+fn is_loopback_relay_host(url: &RelayUrl) -> bool {
+    matches!(
+        url.host_str().map(|h| h.trim_matches(['[', ']'])),
+        Some("localhost" | "127.0.0.1" | "::1")
+    )
+}
+
 /// 将任意错误文本转为 `JsValue`。
 fn js_err(msg: impl Into<String>) -> JsValue {
     JsValue::from_str(&msg.into())
@@ -151,9 +166,11 @@ impl NnDeskIrohSession {
         let target_pk = PublicKey::from_str(cfg.endpoint_id.trim())
             .map_err(|err| js_err(format!("目标 EndpointId 无效：{err}")))?;
 
+        let https_page = is_https_page();
         let mut parsed_relays: Vec<RelayUrl> = Vec::new();
         for raw in &cfg.relay_urls {
             if let Ok(url) = RelayUrl::from_str(raw.trim())
+                && (!https_page || url.scheme() == "https" || is_loopback_relay_host(&url))
                 && !parsed_relays.contains(&url)
             {
                 parsed_relays.push(url);

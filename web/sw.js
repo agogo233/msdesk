@@ -1,13 +1,20 @@
 // @author kongweiguang
-// nnDesk Web Service Worker：缓存静态 UI 资源与按需懒加载的 WASM 内核，绝不拦截 /api/v1/* 与 /relay*。
+// nnDesk Web Service Worker：基于构建内容哈希原子绑定缓存版本，绝不拦截 /api/v1/* 与 /relay*。
+// 策略：HTML / JS / CSS 一律 Network-First（借助服务端 ETag/Last-Modified 校验）防新旧混配；
+// 携带当前构建哈希 `?v=<BUILD_ID>` 的 `.wasm` 走安全 Cache-First 秒开，未匹配哈希走 Network-First。
 
-const CACHE_NAME = "nndesk-web-v0.1.10";
+const BUILD_ID = "__NNDESK_BUILD_ID__";
+const CACHE_NAME = `nndesk-web-${BUILD_ID}`;
 const PRECACHE_URLS = [
   "./",
   "./index.html",
   "./popup.html",
+  "./popup.js",
   "./styles.css",
   "./api.js",
+  "./cursor.js",
+  "./diag_probe.js",
+  "./webrtc_bulk.js",
   "./webrtc_p2p.js",
   "./transport.js",
   "./media_codec.js",
@@ -22,7 +29,7 @@ const PRECACHE_URLS = [
   "./assets/nndesk-logo.svg",
 ];
 
-// 安装阶段预缓存核心外壳，保持首次打开轻量化；WASM 二进制留待首次连接时按需缓存。
+// 安装阶段预缓存同版本外壳并立即激活，确保发版后 JS 胶水与 WASM 原子切换。
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
@@ -32,7 +39,7 @@ self.addEventListener("install", (event) => {
   );
 });
 
-// 激活阶段清理旧版本缓存并立即接管当前页。
+// 激活阶段清理旧构建哈希缓存并接管当前页。
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches
@@ -48,7 +55,20 @@ self.addEventListener("activate", (event) => {
   );
 });
 
-// 请求策略：API 与 /relay 透传；HTML 优先网络确保新版立即生效；WASM 优先缓存实现二次秒开。
+/**
+ * Network-First 策略：优先向服务端校验最新响应（`cache: "no-cache"` 复用 ETag），仅离线时回退缓存。
+ */
+async function networkFirst(req) {
+  const cache = await caches.open(CACHE_NAME);
+  try {
+    const fresh = await fetch(new Request(req, { cache: "no-cache" }));
+    if (fresh && fresh.ok) cache.put(req, fresh.clone());
+    return fresh;
+  } catch {
+    return (await cache.match(req)) || Response.error();
+  }
+}
+
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
@@ -57,22 +77,10 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/relay")) return;
 
-  if (req.mode === "navigate" || url.pathname.endsWith(".html") || url.pathname.endsWith("/")) {
-    event.respondWith(
-      caches.open(CACHE_NAME).then(async (cache) => {
-        try {
-          const fresh = await fetch(req);
-          if (fresh && fresh.ok) cache.put(req, fresh.clone());
-          return fresh;
-        } catch {
-          return (await cache.match(req)) || Response.error();
-        }
-      })
-    );
-    return;
-  }
-
-  if (url.pathname.endsWith(".wasm")) {
+  // 仅当 `.wasm` 请求携带与当前构建完全一致的内容哈希 `?v=<BUILD_ID>` 时允许 Cache-First 秒开
+  const hasMatchingBuildHash =
+    !BUILD_ID.startsWith("__") && url.searchParams.get("v") === BUILD_ID;
+  if (url.pathname.endsWith(".wasm") && hasMatchingBuildHash) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
         const cached = await cache.match(req);
@@ -85,16 +93,6 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  event.respondWith(
-    caches.open(CACHE_NAME).then(async (cache) => {
-      const cached = await cache.match(req);
-      const net = fetch(req)
-        .then((resp) => {
-          if (resp && resp.ok) cache.put(req, resp.clone());
-          return resp;
-        })
-        .catch(() => cached);
-      return cached || net;
-    })
-  );
+  // HTML / JS / CSS / 未带版本哈希的 WASM 全部 Network-First，杜绝发版新旧混配崩溃
+  event.respondWith(networkFirst(req));
 });

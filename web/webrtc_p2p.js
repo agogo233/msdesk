@@ -5,6 +5,15 @@
 //   低延迟部分可靠 `nndesk-media`（ordered: false, maxRetransmits: 0，彻底消除 SCTP 队头阻塞）；
 // - 缺片立刻按 display_id 锁死 P 帧并触发 RequestIdr；2.5s 软回退不拆桥，ICE 断开无缝热回退。
 
+import {
+  BULK_HIGH_WATER_BYTES,
+  BULK_LOW_WATER_BYTES,
+  WebRtcBulkSubstream,
+  waitDataChannelDrain,
+} from "./webrtc_bulk.js";
+
+export { BULK_HIGH_WATER_BYTES, BULK_LOW_WATER_BYTES, WebRtcBulkSubstream, waitDataChannelDrain };
+
 export const PUBLIC_STUN_URLS = [
   "stun:stun.miwifi.com:3478",
   "stun:stun.qq.com:3478",
@@ -31,63 +40,13 @@ function isPrivateIp(ip) {
 }
 
 /**
- * WebRTC `nndesk-bulk` 多路复用子流适配器，向 `files.js` 提供与 `NnDeskBulkStream` 一致的异步接口。
- */
-export class WebRtcBulkSubstream {
-  constructor(streamId, channelKind, sendFn, onClose) {
-    this.streamId = streamId;
-    this.channelKind = channelKind;
-    this.sendFn = sendFn;
-    this.onClose = onClose;
-    this.queue = [];
-    this.waiters = [];
-    this.closed = false;
-  }
-
-  /**
-   * 压入从远端 `nndesk-bulk` 收到的已解包单条 `BulkFrame` 对象。
-   */
-  pushFrame(frameObj) {
-    if (this.closed) return;
-    if (this.waiters.length > 0) this.waiters.shift()(frameObj);
-    else this.queue.push(frameObj);
-  }
-
-  /**
-   * 写入已编码的 `BulkFrame`（经 `[1B kind][4B BE stream_id]` 封包并 15 KiB 分片发送）。
-   */
-  async sendFrameBytes(framedBytes) {
-    if (this.closed) throw new Error("WebRTC 批量子流已关闭");
-    await this.sendFn(this.channelKind, this.streamId, framedBytes);
-  }
-
-  /**
-   * 异步读取下一条已解码的 `BulkFrame` JS 对象；子流关闭返回 `null`。
-   */
-  recvFrameObj() {
-    if (this.queue.length > 0) return Promise.resolve(this.queue.shift());
-    if (this.closed) return Promise.resolve(null);
-    return new Promise((resolve) => this.waiters.push(resolve));
-  }
-
-  /**
-   * 结束子流并唤醒所有等待中的读取者。
-   */
-  async finish() {
-    if (this.closed) return;
-    this.closed = true;
-    while (this.waiters.length > 0) this.waiters.shift()(null);
-    this.onClose?.(this.streamId);
-  }
-}
-
-/**
  * 封装单会话的 `RTCPeerConnection` 与三条 DataChannel 生命周期。
  */
 export class WebRtcP2pUpgrade {
   constructor({
     wasm,
     getDisplays,
+    getActiveDisplayId,
     sendSignal,
     requestIdr,
     onControl,
@@ -99,6 +58,7 @@ export class WebRtcP2pUpgrade {
   }) {
     this.wasm = wasm;
     this.getDisplays = getDisplays;
+    this.getActiveDisplayId = getActiveDisplayId;
     this.sendSignal = sendSignal;
     this.requestIdr = requestIdr;
     this.onControl = onControl;
@@ -114,7 +74,8 @@ export class WebRtcP2pUpgrade {
     this.dcMedia = null;
     this.ctrlReasm = null;
     this.bulkReasm = null;
-    this.mediaReasm = null;
+    this.videoReasm = null;
+    this.audioReasm = null;
     this.active = false;
     this.closed = false;
 
@@ -125,6 +86,17 @@ export class WebRtcP2pUpgrade {
     this.pendingRemoteCandidates = [];
     this.remoteDescApplied = false;
     this.fallbackTimer = null;
+  }
+
+  /**
+   * 判断三条核心 DataChannel 是否全部处于 `open` 就绪态。
+   */
+  areAllChannelsOpen() {
+    return (
+      this.dcCtrl?.readyState === "open" &&
+      this.dcBulk?.readyState === "open" &&
+      this.dcMedia?.readyState === "open"
+    );
   }
 
   /**
@@ -146,7 +118,8 @@ export class WebRtcP2pUpgrade {
 
     this.ctrlReasm = new this.wasm.WasmDcReassembler();
     this.bulkReasm = new this.wasm.WasmDcReassembler();
-    this.mediaReasm = new this.wasm.WasmDcReassembler();
+    this.videoReasm = new this.wasm.WasmDcReassembler();
+    this.audioReasm = new this.wasm.WasmDcReassembler();
 
     const pc = new RTCPeerConnection({ iceServers, bundlePolicy: "max-bundle" });
     this.pc = pc;
@@ -157,6 +130,7 @@ export class WebRtcP2pUpgrade {
     dcCtrl.binaryType = "arraybuffer";
     const dcBulk = pc.createDataChannel("nndesk-bulk", { ordered: true });
     dcBulk.binaryType = "arraybuffer";
+    dcBulk.bufferedAmountLowThreshold = BULK_LOW_WATER_BYTES;
     const dcMedia = pc.createDataChannel("nndesk-media", { ordered: false, maxRetransmits: 0 });
     dcMedia.binaryType = "arraybuffer";
 
@@ -278,7 +252,14 @@ export class WebRtcP2pUpgrade {
     } else if (sig.kind === "UpgradeReady") {
       this.inspectPath();
     } else if (sig.kind === "FallbackRelay") {
-      this.triggerFallback(false, sig.payload || "host_fallback");
+      const reason = String(sig.payload || "host_fallback");
+      const isSoftNotice = reason === "soft_timeout" || reason === "soft_delay";
+      if (isSoftNotice && (this.active || this.areAllChannelsOpen())) {
+        // 避免 ~2.5s 竞态脑裂：通道已就绪时忽略迟到的软回退提示并重确认 UpgradeReady
+        this.sendSignal("UpgradeReady", "dc_already_open");
+        return;
+      }
+      this.triggerFallback(!isSoftNotice, reason, false);
     }
   }
 
@@ -318,23 +299,16 @@ export class WebRtcP2pUpgrade {
     const streamId = this.nextBulkStreamId;
     this.nextBulkStreamId += 2;
     const sendFn = async (kind, sid, framedBulk) => {
-      if (!this.dcBulk || this.dcBulk.readyState !== "open") {
+      if (this.closed || !this.dcBulk || this.dcBulk.readyState !== "open") {
         throw new Error("WebRTC bulk 通道已断开");
-      }
-      if (this.dcBulk.bufferedAmount > 1024 * 1024) {
-        this.dcBulk.bufferedAmountLowThreshold = 256 * 1024;
-        await new Promise((resolve) => {
-          const onLow = () => {
-            this.dcBulk?.removeEventListener("bufferedamountlow", onLow);
-            resolve();
-          };
-          this.dcBulk.addEventListener("bufferedamountlow", onLow, { once: true });
-          setTimeout(onLow, 200);
-        });
       }
       const muxed = this.wasm.wasm_wrap_webrtc_bulk(kind, sid, framedBulk);
       const chunks = this.wasm.wasm_split_dc_chunks(DC_KIND_BULK, this.msgIdSeq++, muxed);
-      for (const c of chunks) this.dcBulk.send(c);
+      for (const c of chunks) {
+        if (this.closed) throw new Error("WebRTC bulk 通道已关闭");
+        await waitDataChannelDrain(this.dcBulk);
+        this.dcBulk.send(c);
+      }
     };
     const sub = new WebRtcBulkSubstream(streamId, channelKind, sendFn, (sid) => {
       this.bulkSubstreams.delete(sid);
@@ -365,52 +339,66 @@ export class WebRtcP2pUpgrade {
     } catch {}
   }
 
+  /**
+   * 按 9B 分片头首字节将视频与音频/Datagram 拆入独立重组器，避免音频丢片或新关键帧淘汰旧残片触发全屏 IDR 风暴。
+   */
   handleMediaChunk(ev) {
-    if (this.closed || !(ev.data instanceof ArrayBuffer) || !this.mediaReasm) return;
+    if (this.closed || !(ev.data instanceof ArrayBuffer)) return;
+    const raw = new Uint8Array(ev.data);
+    if (raw.byteLength < 9) return;
+    const chunkKind = raw[0];
     try {
-      const res = this.mediaReasm.push(new Uint8Array(ev.data));
-      if (res.dropped_delta > 0) {
-        for (const d of this.getDisplays()) {
-          this.pFrameLockedDisplays.add(d.id);
-          this.requestIdr(d.id, 1);
-        }
+      if (chunkKind === DC_KIND_AUDIO_DG) {
+        if (!this.audioReasm) return;
+        const res = this.audioReasm.push(raw);
+        if (res.done && res.kind === DC_KIND_AUDIO_DG) this.onDatagram?.(res.payload);
+        return;
       }
-      if (!res.done) return;
-      if (res.kind === DC_KIND_VIDEO) {
-        const h = this.wasm.wasm_parse_video_header(res.payload);
-        const isKey = (h.flags & FRAME_FLAG_KEYFRAME) !== 0;
-        if (isKey) this.pFrameLockedDisplays.delete(h.display_id);
-        else if (this.pFrameLockedDisplays.has(h.display_id)) {
-          this.requestIdr(h.display_id, 1);
-          return;
+      if (chunkKind !== DC_KIND_VIDEO || !this.videoReasm) return;
+      const res = this.videoReasm.push(raw);
+      if (!res.done) {
+        if (res.dropped_delta > 0) {
+          const targetId = this.getActiveDisplayId?.() ?? this.getDisplays()?.[0]?.id ?? 0;
+          this.pFrameLockedDisplays.add(targetId);
+          this.requestIdr(targetId, 1);
         }
-        const body = res.payload.subarray(h.header_len, h.header_len + h.payload_len);
-        this.onVideo?.({
-          frameSeq: h.frame_seq,
-          timestampUs: h.capture_timestamp_us,
-          displayId: h.display_id,
-          codec: h.codec,
-          flags: h.flags,
-          encodeTimeUs: h.encode_time_us,
-          payload: body,
-        });
-      } else if (res.kind === DC_KIND_AUDIO_DG) {
-        this.onDatagram?.(res.payload);
+        return;
       }
+      const h = this.wasm.wasm_parse_video_header(res.payload);
+      const isKey = (h.flags & FRAME_FLAG_KEYFRAME) !== 0;
+      if (isKey) {
+        // 新关键帧到达会正常淘汰旧残缺 P 帧，直接解锁该屏绝不误发 IDR
+        this.pFrameLockedDisplays.delete(h.display_id);
+      } else if (res.dropped_delta > 0 || this.pFrameLockedDisplays.has(h.display_id)) {
+        this.pFrameLockedDisplays.add(h.display_id);
+        this.requestIdr(h.display_id, 1);
+        return;
+      }
+      const body = res.payload.subarray(h.header_len, h.header_len + h.payload_len);
+      this.onVideo?.({
+        frameSeq: h.frame_seq,
+        timestampUs: h.capture_timestamp_us,
+        displayId: h.display_id,
+        codec: h.codec,
+        flags: h.flags,
+        encodeTimeUs: h.encode_time_us,
+        payload: body,
+      });
     } catch {}
   }
 
-  triggerFallback(hardTeardown, reason) {
+  triggerFallback(hardTeardown, reason, notifyHost = true) {
     if (this.closed) return;
     if (this.fallbackTimer) {
       clearTimeout(this.fallbackTimer);
       this.fallbackTimer = null;
     }
     this.active = false;
-    this.mediaReasm?.reset();
+    this.videoReasm?.reset();
+    this.audioReasm?.reset();
     this.pFrameLockedDisplays.clear();
     if (hardTeardown) {
-      this.sendSignal("FallbackRelay", reason || "fallback");
+      if (notifyHost) this.sendSignal("FallbackRelay", reason || "fallback");
       for (const sub of this.bulkSubstreams.values()) sub.finish();
       this.bulkSubstreams.clear();
     }
@@ -459,9 +447,10 @@ export class WebRtcP2pUpgrade {
     try { this.pc?.close(); } catch {}
     this.ctrlReasm?.free?.();
     this.bulkReasm?.free?.();
-    this.mediaReasm?.free?.();
+    this.videoReasm?.free?.();
+    this.audioReasm?.free?.();
     this.pc = this.dcCtrl = this.dcBulk = this.dcMedia = null;
-    this.ctrlReasm = this.bulkReasm = this.mediaReasm = null;
+    this.ctrlReasm = this.bulkReasm = this.videoReasm = this.audioReasm = null;
     this.active = false;
   }
 }

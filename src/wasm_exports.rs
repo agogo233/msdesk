@@ -3,17 +3,18 @@
 //! @author kongweiguang
 
 use js_sys::{Object, Reflect, Uint8Array};
-use nndesk_domain::{LinkDiagReport, matches_app_query};
+use nndesk_domain::{LinkDiagReport, PeerNetEnvSnapshot, matches_app_query};
 use nndesk_protocol::{
     ControlMessage, DatagramPacket, IdrReason, MobileViewportFitParams, WebRtcSignalKind,
 };
 use wasm_bindgen::prelude::*;
 
 use crate::codec::{
-    decode_control_frame_tolerant, encode_control_message, encode_diag_probe_request,
-    encode_mouse_button_frame, encode_mouse_move_datagram, encode_mouse_relative_datagram,
-    encode_mouse_wheel_frame, encode_release_all_modifiers_frame, encode_telemetry_ping_datagram,
-    encode_unicode_text_frame, evaluate_web_diagnosis, parse_video_header,
+    decode_control_frame_tolerant, default_browser_net_env, encode_control_message,
+    encode_diag_probe_request, encode_mouse_button_frame, encode_mouse_move_datagram,
+    encode_mouse_relative_datagram, encode_mouse_wheel_frame, encode_pong_frame,
+    encode_release_all_modifiers_frame, encode_telemetry_ping_datagram, encode_unicode_text_frame,
+    evaluate_web_diagnosis, evaluate_web_local_diagnosis, parse_video_header,
 };
 use crate::keymap_hid::{build_key_event, parse_device_os};
 use crate::session::load_or_create_browser_secret_hex;
@@ -192,6 +193,18 @@ pub fn wasm_encode_release_modifiers() -> Result<Uint8Array, JsValue> {
     Ok(Uint8Array::from(bytes.as_slice()))
 }
 
+/// 热路径编码：Plane 0 控制面 `ControlMessage::Pong` 回执帧（响应被控端 900ms P2P RTT 心跳）。
+#[wasm_bindgen]
+pub fn wasm_encode_pong(
+    seq: f64,
+    client_ts_us: f64,
+    host_rx_us: f64,
+) -> Result<Uint8Array, JsValue> {
+    let bytes =
+        encode_pong_frame(seq as u64, client_ts_us as u64, host_rx_us as u64).map_err(js_err)?;
+    Ok(Uint8Array::from(bytes.as_slice()))
+}
+
 /// 热路径编码：高频鼠标移动 Plane 1 Datagram（11 字节）。
 #[wasm_bindgen]
 pub fn wasm_encode_mouse_move_dg(
@@ -330,6 +343,23 @@ pub fn wasm_evaluate_diagnosis(
         serde_wasm_bindgen::from_value(report_js).map_err(|e| js_err(e.to_string()))?;
     let endpoints: Vec<String> = serde_wasm_bindgen::from_value(endpoints_js).unwrap_or_default();
     let bundle = evaluate_web_diagnosis(&report, &endpoints);
+    serde_wasm_bindgen::to_value(&bundle).map_err(|e| js_err(e.to_string()))
+}
+
+/// 调用领域层单机本机预检真值与单端 AI 排障提示词（未连接远端时使用，绝不伪造对端数据）。
+#[wasm_bindgen]
+pub fn wasm_evaluate_local_diagnosis(
+    env_js: JsValue,
+    probed: bool,
+    endpoints_js: JsValue,
+) -> Result<JsValue, JsValue> {
+    let env: PeerNetEnvSnapshot = if env_js.is_null() || env_js.is_undefined() {
+        default_browser_net_env()
+    } else {
+        serde_wasm_bindgen::from_value(env_js).map_err(|e| js_err(e.to_string()))?
+    };
+    let endpoints: Vec<String> = serde_wasm_bindgen::from_value(endpoints_js).unwrap_or_default();
+    let bundle = evaluate_web_local_diagnosis(&env, probed, &endpoints);
     serde_wasm_bindgen::to_value(&bundle).map_err(|e| js_err(e.to_string()))
 }
 

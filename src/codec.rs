@@ -10,8 +10,9 @@
 //! @author kongweiguang
 
 use nndesk_domain::{
-    AiPromptRole, LinkDiagReport, LinkDiagnosis, PeerNetEnvSnapshot, ProxyRuleFlavor, TransferId,
-    build_ai_troubleshoot_prompt, build_proxy_direct_rules, diagnose_link,
+    AiPromptRole, LinkDiagReport, LinkDiagnosis, LocalEnvDiagnosis, PeerNetEnvSnapshot,
+    ProxyRuleFlavor, TransferId, build_ai_troubleshoot_prompt, build_local_ai_troubleshoot_prompt,
+    build_proxy_direct_rules, diagnose_link, diagnose_local_env,
 };
 use nndesk_protocol::{
     BulkChannelKind, BulkFrame, ControlMessage, DatagramPacket, FileBrowserFrame,
@@ -213,6 +214,15 @@ pub fn encode_release_all_modifiers_frame() -> Result<Vec<u8>, String> {
     ))
 }
 
+/// 构造 Plane 0 控制面 `ControlMessage::Pong` 心跳回执帧，配合被控端 `WebRtcHostBridge` 精准测算 P2P RTT 与抖动。
+pub fn encode_pong_frame(seq: u64, client_ts_us: u64, host_rx_us: u64) -> Result<Vec<u8>, String> {
+    encode_control_message(&ControlMessage::Pong {
+        seq,
+        client_ts_us,
+        host_rx_us,
+    })
+}
+
 /// 构造带 `xorshift64` 抗压缩伪随机填充的无感诊断请求 `DiagProbeRequest`。
 pub fn encode_diag_probe_request(
     probe_id: u64,
@@ -370,6 +380,51 @@ pub fn evaluate_web_diagnosis(report: &LinkDiagReport, endpoints: &[String]) -> 
         "Web 浏览器",
     );
     WebDiagnosisBundle {
+        diagnosis,
+        clash_rules,
+        surge_rules,
+        sing_box_rules,
+        ai_prompt_agent,
+        ai_prompt_chat,
+    }
+}
+
+/// 浏览器单机网络预检包（未连接远端被控主机时使用领域层单机真值，零伪造对端结论）。
+#[derive(Clone, Debug, Serialize)]
+pub struct WebLocalDiagnosisBundle {
+    pub diagnosis: LocalEnvDiagnosis,
+    pub clash_rules: String,
+    pub surge_rules: String,
+    pub sing_box_rules: String,
+    pub ai_prompt_agent: String,
+    pub ai_prompt_chat: String,
+}
+
+/// 基于本机网络快照与探测态生成单机预检结论与单端 AI 排障提示词，严禁套用双端 `diagnose_link` 伪造对端故障。
+pub fn evaluate_web_local_diagnosis(
+    env: &PeerNetEnvSnapshot,
+    probed: bool,
+    endpoints: &[String],
+) -> WebLocalDiagnosisBundle {
+    let diagnosis = diagnose_local_env(env, probed);
+    let clash_rules = build_proxy_direct_rules(ProxyRuleFlavor::ClashMihomo, endpoints);
+    let surge_rules = build_proxy_direct_rules(ProxyRuleFlavor::Surge, endpoints);
+    let sing_box_rules = build_proxy_direct_rules(ProxyRuleFlavor::SingBox, endpoints);
+    let ai_prompt_agent = build_local_ai_troubleshoot_prompt(
+        AiPromptRole::Agent,
+        env,
+        &diagnosis,
+        endpoints,
+        "Web 浏览器",
+    );
+    let ai_prompt_chat = build_local_ai_troubleshoot_prompt(
+        AiPromptRole::Chat,
+        env,
+        &diagnosis,
+        endpoints,
+        "Web 浏览器",
+    );
+    WebLocalDiagnosisBundle {
         diagnosis,
         clash_rules,
         surge_rules,

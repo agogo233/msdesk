@@ -17,8 +17,11 @@ export class SessionPopoutManager {
     getActiveDisplayId,
     getRemoteOs,
     getTransport,
+    isViewOnly,
+    shouldSwapCtrlCmd,
     onStateChange,
     onPopupFilesDrop,
+    onPopupClipboardText,
   }) {
     this.mainCanvas = mainCanvas;
     this.mainCtx = mainCanvas.getContext("2d", { alpha: false });
@@ -26,8 +29,12 @@ export class SessionPopoutManager {
     this.getActiveDisplayId = getActiveDisplayId;
     this.getRemoteOs = getRemoteOs;
     this.getTransport = getTransport;
+    this.isViewOnly = isViewOnly || (() => false);
+    this.shouldSwapCtrlCmd = shouldSwapCtrlCmd || (() => true);
     this.onStateChange = onStateChange;
     this.onPopupFilesDrop = onPopupFilesDrop;
+    this.onPopupClipboardText = onPopupClipboardText;
+    this.lastCursorCss = "auto";
 
     this.popupWin = null;
     this.pipWin = null;
@@ -214,6 +221,7 @@ export class SessionPopoutManager {
     this.pipWin = pip;
     this.pipCanvas = canvas;
     this.pipCtx = canvas.getContext("2d", { alpha: false });
+    if (this.lastCursorCss) canvas.style.cursor = this.lastCursorCss;
     pip.addEventListener("pagehide", () => {
       this.pipWin = null;
       this.pipCanvas = null;
@@ -234,7 +242,30 @@ export class SessionPopoutManager {
   }
 
   /**
-   * 处理 `popup.html` 发回主页面的输入、快捷键、收回指令与文件拖拽上传。
+   * 将主页面主题切换实时同步到已打开的独立弹窗与 Document PiP。
+   */
+  syncThemeToPopup(theme) {
+    if (this.popupWin && !this.popupWin.closed) {
+      this.popupWin.postMessage({ type: "nndesk_theme", theme }, window.location.origin);
+    }
+    if (this.pipWin && !this.pipWin.closed) {
+      this.pipWin.document.documentElement.dataset.theme = theme;
+    }
+  }
+
+  /**
+   * 将远端硬件光标样式实时同步到独立弹窗与 Document PiP 画布。
+   */
+  syncCursorToPopup(cursorCss) {
+    this.lastCursorCss = cursorCss || "auto";
+    if (this.popupWin && !this.popupWin.closed) {
+      this.popupWin.postMessage({ type: "nndesk_cursor", cursor: this.lastCursorCss }, window.location.origin);
+    }
+    if (this.pipCanvas) this.pipCanvas.style.cursor = this.lastCursorCss;
+  }
+
+  /**
+   * 处理 `popup.html` 发回主页面的输入、快捷键、剪贴板、收回指令与文件拖拽上传（严格受 `isViewOnly` 门控）。
    */
   handlePopupMessage(ev) {
     if (ev.origin !== window.location.origin) return;
@@ -245,12 +276,30 @@ export class SessionPopoutManager {
     const wasm = transport.wasm;
 
     if (msg.type === "popup_ready") {
-      // 弹窗首屏立刻绘制主画布最后一帧实现 0ms 无黑屏切换
       if (this.popupWin && !this.popupWin.closed && this.mainCanvas.width > 0) {
         this.popupWin.__nndeskDrawNow?.(this.getActiveDisplayId(), this.mainCanvas);
       }
+      this.syncThemeToPopup(document.documentElement.dataset.theme || "system");
+      this.syncCursorToPopup(this.lastCursorCss);
       transport.requestIdrThrottled(this.getActiveDisplayId(), 3);
-    } else if (msg.type === "popup_mouse_move") {
+      return;
+    }
+    if (msg.type === "popup_release_mods") {
+      transport.sendControlBytes(wasm.wasm_encode_release_modifiers());
+      return;
+    }
+    if (msg.type === "popup_need_idr") {
+      transport.requestIdrThrottled(msg.displayId ?? this.getActiveDisplayId(), 3);
+      return;
+    }
+    if (msg.type === "popup_dock_back") {
+      this.closePopup();
+      return;
+    }
+    // 以下所有输入与文件写操作一律受「仅观看模式」强门禁拦截
+    if (this.isViewOnly()) return;
+
+    if (msg.type === "popup_mouse_move") {
       transport.sendDatagramBytes(
         wasm.wasm_encode_mouse_move_dg(msg.seq || 1, msg.displayId, msg.x, msg.y)
       );
@@ -260,6 +309,8 @@ export class SessionPopoutManager {
       );
     } else if (msg.type === "popup_wheel") {
       transport.sendControlBytes(wasm.wasm_encode_mouse_wheel(msg.dx, msg.dy, true));
+    } else if (msg.type === "popup_clipboard_text" && typeof msg.text === "string") {
+      this.onPopupClipboardText?.(msg.text);
     } else if (msg.type === "popup_key") {
       const f = wasm.wasm_encode_key_frame(
         msg.code,
@@ -267,17 +318,11 @@ export class SessionPopoutManager {
         msg.mods || 0,
         msg.localOs || "windows",
         this.getRemoteOs(),
-        true
+        Boolean(this.shouldSwapCtrlCmd())
       );
       if (f) transport.sendControlBytes(f);
     } else if (msg.type === "popup_ime_text" && msg.text) {
       transport.sendControlBytes(wasm.wasm_encode_unicode_text(msg.text));
-    } else if (msg.type === "popup_release_mods") {
-      transport.sendControlBytes(wasm.wasm_encode_release_modifiers());
-    } else if (msg.type === "popup_need_idr") {
-      transport.requestIdrThrottled(msg.displayId ?? this.getActiveDisplayId(), 3);
-    } else if (msg.type === "popup_dock_back") {
-      this.closePopup();
     } else if (msg.type === "popup_files_drop" && msg.files?.length) {
       this.onPopupFilesDrop?.(msg.files, msg.dropTarget);
     }

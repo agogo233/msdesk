@@ -63,5 +63,28 @@ if ($wasmOpt) {
     Invoke-Native $wasmOpt.Source @("-Oz", "--strip-debug", "--enable-bulk-memory", "--enable-nontrapping-float-to-int", "--enable-sign-ext", $bgWasm, "-o", $bgWasm) "wasm-opt"
 }
 
+Write-Host "==> [5/5] 计算产物内容哈希并原子注入 dist/sw.js 与 dist/transport.js ..." -ForegroundColor Cyan
+$hashInputFiles = Get-ChildItem -Recurse -File $DistDir |
+    Where-Object { $_.Extension -in @(".wasm", ".js", ".html", ".css") } |
+    Sort-Object FullName
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$sb = New-Object System.Text.StringBuilder
+foreach ($f in $hashInputFiles) {
+    $fh = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
+    $rel = $f.FullName.Substring($DistDir.Length + 1).Replace('\', '/')
+    [void]$sb.AppendLine("${rel}:${fh}")
+}
+$bytes = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())
+$buildHash = ([System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace("-", "").ToLowerInvariant()).Substring(0, 12)
+$sha.Dispose()
+
+foreach ($targetRel in @("sw.js", "transport.js")) {
+    $targetPath = Join-Path $DistDir $targetRel
+    $raw = [System.IO.File]::ReadAllText($targetPath, [System.Text.Encoding]::UTF8)
+    $updated = $raw.Replace("__NNDESK_BUILD_ID__", $buildHash)
+    [System.IO.File]::WriteAllText($targetPath, $updated, (New-Object System.Text.UTF8Encoding($false)))
+}
+Write-Host "    BUILD_ID = $buildHash" -ForegroundColor DarkGreen
+
 Write-Host "==> 构建完成！可直接挂载：nndesk-server --web-dir `"$DistDir`"" -ForegroundColor Green
 Get-ChildItem -Recurse -File $DistDir | Select-Object @{N="File";E={$_.FullName.Substring($DistDir.Length + 1)}}, Length | Format-Table -AutoSize

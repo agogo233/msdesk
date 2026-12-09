@@ -5,9 +5,10 @@
 import {
   loadAuthSession,
   loadServerSettings,
-  resolveDefaultRelayUrl,
+  sanitizeRelayUrlsForPage,
   saveServerSettings,
 } from "./api.js";
+import { RemoteCursorRenderer } from "./cursor.js";
 import { StreamingFileManager } from "./files.js";
 import { RemoteInputController } from "./input.js";
 import { DisplayVideoDecoder, OpusAudioPlayer, probeHevcSupport } from "./media.js";
@@ -20,10 +21,10 @@ import {
   syncAccountAndDevices,
   wireConsoleEvents,
 } from "./ui_console.js";
+import { abortLinkDiagnosis, handleDiagProbeResponse } from "./diag_probe.js";
 import {
   loadRemoteDir,
   renderAppsV2List,
-  renderDiagResult,
   renderDisplayTabs,
   renderTransferList,
   updateSignalAndHud,
@@ -42,6 +43,7 @@ const state = {
   transport: null,
   decoders: new Map(),
   audio: new OpusAudioPlayer(),
+  cursor: new RemoteCursorRenderer(),
   input: null,
   popout: null,
   files: null,
@@ -86,6 +88,7 @@ function applyTheme(theme) {
   document.documentElement.dataset.theme = valid;
   $("set-theme").value = valid;
   state.settings = saveServerSettings({ theme: valid });
+  state.popout?.syncThemeToPopup(valid);
 }
 
 function closePopovers() {
@@ -177,41 +180,14 @@ function handleControlEvent(msg) {
   if (msg.DisplayTopology) {
     state.displays = msg.DisplayTopology;
     renderDisplayTabs(state);
+  } else if (msg.CursorShape) {
+    const css = state.cursor.toCssCursor(msg.CursorShape);
+    $("remote-canvas").style.cursor = css;
+    state.popout?.syncCursorToPopup(css);
   } else if (msg.ClipboardUpdate) {
     state.input?.applyRemoteClipboard(msg.ClipboardUpdate);
-  } else if (msg.DiagProbeResponse && state.pendingDiagProbe) {
-    const res = msg.DiagProbeResponse;
-    const elapsedUs = Math.max(1, Math.round(performance.now() * 1000) - state.pendingDiagProbe.startUs);
-    const report = {
-      path_mode:
-        state.telemetry.linkMode === "p2p_lan"
-          ? "Lan"
-          : state.telemetry.linkMode === "p2p_wan"
-            ? "DirectIpv4"
-            : "Relay",
-      rtt_avg_ms: state.telemetry.rttMs || Math.round(elapsedUs / 1000),
-      rtt_min_ms: state.telemetry.rttMs || 1,
-      rtt_max_ms: state.telemetry.rttMs || 1,
-      jitter_ms: 2,
-      uplink_mbps: (state.pendingDiagProbe.upBytes * 8) / elapsedUs,
-      downlink_mbps: ((res.downlink_payload?.length || 0) * 8) / elapsedUs,
-      loss_percent: 0,
-      local_env: {
-        nat_kind: "Unknown",
-        has_global_ipv6: false,
-        tun_interface: null,
-        proxy_detected: false,
-        hw_encode: false,
-        capture_backend: "browser",
-        missing_permissions: [],
-      },
-      remote_env: res.host_env,
-      same_lan_mdns_missed: false,
-    };
-    const endpoints = [state.settings.serverUrl, state.settings.relayUrl].filter(Boolean);
-    state.lastDiagBundle = state.transport.wasm.wasm_evaluate_diagnosis(report, endpoints);
-    state.pendingDiagProbe = null;
-    renderDiagResult(state);
+  } else if (msg.DiagProbeResponse) {
+    handleDiagProbeResponse(state, msg.DiagProbeResponse, showToast);
   } else if (msg.AppsCatalogV2) {
     state.appsV2 = msg.AppsCatalogV2.apps || [];
     renderAppsV2List(state, closePopovers, showToast);
@@ -276,11 +252,16 @@ async function startSession({
     }
 
     if (relayUrlOverride) relayUrls.push(relayUrlOverride);
-    const defaultRelay = resolveDefaultRelayUrl(state.settings.serverUrl, state.settings.relayUrl);
-    if (defaultRelay && !relayUrls.includes(defaultRelay)) relayUrls.push(defaultRelay);
+    const safeRelayUrls = sanitizeRelayUrlsForPage(relayUrls, {
+      pageOrigin: window.location.origin,
+      pageProtocol: window.location.protocol,
+      serverUrl: state.settings.serverUrl,
+      customRelayUrl: state.settings.relayUrl,
+    });
     if (!endpointId) throw new Error("请输入对端 EndpointId 或 nnd1: 分享票据");
 
     const transport = new NnDeskHybridTransport({
+      getActiveDisplayId: () => state.activeDisplayId,
       onStep: (_s, detail) => { $("connecting-detail").textContent = detail; },
       onStatus: (_s, detail) => { if (!$("connecting-card").hidden) $("connecting-detail").textContent = detail; },
       onVideoFrame: (pkt) => handleVideoPacket(pkt),
@@ -311,7 +292,7 @@ async function startSession({
 
     const { bootstrap } = await transport.connect({
       endpointId,
-      relayUrls,
+      relayUrls: safeRelayUrls,
       authMethod,
       credential: effectiveCred,
       viewOnly,
@@ -361,6 +342,8 @@ function mountSessionControllers() {
     getActiveDisplayId: () => state.activeDisplayId,
     getRemoteOs: () => state.remoteOs,
     getTransport: () => state.transport,
+    isViewOnly: () => state.viewOnly,
+    shouldSwapCtrlCmd: () => state.settings.swapCtrlCmd !== false,
     onStateChange: (mode) => {
       if (mode === "popup" || mode === "pip") {
         $("stage-banner-text").textContent =
@@ -376,6 +359,7 @@ function mountSessionControllers() {
       }
     },
     onPopupFilesDrop: (files, dropTarget) => handleDroppedFiles(files, dropTarget),
+    onPopupClipboardText: (text) => state.input?.pushExplicitClipboardText(text),
   });
 
   state.files = new StreamingFileManager(
@@ -401,6 +385,16 @@ function mountSessionControllers() {
         const show = $("popover-control").hidden;
         closePopovers();
         $("popover-control").hidden = !show;
+      } else if ((code === "ArrowLeft" || code === "ArrowRight") && state.displays.length > 1) {
+        const idx = state.displays.findIndex((d) => d.id === state.activeDisplayId);
+        const step = code === "ArrowLeft" ? -1 : 1;
+        const next = state.displays[(Math.max(0, idx) + step + state.displays.length) % state.displays.length];
+        if (next && next.id !== state.activeDisplayId) {
+          state.activeDisplayId = next.id;
+          state.transport?.sendControlMsg({ SwitchDisplay: { display_id: next.id } });
+          renderDisplayTabs(state);
+          showToast(`已切换至 ${next.name}`, 1800);
+        }
       }
     },
     onFileDrop: (phase, files, dropTarget) => {
@@ -418,11 +412,13 @@ function mountSessionControllers() {
  * 彻底关闭当前会话并回收所有解码器、弹出窗、输入监听器与 QUIC/WebRTC 资源。
  */
 function closeSession(hideView = true) {
+  abortLinkDiagnosis(state);
   if (state.timerInterval) clearInterval(state.timerInterval);
   state.timerInterval = null;
   state.input?.releaseAllModifiers();
   state.input?.destroy();
   state.input = null;
+  state.cursor.reset($("remote-canvas"));
   state.popout?.destroy();
   state.popout = null;
   for (const dec of state.decoders.values()) dec.close();
@@ -455,7 +451,9 @@ async function bootstrapApp() {
   });
   renderRecentChips();
 
-  if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).catch(() => {});
+  }
 
   state.hevcSupported = await probeHevcSupport();
   $("cap-webcodecs").textContent =
