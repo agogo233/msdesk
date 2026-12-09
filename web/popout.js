@@ -1,0 +1,330 @@
+// @author kongweiguang
+// 独立系统窗口（`popup.html`）与 Document Picture-in-Picture 跨窗零掉帧渲染控制器。
+//
+// 核心原理：Chromium 在主标签页被遮挡或切后台时会冻结主标签的 `requestAnimationFrame`，
+// 导致跨窗 `drawImage` 卡顿甚至停摆。本模块在主页面解码产出 GPU `VideoFrame` 后，通过同源
+// `frame.clone()` 把轻量引用交给前台弹窗自身的 `window.__nndeskSubmitFrame`，由弹窗在自己
+// 前台可见的 `requestAnimationFrame` 中绘制并立即 `close()`；关闭弹窗时主画布立刻接管并
+// 保留最后一帧零黑屏收回。
+
+/**
+ * 跨窗弹出窗与 Document PiP 管理器。
+ */
+export class SessionPopoutManager {
+  constructor({
+    mainCanvas,
+    getHostName,
+    getActiveDisplayId,
+    getRemoteOs,
+    getTransport,
+    onStateChange,
+    onPopupFilesDrop,
+  }) {
+    this.mainCanvas = mainCanvas;
+    this.mainCtx = mainCanvas.getContext("2d", { alpha: false });
+    this.getHostName = getHostName;
+    this.getActiveDisplayId = getActiveDisplayId;
+    this.getRemoteOs = getRemoteOs;
+    this.getTransport = getTransport;
+    this.onStateChange = onStateChange;
+    this.onPopupFilesDrop = onPopupFilesDrop;
+
+    this.popupWin = null;
+    this.pipWin = null;
+    this.pipCanvas = null;
+    this.pipCtx = null;
+    this.pendingMainFrame = null;
+    this.mainRaf = 0;
+
+    // 暴露给同源子窗查找主控页
+    window.__nndeskMaster = true;
+    this.onMessageBound = (ev) => this.handlePopupMessage(ev);
+    window.addEventListener("message", this.onMessageBound);
+  }
+
+  /**
+   * 判断当前是否处于独立系统弹窗或 Document PiP 模式。
+   */
+  isDetached() {
+    return Boolean((this.popupWin && !this.popupWin.closed) || (this.pipWin && !this.pipWin.closed));
+  }
+
+  /**
+   * 接收解码产出的 GPU `VideoFrame` 并路由到活跃目标（独立弹窗 / Document PiP / 主画布），
+   * 确保无论走哪条分支最终都严格调用 `frame.close()` 绝不泄漏显存。
+   */
+  presentVideoFrame(displayId, frame) {
+    if (!frame) return;
+
+    // 1. 独立系统弹出窗：通过同源 `frame.clone()` 移交前台弹窗自身的 rAF 渲染，彻底绕过后台冻结
+    if (this.popupWin && !this.popupWin.closed && typeof this.popupWin.__nndeskSubmitFrame === "function") {
+      try {
+        const cloned = typeof frame.clone === "function" ? frame.clone() : null;
+        if (cloned) {
+          this.popupWin.__nndeskSubmitFrame(displayId, cloned);
+        } else if (typeof this.popupWin.__nndeskDrawNow === "function") {
+          this.popupWin.__nndeskDrawNow(displayId, frame);
+        }
+      } catch {}
+      // 同时在主画布留存低频快照（保证弹窗关闭瞬间零黑屏无缝收回）
+      this.queueMainFrame(frame);
+      return;
+    }
+
+    // 2. Document Picture-in-Picture 置顶小窗：直接在 PiP 前台窗口绘制
+    if (this.pipWin && !this.pipWin.closed && this.pipCanvas && this.pipCtx) {
+      try {
+        const fw = frame.displayWidth || frame.codedWidth || 0;
+        const fh = frame.displayHeight || frame.codedHeight || 0;
+        if (fw > 0 && fh > 0) {
+          if (this.pipCanvas.width !== fw || this.pipCanvas.height !== fh) {
+            this.pipCanvas.width = fw;
+            this.pipCanvas.height = fh;
+          }
+          this.pipCtx.drawImage(frame, 0, 0);
+        }
+      } catch {}
+      this.queueMainFrame(frame);
+      return;
+    }
+
+    // 3. 常规主画布模式
+    this.queueMainFrame(frame);
+  }
+
+  /**
+   * 将帧排队到主画布的 `requestAnimationFrame`（若已存在待绘旧帧则立即 `close()` 防积压）。
+   */
+  queueMainFrame(frame) {
+    if (this.pendingMainFrame) {
+      try {
+        this.pendingMainFrame.close();
+      } catch {}
+    }
+    this.pendingMainFrame = frame;
+    if (!this.mainRaf) {
+      this.mainRaf = requestAnimationFrame(() => {
+        this.mainRaf = 0;
+        const f = this.pendingMainFrame;
+        this.pendingMainFrame = null;
+        if (!f) return;
+        try {
+          const fw = f.displayWidth || f.codedWidth || 0;
+          const fh = f.displayHeight || f.codedHeight || 0;
+          if (fw > 0 && fh > 0) {
+            if (this.mainCanvas.width !== fw || this.mainCanvas.height !== fh) {
+              this.mainCanvas.width = fw;
+              this.mainCanvas.height = fh;
+            }
+            this.mainCtx.drawImage(f, 0, 0);
+          }
+        } finally {
+          try {
+            f.close();
+          } catch {}
+        }
+      });
+    }
+  }
+
+  /**
+   * 打开 1:1 独立系统窗口（`popup.html`）；已打开时直接前置聚焦。
+   */
+  openSystemPopup() {
+    if (this.popupWin && !this.popupWin.closed) {
+      this.popupWin.focus();
+      return true;
+    }
+    this.closePip();
+    const disp = this.getActiveDisplayId();
+    const w = Math.min(screen.availWidth - 40, Math.max(960, this.mainCanvas.width || 1280));
+    const h = Math.min(screen.availHeight - 60, Math.max(600, (this.mainCanvas.height || 720) + 36));
+    const url = `./popup.html?display=${encodeURIComponent(disp)}&os=${encodeURIComponent(this.getRemoteOs())}&host=${encodeURIComponent(this.getHostName())}`;
+    const win = window.open(url, `nndesk_popout_${disp}`, `popup=yes,width=${w},height=${h},resizable=yes`);
+    if (!win) return false;
+
+    this.popupWin = win;
+    const poll = setInterval(() => {
+      if (!this.popupWin || this.popupWin.closed) {
+        clearInterval(poll);
+        this.popupWin = null;
+        this.onStateChange?.("docked");
+        this.getTransport()?.requestIdrThrottled(this.getActiveDisplayId(), 3);
+      }
+    }, 350);
+    this.onStateChange?.("popup");
+    return true;
+  }
+
+  /**
+   * 进入 Document Picture-in-Picture 置顶悬浮窗（Chromium 116+）；不支持时返回 `false`。
+   */
+  async openDocumentPip() {
+    if (!window.documentPictureInPicture?.requestWindow) return false;
+    if (this.pipWin && !this.pipWin.closed) {
+      this.pipWin.focus();
+      return true;
+    }
+    this.closePopup();
+
+    const pip = await window.documentPictureInPicture.requestWindow({
+      width: 640,
+      height: 400,
+    });
+    const doc = pip.document;
+    doc.title = `${this.getHostName()} · nnDesk 画中画`;
+    doc.documentElement.dataset.theme = document.documentElement.dataset.theme || "system";
+
+    // 复用主站唯一样式令牌源 `styles.css`，零内联硬编码色值
+    const link = doc.createElement("link");
+    link.rel = "stylesheet";
+    link.href = new URL("./styles.css", window.location.href).href;
+    doc.head.appendChild(link);
+
+    const shell = doc.createElement("div");
+    shell.className = "session-view";
+
+    const bar = doc.createElement("header");
+    bar.className = "session-topbar";
+    const title = doc.createElement("span");
+    title.className = "session-host-name";
+    title.textContent = `${this.getHostName()} · 置顶画中画`;
+    const spacer = doc.createElement("div");
+    spacer.className = "topbar-spacer";
+    const dockBtn = doc.createElement("button");
+    dockBtn.type = "button";
+    dockBtn.className = "btn btn-sm";
+    dockBtn.textContent = "收回主舞台";
+    dockBtn.onclick = () => pip.close();
+    bar.append(title, spacer, dockBtn);
+
+    const stage = doc.createElement("main");
+    stage.className = "stage-wrap";
+    const canvas = doc.createElement("canvas");
+    canvas.className = "remote-canvas";
+    if (this.mainCanvas.width > 0 && this.mainCanvas.height > 0) {
+      canvas.width = this.mainCanvas.width;
+      canvas.height = this.mainCanvas.height;
+      canvas.getContext("2d", { alpha: false }).drawImage(this.mainCanvas, 0, 0);
+    }
+    stage.appendChild(canvas);
+    shell.append(bar, stage);
+    doc.body.appendChild(shell);
+
+    this.pipWin = pip;
+    this.pipCanvas = canvas;
+    this.pipCtx = canvas.getContext("2d", { alpha: false });
+    pip.addEventListener("pagehide", () => {
+      this.pipWin = null;
+      this.pipCanvas = null;
+      this.pipCtx = null;
+      this.onStateChange?.("docked");
+    });
+    this.onStateChange?.("pip");
+    return true;
+  }
+
+  /**
+   * 同步更新弹窗顶栏的链路状态（P2P/Relay 与 RTT）。
+   */
+  syncTelemetryToPopup(telemetry) {
+    if (this.popupWin && !this.popupWin.closed) {
+      this.popupWin.postMessage({ type: "nndesk_telemetry", telemetry }, window.location.origin);
+    }
+  }
+
+  /**
+   * 处理 `popup.html` 发回主页面的输入、快捷键、收回指令与文件拖拽上传。
+   */
+  handlePopupMessage(ev) {
+    if (ev.origin !== window.location.origin) return;
+    const msg = ev.data;
+    if (!msg || typeof msg !== "object") return;
+    const transport = this.getTransport();
+    if (!transport?.wasm) return;
+    const wasm = transport.wasm;
+
+    if (msg.type === "popup_ready") {
+      // 弹窗首屏立刻绘制主画布最后一帧实现 0ms 无黑屏切换
+      if (this.popupWin && !this.popupWin.closed && this.mainCanvas.width > 0) {
+        this.popupWin.__nndeskDrawNow?.(this.getActiveDisplayId(), this.mainCanvas);
+      }
+      transport.requestIdrThrottled(this.getActiveDisplayId(), 3);
+    } else if (msg.type === "popup_mouse_move") {
+      transport.sendDatagramBytes(
+        wasm.wasm_encode_mouse_move_dg(msg.seq || 1, msg.displayId, msg.x, msg.y)
+      );
+    } else if (msg.type === "popup_mouse_btn") {
+      transport.sendControlBytes(
+        wasm.wasm_encode_mouse_button(msg.button, msg.pressed, msg.displayId, msg.x, msg.y)
+      );
+    } else if (msg.type === "popup_wheel") {
+      transport.sendControlBytes(wasm.wasm_encode_mouse_wheel(msg.dx, msg.dy, true));
+    } else if (msg.type === "popup_key") {
+      const f = wasm.wasm_encode_key_frame(
+        msg.code,
+        msg.pressed,
+        msg.mods || 0,
+        msg.localOs || "windows",
+        this.getRemoteOs(),
+        true
+      );
+      if (f) transport.sendControlBytes(f);
+    } else if (msg.type === "popup_ime_text" && msg.text) {
+      transport.sendControlBytes(wasm.wasm_encode_unicode_text(msg.text));
+    } else if (msg.type === "popup_release_mods") {
+      transport.sendControlBytes(wasm.wasm_encode_release_modifiers());
+    } else if (msg.type === "popup_need_idr") {
+      transport.requestIdrThrottled(msg.displayId ?? this.getActiveDisplayId(), 3);
+    } else if (msg.type === "popup_dock_back") {
+      this.closePopup();
+    } else if (msg.type === "popup_files_drop" && msg.files?.length) {
+      this.onPopupFilesDrop?.(msg.files, msg.dropTarget);
+    }
+  }
+
+  /**
+   * 关闭独立系统弹窗。
+   */
+  closePopup() {
+    if (this.popupWin && !this.popupWin.closed) {
+      try {
+        this.popupWin.close();
+      } catch {}
+    }
+    this.popupWin = null;
+  }
+
+  /**
+   * 关闭 Document PiP 窗口。
+   */
+  closePip() {
+    if (this.pipWin && !this.pipWin.closed) {
+      try {
+        this.pipWin.close();
+      } catch {}
+    }
+    this.pipWin = null;
+    this.pipCanvas = null;
+    this.pipCtx = null;
+  }
+
+  /**
+   * 会话结束时回收所有弹窗、PiP 与未绘制的 GPU `VideoFrame`。
+   */
+  destroy() {
+    window.removeEventListener("message", this.onMessageBound);
+    this.closePopup();
+    this.closePip();
+    if (this.mainRaf) {
+      cancelAnimationFrame(this.mainRaf);
+      this.mainRaf = 0;
+    }
+    if (this.pendingMainFrame) {
+      try {
+        this.pendingMainFrame.close();
+      } catch {}
+      this.pendingMainFrame = null;
+    }
+  }
+}

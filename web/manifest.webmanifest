@@ -1,0 +1,22 @@
+{
+  "id": "/web/",
+  "name": "nnDesk Web",
+  "short_name": "nnDesk",
+  "description": "零安装浏览器远程桌面主控端 — WebRTC P2P 直连、WebCodecs 硬解与 64 KiB 流式文件传输",
+  "start_url": "/web/",
+  "scope": "/web/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "theme_color": "#2563EB",
+  "background_color": "#FFFFFF",
+  "categories": ["productivity", "utilities"],
+  "icons": [
+    {
+      "src": "./assets/nndesk-logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

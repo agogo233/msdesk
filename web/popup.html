@@ -1,0 +1,206 @@
+<!-- @author kongweiguang -->
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="system">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>nnDesk 独立远控窗口</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/nndesk-logo.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="session-view">
+    <header class="session-topbar">
+      <img class="brand-logo" src="./assets/nndesk-logo.svg" alt="nnDesk" />
+      <span id="pop-host" class="session-host-name">nnDesk</span>
+      <span id="pop-link" class="status-badge mono">连接中</span>
+      <div class="topbar-spacer"></div>
+      <button type="button" id="btn-pop-refresh" class="btn btn-sm btn-ghost">刷新画面</button>
+      <button type="button" id="btn-pop-dock" class="btn btn-sm">收回主舞台</button>
+    </header>
+    <main class="stage-wrap">
+      <canvas id="pop-canvas" class="remote-canvas" tabindex="0"></canvas>
+      <div id="pop-drop" class="drop-overlay" hidden>松手以 64 KiB 流式上传至远端窗口</div>
+    </main>
+    <textarea id="pop-ime" class="ime-proxy" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+  </div>
+
+  <script type="module">
+    // @author kongweiguang
+    // 独立系统窗口前景渲染器：在自身可见的 `requestAnimationFrame` 中绘制并立即 `close()`
+    // 来自主标签的克隆 GPU `VideoFrame`，彻底免疫 Chromium 后台标签 rAF 冻结。
+    import { pointerToUnitCoord, buildModifierBits } from "./input.js";
+    import { detectBrowserOs } from "./transport.js";
+
+    const params = new URLSearchParams(window.location.search);
+    const displayId = Number(params.get("display") || "0");
+    const hostName = params.get("host") || "nnDesk 远控";
+    const localOs = detectBrowserOs();
+    const origin = window.location.origin;
+
+    const canvas = document.getElementById("pop-canvas");
+    const ctx = canvas.getContext("2d", { alpha: false });
+    const ime = document.getElementById("pop-ime");
+    const dropOverlay = document.getElementById("pop-drop");
+    const linkEl = document.getElementById("pop-link");
+    document.getElementById("pop-host").textContent = hostName;
+    document.title = `${hostName} · nnDesk`;
+
+    let pendingFrame = null;
+    let rafId = 0;
+    let mouseSeq = 1;
+    let dragBtn = null;
+    let composing = false;
+
+    /**
+     * 安全关闭 GPU VideoFrame 或 ImageBitmap，避免显存泄漏。
+     */
+    function safeClose(src) {
+      if (src && typeof src.close === "function") {
+        try { src.close(); } catch {}
+      }
+    }
+
+    /**
+     * 向同源主页面回传输入与控制消息。
+     */
+    function sendMaster(msg) {
+      if (window.opener && !window.opener.closed) {
+        window.opener.postMessage(msg, origin);
+      }
+    }
+
+    /**
+     * 立即把帧源绘制到独立窗口画布。
+     */
+    function paintNow(src) {
+      const fw = src.displayWidth || src.codedWidth || src.width || 0;
+      const fh = src.displayHeight || src.codedHeight || src.height || 0;
+      if (fw <= 0 || fh <= 0) return;
+      if (canvas.width !== fw || canvas.height !== fh) {
+        canvas.width = fw;
+        canvas.height = fh;
+      }
+      ctx.drawImage(src, 0, 0);
+    }
+
+    // 主页面通过同源直接调用提交 cloned VideoFrame，在弹窗前台 rAF 绘制并关闭
+    window.__nndeskSubmitFrame = (_disp, ownedFrame) => {
+      if (!ownedFrame) return;
+      if (document.visibilityState === "hidden") {
+        safeClose(ownedFrame);
+        return;
+      }
+      if (pendingFrame) safeClose(pendingFrame);
+      pendingFrame = ownedFrame;
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = 0;
+          const f = pendingFrame;
+          pendingFrame = null;
+          if (!f) return;
+          try { paintNow(f); } finally { safeClose(f); }
+        });
+      }
+    };
+
+    window.__nndeskDrawNow = (_disp, src) => paintNow(src);
+
+    window.addEventListener("message", (ev) => {
+      if (ev.origin !== origin || !ev.data) return;
+      if (ev.data.type === "nndesk_telemetry") {
+        const t = ev.data.telemetry || {};
+        const tag = t.linkMode === "p2p_lan" ? "LAN P2P" : t.linkMode === "p2p_wan" ? "WAN P2P" : "RELAY";
+        linkEl.textContent = t.rttMs ? `${tag} · ${t.rttMs}ms` : tag;
+      }
+    });
+
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    canvas.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      canvas.setPointerCapture?.(e.pointerId);
+      ime.focus({ preventScroll: true });
+      const pt = pointerToUnitCoord(e, canvas);
+      dragBtn = e.button === 2 ? 2 : e.button === 1 ? 1 : 0;
+      sendMaster({ type: "popup_mouse_btn", displayId, button: dragBtn, pressed: true, x: pt.x, y: pt.y });
+    });
+    canvas.addEventListener("pointermove", (e) => {
+      const pt = pointerToUnitCoord(e, canvas);
+      sendMaster({ type: "popup_mouse_move", displayId, seq: mouseSeq++, x: pt.x, y: pt.y });
+    });
+    const endDrag = (e) => {
+      if (dragBtn === null) return;
+      const btn = dragBtn;
+      dragBtn = null;
+      const pt = pointerToUnitCoord(e, canvas);
+      sendMaster({ type: "popup_mouse_btn", displayId, button: btn, pressed: false, x: pt.x, y: pt.y });
+    };
+    canvas.addEventListener("pointerup", endDrag);
+    canvas.addEventListener("pointercancel", endDrag);
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const s = e.deltaMode === 1 ? 40 : 1.5;
+      sendMaster({ type: "popup_wheel", dx: Math.round(-e.deltaX * s), dy: Math.round(-e.deltaY * s) });
+    }, { passive: false });
+
+    canvas.addEventListener("dragover", (e) => { e.preventDefault(); dropOverlay.hidden = false; });
+    canvas.addEventListener("dragleave", () => { dropOverlay.hidden = true; });
+    canvas.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropOverlay.hidden = true;
+      const pt = pointerToUnitCoord(e, canvas);
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (files.length) {
+        sendMaster({
+          type: "popup_files_drop",
+          files,
+          dropTarget: { displayId, xNorm: Math.round(pt.x * 65535), yNorm: Math.round(pt.y * 65535) },
+        });
+      }
+    });
+
+    ime.addEventListener("keydown", (e) => {
+      if (composing || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      sendMaster({ type: "popup_key", code: e.code, pressed: true, mods: buildModifierBits(e), localOs });
+    });
+    ime.addEventListener("keyup", (e) => {
+      if (composing || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      sendMaster({ type: "popup_key", code: e.code, pressed: false, mods: buildModifierBits(e), localOs });
+    });
+    ime.addEventListener("compositionstart", () => { composing = true; });
+    ime.addEventListener("compositionend", (e) => {
+      composing = false;
+      const text = e.data || ime.value;
+      ime.value = "";
+      if (text) sendMaster({ type: "popup_ime_text", text });
+    });
+
+    /**
+     * 失焦或关窗前无条件补发按住的鼠标键抬起与修饰键全释放，杜绝远端卡拖拽或卡键。
+     */
+    function releaseDragAndModifiers() {
+      if (dragBtn !== null) {
+        const btn = dragBtn;
+        dragBtn = null;
+        sendMaster({ type: "popup_mouse_btn", displayId, button: btn, pressed: false, x: 0.5, y: 0.5 });
+      }
+      sendMaster({ type: "popup_release_mods" });
+    }
+
+    window.addEventListener("blur", () => releaseDragAndModifiers());
+    window.addEventListener("beforeunload", () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      safeClose(pendingFrame);
+      pendingFrame = null;
+      releaseDragAndModifiers();
+    });
+
+    document.getElementById("btn-pop-refresh").onclick = () => sendMaster({ type: "popup_need_idr", displayId });
+    document.getElementById("btn-pop-dock").onclick = () => sendMaster({ type: "popup_dock_back" });
+
+    sendMaster({ type: "popup_ready", displayId });
+  </script>
+</body>
+</html>

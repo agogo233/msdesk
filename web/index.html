@@ -1,0 +1,377 @@
+<!-- @author kongweiguang -->
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="system">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>nnDesk Web — 零安装浏览器远程桌面</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/nndesk-logo.svg" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="console-shell" class="app-shell">
+    <!-- 40px 极简品牌顶栏（对齐 design.md §2.1） -->
+    <header class="console-header">
+      <div class="brand-group">
+        <img class="brand-logo" src="./assets/nndesk-logo.svg" alt="nnDesk" />
+        <span class="brand-name">nnDesk</span>
+        <span class="tag-soft">Web</span>
+      </div>
+      <div class="header-actions">
+        <button type="button" id="btn-theme-cycle" class="icon-btn" title="切换浅色 / 深色 / 跟随系统">◐</button>
+        <button type="button" id="btn-nav-account" class="account-pill">
+          <span id="account-dot" class="dot"></span>
+          <span id="account-label">登录账号</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="console-body">
+      <!-- 228px 左侧导航栏 -->
+      <aside class="sidebar">
+        <div class="nav-section-title">我的设备</div>
+        <div id="sidebar-device-list"></div>
+        <button type="button" class="nav-item" data-nav="devices">
+          <span class="nav-item-name">全部设备</span>
+        </button>
+
+        <div class="nav-section-title">远程协助</div>
+        <button type="button" class="nav-item active" data-nav="assist">
+          <span class="nav-item-name">开始协助</span>
+        </button>
+
+        <div class="sidebar-spacer"></div>
+        <div class="sidebar-footer">
+          <button type="button" class="nav-item" data-nav="settings">
+            <span class="nav-item-name">设置</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- 右侧主内容区 -->
+      <main class="console-main">
+        <div class="panel-max">
+          <!-- 视图 1：远程协助（默认首屏，免登录直连） -->
+          <section id="view-assist">
+            <div class="page-title-row">
+              <h1 class="page-title">远程协助</h1>
+              <span class="status-badge">端到端加密 · 零安装直连</span>
+            </div>
+            <div class="card">
+              <div class="card-title">连接远端主机</div>
+              <div class="assist-bar">
+                <input id="assist-target" class="field mono" placeholder="粘贴 nnd1:... 协助票据、EndpointId 或整段分享口令" autocomplete="off" />
+                <input id="assist-cred" class="field mono" type="password" placeholder="6 位 PIN / 密码" autocomplete="off" />
+                <button type="button" id="btn-assist-connect" class="btn btn-primary">发起连接 →</button>
+              </div>
+              <p class="hint">支持自动拆解微信/飞书分享口令；若为同账号已信任设备，密码留空即可免密直连。</p>
+              <div id="recent-chips" class="chip-row"></div>
+            </div>
+
+            <div class="grid-2">
+              <div class="card">
+                <div class="card-title">本机浏览器节点</div>
+                <div class="form-row">
+                  <label class="field-label">持久化 Ed25519 EndpointId（localStorage）</label>
+                  <div style="display:flex;gap:6px;">
+                    <input id="local-ep-display" class="field mono" readonly value="首次连接或登录时生成" />
+                    <button type="button" id="btn-copy-local-ep" class="btn">复制</button>
+                  </div>
+                </div>
+                <p class="hint">登录自建服务器后自动注册为同账号主控节点，支持同账号桌面主机免 PIN 信任直连。</p>
+              </div>
+              <div class="card">
+                <div class="card-title">传输与解码能力</div>
+                <p id="cap-webcodecs" class="hint">WebCodecs：检测中...</p>
+                <p id="cap-webrtc" class="hint">WebRTC P2P：就绪（部分可靠媒体通道零队头阻塞）</p>
+                <p id="cap-fsa" class="hint">大文件直写：检测中...</p>
+              </div>
+            </div>
+          </section>
+
+          <!-- 视图 2：设备详情 / 全部设备（登录账号同步列表） -->
+          <section id="view-devices" hidden>
+            <div class="page-title-row">
+              <span id="dev-status-badge" class="status-badge"><span class="dot"></span>离线</span>
+              <h1 id="dev-title" class="page-title">我的设备</h1>
+              <div class="topbar-spacer"></div>
+              <button type="button" id="btn-sync-devices" class="btn btn-sm">同步设备</button>
+            </div>
+
+            <div id="dev-empty-card" class="card">
+              <div class="card-title">登录账号以同步你的受控电脑</div>
+              <p class="hint">登录后将自动把当前浏览器注册为同账号主控节点，一键免密直连在线设备。</p>
+              <div style="margin-top:12px;">
+                <button type="button" id="btn-goto-account" class="btn btn-primary">前往登录 →</button>
+              </div>
+            </div>
+
+            <div id="dev-hero-shell" class="hero-shell" hidden>
+              <div class="hero-preview">
+                <div id="dev-hero-os" class="hero-meta mono"></div>
+                <button type="button" id="btn-dev-connect" class="btn btn-primary">进入桌面 →</button>
+                <div id="dev-hero-hint" class="hero-meta">同账号 Ed25519 信任免密直连</div>
+              </div>
+              <div class="hero-actions">
+                <button type="button" id="btn-dev-viewonly" class="hero-action-btn">观看模式</button>
+                <button type="button" id="btn-dev-files" class="hero-action-btn">文件传输</button>
+                <button type="button" id="btn-dev-force-relay" class="hero-action-btn">安全中转连接</button>
+                <button type="button" id="btn-dev-copy-ep" class="hero-action-btn">复制节点 ID</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- 视图 3：账号与同步（对接 /api/v1/*） -->
+          <section id="view-account" hidden>
+            <div class="page-title-row">
+              <h1 class="page-title">账号与同步</h1>
+            </div>
+
+            <div id="account-logged-out" class="card">
+              <div class="card-title">登录或注册 nnDesk Server 账号</div>
+              <div class="form-row">
+                <label class="field-label">服务器地址（默认同源）</label>
+                <input id="acc-server-url" class="field mono" placeholder="https://desk.example.com" />
+              </div>
+              <div class="grid-2">
+                <div class="form-row">
+                  <label class="field-label">用户名</label>
+                  <input id="acc-username" class="field" autocomplete="username" />
+                </div>
+                <div class="form-row">
+                  <label class="field-label">密码</label>
+                  <input id="acc-password" class="field" type="password" autocomplete="current-password" />
+                </div>
+              </div>
+              <div id="acc-invite-row" class="form-row" hidden>
+                <label class="field-label">邀请码（如服务器开启邀请注册）</label>
+                <input id="acc-invite" class="field mono" />
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <button type="button" id="btn-acc-submit" class="btn btn-primary">登录</button>
+                <button type="button" id="btn-acc-toggle-mode" class="btn btn-ghost">切换为注册新账号</button>
+              </div>
+              <p class="hint">不登录也可在「远程协助」页直接使用 nnd1: 票据与 6 位 PIN 连接任意主机。</p>
+            </div>
+
+            <div id="account-logged-in" class="card" hidden>
+              <div class="card-title" id="acc-user-title">已登录</div>
+              <p id="acc-user-meta" class="hint mono"></p>
+              <div style="display:flex;gap:8px;margin-top:12px;">
+                <button type="button" id="btn-acc-sync-now" class="btn">立即同步设备</button>
+                <button type="button" id="btn-acc-logout" class="btn btn-danger">退出登录</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- 视图 4：网络与偏好设置 -->
+          <section id="view-settings" hidden>
+            <div class="page-title-row">
+              <h1 class="page-title">设置</h1>
+            </div>
+            <div class="card">
+              <div class="card-title">网络与中继</div>
+              <div class="form-row">
+                <label class="field-label">自建 nnDesk Server 地址</label>
+                <div style="display:flex;gap:8px;">
+                  <input id="set-server-url" class="field mono" placeholder="留空默认当前同源站点" />
+                  <button type="button" id="btn-test-server" class="btn">测试连通性</button>
+                </div>
+                <p id="set-server-probe" class="hint"></p>
+              </div>
+              <div class="form-row">
+                <label class="field-label">自定义 iroh-relay 地址（留空自动走同源 /relay）</label>
+                <input id="set-relay-url" class="field mono" placeholder="https://your-host/relay" />
+              </div>
+              <div class="grid-2">
+                <div class="form-row">
+                  <label class="field-label">自定义 STUN / TURN（可选）</label>
+                  <input id="set-ice-url" class="field mono" placeholder="turn:turn.example.com:3478" />
+                </div>
+                <div class="form-row">
+                  <label class="field-label">TURN 账号 / 凭据（可选）</label>
+                  <div style="display:flex;gap:6px;">
+                    <input id="set-ice-user" class="field" placeholder="username" />
+                    <input id="set-ice-cred" class="field" type="password" placeholder="credential" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">外观与键盘</div>
+              <div class="grid-2">
+                <div class="form-row">
+                  <label class="field-label">主题模式</label>
+                  <select id="set-theme" class="field">
+                    <option value="system">跟随系统</option>
+                    <option value="light">浅色（陶瓷白）</option>
+                    <option value="dark">深色（深空炭）</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label class="field-label">跨系统快捷键映射</label>
+                  <label style="display:flex;align-items:center;gap:8px;height:34px;cursor:pointer;">
+                    <input id="set-swap-mod" type="checkbox" checked />
+                    <span>Win/Linux ↔ macOS 自动互换 Ctrl / Cmd</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- 远程桌面会话视图（36px 超薄顶栏 + 95%+ 远端画面 + 穿透式等宽 HUD） -->
+  <div id="session-view" class="session-view" hidden>
+    <header class="session-topbar">
+      <img class="brand-logo" src="./assets/nndesk-logo.svg" alt="nnDesk" />
+      <span id="sess-host-name" class="session-host-name">连接中</span>
+      <div id="sess-display-tabs" class="display-tabs"></div>
+      <div class="topbar-spacer"></div>
+      <button type="button" id="btn-signal-pill" class="signal-pill mono" title="网络详情与白话链路诊断">
+        <span id="sig-bars" class="sig-bars"><i></i><i></i><i></i></span>
+        <span id="sess-timer">00:00:00</span>
+      </button>
+      <button type="button" id="btn-sess-audio" class="icon-btn" title="本地音频开关">🔊</button>
+      <button type="button" id="btn-sess-files" class="icon-btn" title="文件传输与远端浏览">📁</button>
+      <button type="button" id="btn-sess-popout" class="icon-btn" title="弹出 1:1 独立系统窗口">❐</button>
+      <button type="button" id="btn-sess-pip" class="icon-btn" title="置顶画中画（Document PiP）">⧉</button>
+      <button type="button" id="btn-ctrl-center" class="btn btn-sm">控制中心</button>
+    </header>
+
+    <main id="stage-wrap" class="stage-wrap">
+      <canvas id="remote-canvas" class="remote-canvas" tabindex="0"></canvas>
+
+      <!-- 阶段连接轻卡片 -->
+      <div id="connecting-card" class="stage-card" hidden>
+        <div class="card-title" id="connecting-title">正在连接远端主机</div>
+        <p id="connecting-detail" class="hint">初始化中...</p>
+        <div style="margin-top:14px;">
+          <button type="button" id="btn-cancel-connect" class="btn">取消连接</button>
+        </div>
+      </div>
+
+      <!-- 弹出窗占位 / 断线非破坏条 -->
+      <div id="stage-banner" class="stage-banner" hidden>
+        <span id="stage-banner-text"></span>
+        <button type="button" id="btn-banner-action" class="btn btn-sm">操作</button>
+      </div>
+
+      <!-- 拖拽大文件上传遮罩 -->
+      <div id="stage-drop-overlay" class="drop-overlay" hidden>松手以 64 KiB 真流式上传至远端落点</div>
+
+      <!-- 右下角穿透式等宽性能 HUD -->
+      <div id="perf-hud" class="perf-hud" hidden>
+        <div id="hud-time">00:00:00</div>
+        <div id="hud-path">CONNECTING</div>
+        <div id="hud-fps">0 fps</div>
+        <div id="hud-bitrate">0.0 Mbps</div>
+        <div id="hud-rtt">-- ms</div>
+        <div id="hud-frm">-- ms frm.</div>
+        <div id="hud-res">--×--</div>
+      </div>
+
+      <!-- 顶栏悬浮层 1：网络详情与 8 分支白话诊断 -->
+      <div id="popover-network" class="popover wide" hidden>
+        <div class="menu-group-label">实时链路与编码</div>
+        <div id="net-detail-lines" class="diag-box mono"></div>
+        <div style="display:flex;gap:6px;margin-top:8px;">
+          <button type="button" id="btn-run-diag" class="btn btn-sm">无感链路诊断</button>
+          <button type="button" id="btn-toggle-hud" class="btn btn-sm">切换性能浮窗</button>
+        </div>
+        <div id="diag-result-box" class="diag-box" hidden>
+          <div id="diag-headline" style="font-weight:600;"></div>
+          <div id="diag-detail" class="hint"></div>
+          <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
+            <button type="button" id="btn-copy-clash" class="btn btn-sm">复制 Clash 规则</button>
+            <button type="button" id="btn-copy-surge" class="btn btn-sm">复制 Surge 规则</button>
+            <button type="button" id="btn-copy-ai-prompt" class="btn btn-sm">复制 AI 排障提示词</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 顶栏悬浮层 2：控制中心菜单 -->
+      <div id="popover-control" class="popover" hidden>
+        <div class="menu-group-label">画质与编解码</div>
+        <button type="button" class="menu-row" data-quality="30000:60"><span>原画 30M · 60fps</span></button>
+        <button type="button" class="menu-row" data-quality="14000:60"><span>超清 14M · 60fps</span></button>
+        <button type="button" class="menu-row" data-quality="8000:30"><span>高清 8M · 30fps</span></button>
+        <button type="button" class="menu-row" id="menu-force-h264"><span>切换 H.264 兼容编码</span></button>
+        <button type="button" class="menu-row" id="menu-refresh-idr"><span>刷新关键帧 (IDR)</span></button>
+
+        <div class="menu-sep"></div>
+        <div class="menu-group-label">窗口、视口与应用</div>
+        <button type="button" class="menu-row" id="menu-view-only"><span>切换观看模式</span><span id="menu-view-only-tag" class="mono">关</span></button>
+        <button type="button" class="menu-row" id="menu-mobile-fit"><span>单窗就地自适应</span><span id="menu-fit-tag" class="mono">关</span></button>
+        <button type="button" class="menu-row" id="menu-apps-v2"><span>快速启动远端应用 (拼音搜索)</span></button>
+        <div id="apps-v2-panel" class="diag-box" hidden>
+          <input id="apps-v2-search" class="field" placeholder="搜应用名 / 拼音 / 首字母 (如 wx)" />
+          <div id="apps-v2-list" style="max-height:160px;overflow-y:auto;margin-top:6px;"></div>
+        </div>
+
+        <div class="menu-sep"></div>
+        <div class="menu-group-label">快捷操作</div>
+        <button type="button" class="menu-row" id="menu-sync-clip"><span>同步本机剪贴板到远端</span></button>
+        <button type="button" class="menu-row" id="menu-cad"><span>发送 Ctrl + Alt + Del</span></button>
+        <button type="button" class="menu-row" id="menu-fullscreen"><span>全屏 (Ctrl+Alt+F)</span></button>
+        <div class="menu-sep"></div>
+        <button type="button" class="menu-row danger" id="menu-disconnect"><span>退出远控</span></button>
+      </div>
+    </main>
+
+    <!-- 手机浏览器紧凑触控快捷栏 -->
+    <div id="mobile-bar" class="mobile-bar" hidden>
+      <button type="button" id="mbtn-touch-mode" class="keycap">指针</button>
+      <button type="button" id="mbtn-ime" class="keycap">键盘</button>
+      <button type="button" class="keycap" data-mod="2">Ctrl</button>
+      <button type="button" class="keycap" data-mod="8">Cmd</button>
+      <button type="button" class="keycap" data-mod="4">Alt</button>
+      <button type="button" class="keycap" data-shortcut="copy">复制</button>
+      <button type="button" class="keycap" data-shortcut="paste">粘贴</button>
+      <button type="button" class="keycap" data-shortcut="esc">Esc</button>
+      <button type="button" class="keycap" data-shortcut="tab">Tab</button>
+    </div>
+
+    <!-- 右侧 400px 64 KiB 流式文件传输与远端浏览抽屉 -->
+    <div id="drawer-mask" class="drawer-mask" hidden></div>
+    <aside id="file-drawer" class="file-drawer" hidden>
+      <div class="drawer-head">
+        <strong>文件传输（64 KiB 流式）</strong>
+        <div style="display:flex;gap:6px;">
+          <label class="btn btn-sm btn-primary" style="cursor:pointer;">
+            上传文件
+            <input id="file-upload-input" type="file" multiple hidden />
+          </label>
+          <button type="button" id="btn-drawer-close" class="icon-btn">✕</button>
+        </div>
+      </div>
+      <div class="drawer-body">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <span class="field-label" style="margin:0;">传输任务</span>
+          <button type="button" id="btn-clear-transfers" class="btn btn-sm btn-ghost">清除已完结</button>
+        </div>
+        <div id="transfer-list"></div>
+
+        <div class="menu-sep"></div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin:8px 0 6px;">
+          <span id="fs-current-path" class="field-label mono" style="margin:0;overflow:hidden;text-overflow:ellipsis;">远端文件浏览器</span>
+          <div style="display:flex;gap:4px;">
+            <button type="button" id="btn-fs-up" class="btn btn-sm">上级</button>
+            <button type="button" id="btn-fs-refresh" class="btn btn-sm">刷新</button>
+          </div>
+        </div>
+        <div id="fs-entry-list"></div>
+      </div>
+    </aside>
+
+    <textarea id="ime-proxy" class="ime-proxy" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+  <script type="module" src="./ui.js"></script>
+</body>
+</html>
