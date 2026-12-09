@@ -145,8 +145,13 @@ export function handleDiagProbeResponse(state, res, showToast) {
     same_lan_mdns_missed: false,
   };
   const endpoints = [state.settings.serverUrl, state.settings.relayUrl].filter(Boolean);
-  state.lastDiagBundle = state.transport.wasm.wasm_evaluate_diagnosis(report, endpoints);
-  state.lastDiagMetrics = metrics;
-  abortLinkDiagnosis(state);
-  renderDiagResult(state);
+  try {
+    state.lastDiagBundle = state.transport.wasm.wasm_evaluate_diagnosis(report, endpoints);
+    state.lastDiagMetrics = metrics;
+  } catch (err) {
+    showToast?.(`链路诊断汇总失败：${err?.message || err}`, 3200);
+  } finally {
+    abortLinkDiagnosis(state);
+    renderDiagResult(state);
+  }
 }

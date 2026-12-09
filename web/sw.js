@@ -29,12 +29,20 @@ const PRECACHE_URLS = [
   "./assets/nndesk-logo.svg",
 ];
 
-// 安装阶段预缓存同版本外壳并立即激活，确保发版后 JS 胶水与 WASM 原子切换。
+// 安装阶段以 `cache: "no-cache"` 预缓存同版本外壳并立即激活，确保发版后 JS 胶水与 WASM 原子切换。
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(PRECACHE_URLS).catch(() => {}))
+      .then((cache) =>
+        Promise.all(
+          PRECACHE_URLS.map((url) =>
+            fetch(new Request(url, { cache: "no-cache" }))
+              .then((resp) => (resp.ok ? cache.put(url, resp) : undefined))
+              .catch(() => {})
+          )
+        )
+      )
       .then(() => self.skipWaiting())
   );
 });

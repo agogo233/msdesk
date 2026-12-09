@@ -242,13 +242,15 @@ async function startSession({
     let hostName = hostNameHint;
     const relayUrls = [];
 
+    const parsed = wasm.wasm_parse_share_input(endpointId);
+    if (parsed?.pin && !effectiveCred) effectiveCred = parsed.pin;
     if (endpointId.includes("nnd1:")) {
-      const parsed = wasm.wasm_parse_share_input(endpointId);
-      if (parsed.pin && !effectiveCred) effectiveCred = parsed.pin;
-      if (!parsed.ticket) throw new Error("无法解析 nnd1: 分享票据，请检查是否复制完整");
+      if (!parsed?.ticket) throw new Error("无法解析 nnd1: 分享票据，请检查是否复制完整");
       endpointId = parsed.ticket.address.endpoint_id;
       if (parsed.ticket.address.relay_url) relayUrls.push(parsed.ticket.address.relay_url);
       if (!hostName && parsed.ticket.device_name) hostName = parsed.ticket.device_name;
+    } else if (parsed?.bare_endpoint_id) {
+      endpointId = parsed.bare_endpoint_id;
     }
 
     if (relayUrlOverride) relayUrls.push(relayUrlOverride);
@@ -307,6 +309,10 @@ async function startSession({
           }
         : null,
     });
+    if (state.transport !== transport || transport.closed) {
+      transport.close(false);
+      return;
+    }
 
     state.remoteHostName = bootstrap.remote_host_name || hostName || endpointId.slice(0, 12);
     state.remoteOs = String(bootstrap.remote_os || "windows").toLowerCase();
@@ -326,6 +332,7 @@ async function startSession({
     $("mobile-bar").hidden = !isTouch;
     if (openFilesAfter) openFileDrawer();
   } catch (err) {
+    if (err?.message === "连接已取消") return;
     $("connecting-card").hidden = true;
     closeSession(false);
     showToast(`连接失败：${err?.message || err}`, 4200);
@@ -450,6 +457,8 @@ async function bootstrapApp() {
     toggleFullscreen,
   });
   renderRecentChips();
+
+  window.addEventListener("beforeunload", () => closeSession(false));
 
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).catch(() => {});

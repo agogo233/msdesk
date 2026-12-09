@@ -72,7 +72,7 @@ export class RemoteInputController {
     this.activeDragButton = null;
     this.lastClipHash = "";
     this.pasteSyncInFlight = false;
-    this.pendingPasteKeyUp = null;
+    this.pendingPasteQueue = [];
     this.touchLastY = 0;
     this.touchLastX = 0;
     this.touchVelY = 0;
@@ -298,7 +298,7 @@ export class RemoteInputController {
       const transport = this.getTransport();
       if (!transport?.wasm) return;
       const pt = pointerToUnitCoord(e, canvas);
-      const btn = e.button === 2 ? 2 : e.button === 1 ? 1 : 0;
+      const btn = e.button >= 0 && e.button <= 4 ? e.button : 0;
       this.activeDragButton = btn;
       transport.sendControlBytes(
         transport.wasm.wasm_encode_mouse_button(btn, true, this.getActiveDisplayId(), pt.x, pt.y)
@@ -424,22 +424,22 @@ export class RemoteInputController {
       );
       if (!frame) return;
       e.preventDefault();
-      // 粘贴前必须先等本地文本剪贴板发出再下发 KeyV，且保序缓冲期间抬起的 KeyV up
+      // 粘贴前先等本地文本剪贴板发出再下发 KeyV，并保序缓冲期间全部按键事件（含提前抬起的 Ctrl/Meta），杜绝快按退化为字符 'v'
       if (pressed && (e.ctrlKey || e.metaKey) && e.code === "KeyV") {
         this.pasteSyncInFlight = true;
-        this.pendingPasteKeyUp = null;
+        this.pendingPasteQueue = [];
         this.pushLocalClipboardTextWithTimeout(150).finally(() => {
           this.pasteSyncInFlight = false;
           if (!this.isViewOnly() && !transport.closed) {
             transport.sendControlBytes(frame);
-            if (this.pendingPasteKeyUp) transport.sendControlBytes(this.pendingPasteKeyUp);
+            for (const queued of this.pendingPasteQueue) transport.sendControlBytes(queued);
           }
-          this.pendingPasteKeyUp = null;
+          this.pendingPasteQueue = [];
         });
         return;
       }
-      if (!pressed && e.code === "KeyV" && this.pasteSyncInFlight) {
-        this.pendingPasteKeyUp = frame;
+      if (this.pasteSyncInFlight) {
+        this.pendingPasteQueue.push(frame);
         return;
       }
       transport.sendControlBytes(frame);

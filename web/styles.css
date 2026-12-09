@@ -410,10 +410,15 @@ button, input, select { font-family: inherit; font-size: var(--text-sm); color: 
 
 @media (max-width: 760px) {
   .console-body { flex-direction: column; }
-  .sidebar { width: 100%; flex: 0 0 auto; flex-direction: row; border-right: none; border-bottom: 1px solid var(--border); padding: 6px; }
-  .nav-section-title, .sidebar-spacer, .sidebar-footer { display: none; }
+  .sidebar { width: 100%; flex: 0 0 auto; flex-direction: row; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--border); padding: 6px; }
+  .nav-section-title, .sidebar-spacer { display: none; }
+  .sidebar-footer { display: contents; }
   .nav-item { width: auto; flex: 0 0 auto; }
   .console-main { padding: 14px; }
   .assist-bar, .grid-2 { grid-template-columns: 1fr; }
   .hero-actions { grid-template-columns: repeat(2, 1fr); }
+  .session-topbar { overflow-x: auto; scrollbar-width: none; }
+  .session-topbar::-webkit-scrollbar { display: none; }
+  .session-host-name { display: none; }
+  .session-topbar .btn-icon, .session-topbar .signal-pill, .session-topbar .btn { flex: 0 0 auto; }
 }

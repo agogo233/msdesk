@@ -187,7 +187,11 @@ export async function syncAccountAndDevices(state, showToast, quiet = false) {
     if (!quiet) showToast(`已同步 ${state.devices.length} 台设备`);
   } catch (err) {
     if (err.status === 401) {
-      await logoutAccount(state.auth.serverUrl, null);
+      if (state.heartbeatTimer) {
+        clearInterval(state.heartbeatTimer);
+        state.heartbeatTimer = null;
+      }
+      await logoutAccount(state.auth.serverUrl, null, "", { rotateIdentity: false });
       state.auth = null;
       syncAccountAndDevices(state, showToast, true);
       showToast("登录已过期，请重新登录");
@@ -291,10 +295,25 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
   $("btn-sync-devices").onclick = () =>
     withButtonBusy($("btn-sync-devices"), "同步中...", () => syncAccountAndDevices(state, showToast, false));
   $("btn-acc-logout").onclick = async () => {
-    await logoutAccount(state.auth?.serverUrl, state.auth?.token);
+    if (state.heartbeatTimer) {
+      clearInterval(state.heartbeatTimer);
+      state.heartbeatTimer = null;
+    }
+    let endpointId = $("local-ep-display")?.value?.trim() || "";
+    if (!endpointId) {
+      try {
+        const wasm = await ensureWasmLoaded();
+        endpointId = wasm.get_or_create_browser_identity()?.endpoint_id || "";
+      } catch {}
+    }
+    await logoutAccount(state.auth?.serverUrl, state.auth?.token, endpointId, {
+      rotateIdentity: true,
+    });
     state.auth = null;
+    state.devices = [];
+    if ($("local-ep-display")) $("local-ep-display").value = "";
     syncAccountAndDevices(state, showToast, true);
-    showToast("已退出登录");
+    showToast("已退出登录并解绑当前浏览器信任凭据");
   };
 
   const connectSelected = (extra = {}) => {

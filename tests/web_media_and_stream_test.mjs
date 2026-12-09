@@ -259,12 +259,58 @@ test("WebRtcP2pUpgrade 忽略已开通道时的迟到 soft_timeout 且音视频�
   assert.equal(idrReqs.length, 0);
   assert.equal(receivedVideos.length, 1);
 
-  // 硬回退信号应关闭 P2P 活跃态
+  // 硬回退信号应关闭 P2P 活跃态并彻底销毁 RTCPeerConnection 防止泄漏与复燃
+  let pcClosed = false;
+  up.pc.close = () => { pcClosed = true; };
   await up.handleSignal({ kind: "FallbackRelay", payload: "ice_failed" });
   assert.equal(up.active, false);
+  assert.equal(up.closed, true);
+  assert.equal(pcClosed, true);
 
   // 验证 CursorShape 不可见/空尺寸分支
   const cursor = new RemoteCursorRenderer();
   assert.equal(cursor.toCssCursor({ visible: false }), "none");
   assert.equal(cursor.toCssCursor({ visible: true, width: 0, height: 0, rgba_pixels: [] }), "default");
+});
+
+test("apiFetch 正确提取服务端嵌套 error.message 且 logoutAccount 先解绑 controller 并轮换本地密钥", async () => {
+  const { loginAccount, logoutAccount } = await import("../web/api.js");
+  const storage = new Map([["nndesk_web_ed25519_sk_v1", "deadbeef"]]);
+  globalThis.localStorage = {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  };
+
+  const calls = [];
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, method: init?.method || "GET" });
+    if (url.endsWith("/api/v1/auth/login")) {
+      return {
+        ok: false,
+        status: 401,
+        json: async () => ({ error: { code: "unauthorized", message: "用户名或密码错误" } }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ status: "ok" }) };
+  };
+  try {
+    await assert.rejects(
+      () => loginAccount("https://desk.example", "alice", "bad"),
+      (err) => err instanceof Error && err.message === "用户名或密码错误" && err.status === 401
+    );
+
+    await logoutAccount("https://desk.example", "tok-123", "ep-browser-1", { rotateIdentity: true });
+    assert.deepEqual(
+      calls.slice(1),
+      [
+        { url: "https://desk.example/api/v1/devices/ep-browser-1", method: "DELETE" },
+        { url: "https://desk.example/api/v1/auth/logout", method: "POST" },
+      ]
+    );
+    assert.equal(storage.has("nndesk_web_ed25519_sk_v1"), false);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
 });

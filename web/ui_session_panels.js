@@ -333,8 +333,8 @@ export function wireSessionEvents({
     state.transport.sendControlBytes(
       state.transport.wasm.wasm_encode_mobile_viewport_fit({
         enabled: next,
-        canvas_width_pt: Math.round(window.innerWidth),
-        canvas_height_pt: Math.round(window.innerHeight - 36),
+        canvas_width_pt: Math.max(1, Math.round(window.innerWidth)),
+        canvas_height_pt: Math.max(1, Math.round(window.innerHeight - 36)),
         device_pixel_ratio_x100: Math.round((window.devicePixelRatio || 1) * 100),
         is_tablet: window.innerWidth >= 768,
         font_zoom_delta: 0,

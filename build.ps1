@@ -29,10 +29,16 @@ function Invoke-Native {
 
 Write-Host "==> [1/4] 编译 nndesk-web -> wasm32-unknown-unknown (release)..." -ForegroundColor Cyan
 Push-Location $RootDir
+$prevRustFlags = $env:RUSTFLAGS
 try {
     $env:RUSTFLAGS = '--cfg getrandom_backend="wasm_js"'
     Invoke-Native "cargo" @("build", "--target", "wasm32-unknown-unknown", "--release") "cargo build wasm32"
 } finally {
+    if ($null -eq $prevRustFlags) {
+        Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+    } else {
+        $env:RUSTFLAGS = $prevRustFlags
+    }
     Pop-Location
 }
 
@@ -65,16 +71,17 @@ if ($wasmOpt) {
 
 Write-Host "==> [5/5] 计算产物内容哈希并原子注入 dist/sw.js 与 dist/transport.js ..." -ForegroundColor Cyan
 $hashInputFiles = Get-ChildItem -Recurse -File $DistDir |
-    Where-Object { $_.Extension -in @(".wasm", ".js", ".html", ".css") } |
-    Sort-Object FullName
-$sha = [System.Security.Cryptography.SHA256]::Create()
-$sb = New-Object System.Text.StringBuilder
+    Where-Object { $_.Extension -in @(".wasm", ".js", ".html", ".css") }
+$entries = New-Object System.Collections.Generic.List[string]
 foreach ($f in $hashInputFiles) {
     $fh = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
     $rel = $f.FullName.Substring($DistDir.Length + 1).Replace('\', '/')
-    [void]$sb.AppendLine("${rel}:${fh}")
+    $entries.Add("${rel}:${fh}")
 }
-$bytes = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())
+$entries.Sort([System.StringComparer]::Ordinal)
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$payload = if ($entries.Count -gt 0) { ($entries -join "`n") + "`n" } else { "" }
+$bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
 $buildHash = ([System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace("-", "").ToLowerInvariant()).Substring(0, 12)
 $sha.Dispose()
 

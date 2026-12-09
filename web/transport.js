@@ -86,6 +86,7 @@ export class NnDeskHybridTransport {
 
     onStep("loading_wasm", "正在加载零依赖 WASM 加密与协议内核...");
     this.wasm = await ensureWasmLoaded();
+    if (this.closed) throw new Error("连接已取消");
     const identity = this.wasm.get_or_create_browser_identity();
 
     const relayUrls = (opts.relayUrls || []).map((u) => String(u || "").trim()).filter(Boolean);
@@ -129,13 +130,18 @@ export class NnDeskHybridTransport {
       }
     };
 
-    this.iroh = await this.wasm.NnDeskIrohSession.connect(
+    const iroh = await this.wasm.NnDeskIrohSession.connect(
       JSON.stringify(connectCfg),
       onControl,
       onVideo,
       onDatagram,
       onStatus
     );
+    if (this.closed) {
+      try { iroh.close(); } catch {}
+      throw new Error("连接已取消");
+    }
+    this.iroh = iroh;
 
     this.bootstrap = JSON.parse(this.iroh.bootstrap_json() || "{}");
     this.linkMode = "relay";

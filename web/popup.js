@@ -32,7 +32,7 @@ let mouseSeq = 1;
 let dragBtn = null;
 let composing = false;
 let pasteInFlight = false;
-let pendingPasteKeyUp = null;
+let pendingPasteQueue = [];
 
 /**
  * 安全关闭 GPU VideoFrame 或 ImageBitmap，避免显存泄漏。
@@ -134,7 +134,7 @@ canvas.addEventListener("pointerdown", (e) => {
   canvas.setPointerCapture?.(e.pointerId);
   focusImeInput();
   const pt = pointerToUnitCoord(e, canvas);
-  dragBtn = e.button === 2 ? 2 : e.button === 1 ? 1 : 0;
+  dragBtn = e.button >= 0 && e.button <= 4 ? e.button : 0;
   sendMaster({ type: "popup_mouse_btn", displayId, button: dragBtn, pressed: true, x: pt.x, y: pt.y });
 });
 canvas.addEventListener("pointermove", (e) => {
@@ -194,17 +194,18 @@ function handleWindowKey(e, pressed) {
   };
   if (pressed && (e.ctrlKey || e.metaKey) && e.code === "KeyV") {
     pasteInFlight = true;
-    pendingPasteKeyUp = null;
+    pendingPasteQueue = [];
     syncClipboardBeforePaste(150).finally(() => {
       pasteInFlight = false;
       sendMaster(payload);
-      if (pendingPasteKeyUp) sendMaster(pendingPasteKeyUp);
-      pendingPasteKeyUp = null;
+      // 按原事件顺序补发粘贴同步期间到达的所有按键事件（含先抬起的 Ctrl/Meta 与 KeyV up），防止快按退化为裸字母 'v'
+      for (const queued of pendingPasteQueue) sendMaster(queued);
+      pendingPasteQueue = [];
     });
     return;
   }
-  if (!pressed && e.code === "KeyV" && pasteInFlight) {
-    pendingPasteKeyUp = payload;
+  if (pasteInFlight) {
+    pendingPasteQueue.push(payload);
     return;
   }
   sendMaster(payload);
@@ -240,7 +241,17 @@ function releaseDragAndModifiers() {
 }
 
 window.addEventListener("blur", () => releaseDragAndModifiers());
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) releaseDragAndModifiers();
+});
+const openerWatchTimer = setInterval(() => {
+  if (!window.opener || window.opener.closed) {
+    clearInterval(openerWatchTimer);
+    if (linkEl) linkEl.textContent = "主会话已断开";
+  }
+}, 1000);
 window.addEventListener("beforeunload", () => {
+  clearInterval(openerWatchTimer);
   if (rafId) cancelAnimationFrame(rafId);
   safeClose(pendingFrame);
   pendingFrame = null;

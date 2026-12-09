@@ -65,14 +65,20 @@ export class SessionPopoutManager {
 
     // 1. 独立系统弹出窗：通过同源 `frame.clone()` 移交前台弹窗自身的 rAF 渲染，彻底绕过后台冻结
     if (this.popupWin && !this.popupWin.closed && typeof this.popupWin.__nndeskSubmitFrame === "function") {
+      let cloned = null;
       try {
-        const cloned = typeof frame.clone === "function" ? frame.clone() : null;
+        cloned = typeof frame.clone === "function" ? frame.clone() : null;
         if (cloned) {
           this.popupWin.__nndeskSubmitFrame(displayId, cloned);
+          cloned = null;
         } else if (typeof this.popupWin.__nndeskDrawNow === "function") {
           this.popupWin.__nndeskDrawNow(displayId, frame);
         }
-      } catch {}
+      } catch {
+        try {
+          cloned?.close();
+        } catch {}
+      }
       // 同时在主画布留存低频快照（保证弹窗关闭瞬间零黑屏无缝收回）
       this.queueMainFrame(frame);
       return;
@@ -151,9 +157,11 @@ export class SessionPopoutManager {
     if (!win) return false;
 
     this.popupWin = win;
-    const poll = setInterval(() => {
+    if (this.popupPollTimer) clearInterval(this.popupPollTimer);
+    this.popupPollTimer = setInterval(() => {
       if (!this.popupWin || this.popupWin.closed) {
-        clearInterval(poll);
+        clearInterval(this.popupPollTimer);
+        this.popupPollTimer = null;
         this.popupWin = null;
         this.onStateChange?.("docked");
         this.getTransport()?.requestIdrThrottled(this.getActiveDisplayId(), 3);
@@ -332,6 +340,10 @@ export class SessionPopoutManager {
    * 关闭独立系统弹窗。
    */
   closePopup() {
+    if (this.popupPollTimer) {
+      clearInterval(this.popupPollTimer);
+      this.popupPollTimer = null;
+    }
     if (this.popupWin && !this.popupWin.closed) {
       try {
         this.popupWin.close();

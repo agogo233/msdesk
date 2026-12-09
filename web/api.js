@@ -244,7 +244,11 @@ async function apiFetch(baseUrl, path, { method = "GET", token = "", body = null
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    const msg = data?.message || data?.error || `请求失败（HTTP ${resp.status}）`;
+    const msg =
+      (typeof data?.error === "object" && data?.error?.message) ||
+      data?.message ||
+      (typeof data?.error === "string" ? data.error : "") ||
+      `请求失败（HTTP ${resp.status}）`;
     const err = new Error(msg);
     err.status = resp.status;
     throw err;
@@ -295,13 +299,25 @@ export async function registerAccount(baseUrl, username, password, inviteCode = 
 }
 
 /**
- * 退出登录（`POST /api/v1/auth/logout`）并清除本地会话。
+ * 退出登录：先从服务端解绑当前浏览器 `controller` 信任白名单节点，再吊销 Bearer Token，
+ * 并在显式登出时清除本地 Ed25519 私钥种子以防止公用浏览器残留免密远控权限。
  */
-export async function logoutAccount(baseUrl, token) {
+export async function logoutAccount(baseUrl, token, endpointId = "", { rotateIdentity = true } = {}) {
   try {
+    if (token && endpointId) {
+      await apiFetch(baseUrl, `/api/v1/devices/${encodeURIComponent(endpointId)}`, {
+        method: "DELETE",
+        token,
+      }).catch(() => {});
+    }
     if (token) await apiFetch(baseUrl, "/api/v1/auth/logout", { method: "POST", token });
   } finally {
     saveAuthSession(null);
+    if (rotateIdentity) {
+      try {
+        localStorage.removeItem("nndesk_web_ed25519_sk_v1");
+      } catch {}
+    }
   }
 }
 

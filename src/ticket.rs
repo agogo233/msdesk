@@ -128,14 +128,16 @@ pub fn secret_key_from_hex(secret_hex: &str) -> Result<SecretKey, String> {
     Ok(SecretKey::from_bytes(&bytes))
 }
 
-/// 生成全新的 32 字节密码学随机 Ed25519 私钥（64 位小写十六进制）。
+/// 生成全新的 32 字节全熵密码学随机 Ed25519 私钥（64 位小写十六进制）。
 ///
-/// 设计原因：使用 `uuid::Uuid::new_v4()` 两次拼装 32 字节熵，天然复用 `uuid` 在原生平台与
-/// `wasm32`（`js` feature → `crypto.getRandomValues`）上的加密随机源，无需分叉平台代码。
+/// 设计原因：采集 3 组 UUIDv4（共 366 bit CSPRNG 随机熵，自动复用原生与 wasm32 的 `crypto.getRandomValues`）
+/// 经 BLAKE3 压缩为均匀 256-bit 种子，消除直接拼接 UUIDv4 遗留的固定版本/变体位偏差。
 pub fn generate_secret_key_hex() -> String {
-    let mut seed = [0u8; 32];
-    seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let mut raw = [0u8; 48];
+    raw[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    raw[16..32].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    raw[32..48].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let seed = *blake3::hash(&raw).as_bytes();
     let sk = SecretKey::from_bytes(&seed);
     hex::encode(sk.to_bytes())
 }

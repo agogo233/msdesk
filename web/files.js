@@ -10,6 +10,21 @@ const BULK_KIND_FILE_BROWSER = 4;
 export const STREAM_CHUNK_BYTES = 64 * 1024;
 
 /**
+ * 生成 RFC 4122 UUIDv4；兼容局域网非 HTTPS 安全上下文（无 `crypto.randomUUID` 时回退 `getRandomValues`）。
+ */
+function safeRandomUuid() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/**
  * 将 `File.stream().getReader()` 产出的不定长字节块重新切分为严格 `<= 64 KiB` 的稳定分片生成器，
  * 保证每条 Plane 3 `Chunk` 载荷恒定且同时驻留内存不超过数个 64 KiB 块。
  */
@@ -134,7 +149,7 @@ export class StreamingFileManager {
     if (!transport || !transport.wasm) throw new Error("会话尚未连接");
     const wasm = transport.wasm;
 
-    const transferId = crypto.randomUUID();
+    const transferId = safeRandomUuid();
     const abortController = new AbortController();
     const task = {
       id: transferId,
@@ -266,7 +281,7 @@ export class StreamingFileManager {
       }
     }
 
-    const transferId = crypto.randomUUID();
+    const transferId = safeRandomUuid();
     const abortController = new AbortController();
     const task = {
       id: transferId,

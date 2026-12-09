@@ -123,6 +123,8 @@ export class WebRtcP2pUpgrade {
 
     const pc = new RTCPeerConnection({ iceServers, bundlePolicy: "max-bundle" });
     this.pc = pc;
+    this.offerSent = false;
+    this.fallbackTerminal = false;
     this.remoteDescApplied = false;
     this.pendingRemoteCandidates = [];
 
@@ -141,6 +143,7 @@ export class WebRtcP2pUpgrade {
     const checkReady = () => {
       if (
         !this.closed &&
+        !this.fallbackTerminal &&
         !this.active &&
         dcCtrl.readyState === "open" &&
         dcBulk.readyState === "open" &&
@@ -175,7 +178,8 @@ export class WebRtcP2pUpgrade {
     dcMedia.onclose = onDrop;
 
     pc.onicecandidate = (ev) => {
-      if (this.closed) return;
+      // Offer 发出前 150ms 收集到的候选已内联在 pc.localDescription.sdp 中，延后再 trickle 防被控端桥尚未建立而丢失
+      if (this.closed || !this.offerSent) return;
       if (!ev.candidate || !ev.candidate.candidate) {
         this.sendSignal("EndOfCandidates", "");
         return;
@@ -218,7 +222,11 @@ export class WebRtcP2pUpgrade {
       );
     });
     if (this.closed) return;
+    this.offerSent = true;
     this.sendSignal("Offer", pc.localDescription.sdp);
+    if (pc.iceGatheringState === "complete") {
+      this.sendSignal("EndOfCandidates", "");
+    }
 
     this.fallbackTimer = setTimeout(() => {
       if (!this.closed && !this.active) this.triggerFallback(false, "soft_timeout");
@@ -398,9 +406,12 @@ export class WebRtcP2pUpgrade {
     this.audioReasm?.reset();
     this.pFrameLockedDisplays.clear();
     if (hardTeardown) {
+      this.fallbackTerminal = true;
       if (notifyHost) this.sendSignal("FallbackRelay", reason || "fallback");
-      for (const sub of this.bulkSubstreams.values()) sub.finish();
-      this.bulkSubstreams.clear();
+      this.onFallback?.(reason);
+      // 硬回退必须立即释放 RTCPeerConnection 与 DataChannel，杜绝泄漏 UDP 套接字及迟到 onopen 脑裂复燃
+      this.close();
+      return;
     }
     this.onFallback?.(reason);
   }
