@@ -1,14 +1,15 @@
 // @author kongweiguang
 // 独立系统窗口前景渲染与输入控制器（外链脚本严格兼容 CSP `script-src 'self' 'wasm-unsafe-eval'`）：
 // - 在前台可见的 `requestAnimationFrame` 中绘制并 `close()` 主标签克隆的 GPU `VideoFrame`；
-// - 同步用户持久化浅/深主题、远端 `CursorShape` 光标、window 级键盘焦点与粘贴前剪贴板同步。
+// - 动态同步主窗切屏后的 `activeDisplayId`、多键鼠标 `pressedButtons` 对称释放、软键盘哨兵差量与剪贴板。
 
 import { loadServerSettings } from "./api.js";
 import { buildModifierBits, pointerToUnitCoord } from "./input.js";
+import { bindImeSentinelInput } from "./input_ime.js";
 import { detectBrowserOs } from "./transport.js";
 
 const params = new URLSearchParams(window.location.search);
-const displayId = Number(params.get("display") || "0");
+let activeDisplayId = Number(params.get("display") || "0");
 const hostName = params.get("host") || "nnDesk 远控";
 const localOs = detectBrowserOs();
 const origin = window.location.origin;
@@ -29,8 +30,10 @@ document.title = `${hostName} · nnDesk`;
 let pendingFrame = null;
 let rafId = 0;
 let mouseSeq = 1;
-let dragBtn = null;
+const pressedButtons = new Set();
+let lastCoord = { x: 0.5, y: 0.5 };
 let composing = false;
+let lastPhysicalKeyAt = 0;
 let pasteInFlight = false;
 let pendingPasteQueue = [];
 
@@ -89,8 +92,9 @@ async function syncClipboardBeforePaste(timeoutMs = 150) {
   } catch {}
 }
 
-// 主页面通过同源直接调用提交 cloned VideoFrame，在弹窗前台 rAF 绘制并关闭
-window.__nndeskSubmitFrame = (_disp, ownedFrame) => {
+// 主页面通过同源直接调用提交 cloned VideoFrame，动态同步 activeDisplayId 消除切屏后错屏点击
+window.__nndeskSubmitFrame = (disp, ownedFrame) => {
+  if (typeof disp === "number" && Number.isFinite(disp)) activeDisplayId = disp;
   if (!ownedFrame) return;
   if (document.visibilityState === "hidden") {
     safeClose(ownedFrame);
@@ -113,7 +117,10 @@ window.__nndeskSubmitFrame = (_disp, ownedFrame) => {
   }
 };
 
-window.__nndeskDrawNow = (_disp, src) => paintNow(src);
+window.__nndeskDrawNow = (disp, src) => {
+  if (typeof disp === "number" && Number.isFinite(disp)) activeDisplayId = disp;
+  paintNow(src);
+};
 
 window.addEventListener("message", (ev) => {
   if (ev.origin !== origin || !ev.data) return;
@@ -134,22 +141,32 @@ canvas.addEventListener("pointerdown", (e) => {
   canvas.setPointerCapture?.(e.pointerId);
   focusImeInput();
   const pt = pointerToUnitCoord(e, canvas);
-  dragBtn = e.button >= 0 && e.button <= 4 ? e.button : 0;
-  sendMaster({ type: "popup_mouse_btn", displayId, button: dragBtn, pressed: true, x: pt.x, y: pt.y });
+  lastCoord = pt;
+  const btn = e.button >= 0 && e.button <= 4 ? e.button : 0;
+  pressedButtons.add(btn);
+  sendMaster({ type: "popup_mouse_btn", displayId: activeDisplayId, button: btn, pressed: true, x: pt.x, y: pt.y });
 });
 canvas.addEventListener("pointermove", (e) => {
   const pt = pointerToUnitCoord(e, canvas);
-  sendMaster({ type: "popup_mouse_move", displayId, seq: mouseSeq++, x: pt.x, y: pt.y });
+  lastCoord = pt;
+  sendMaster({ type: "popup_mouse_move", displayId: activeDisplayId, seq: mouseSeq++, x: pt.x, y: pt.y });
 });
-const endDrag = (e) => {
-  if (dragBtn === null) return;
-  const btn = dragBtn;
-  dragBtn = null;
+const endDrag = (e, isCancel) => {
   const pt = pointerToUnitCoord(e, canvas);
-  sendMaster({ type: "popup_mouse_btn", displayId, button: btn, pressed: false, x: pt.x, y: pt.y });
+  lastCoord = pt;
+  if (isCancel) {
+    for (const btn of Array.from(pressedButtons)) {
+      pressedButtons.delete(btn);
+      sendMaster({ type: "popup_mouse_btn", displayId: activeDisplayId, button: btn, pressed: false, x: pt.x, y: pt.y });
+    }
+    return;
+  }
+  const btn = e.button >= 0 && e.button <= 4 ? e.button : 0;
+  if (!pressedButtons.delete(btn)) return;
+  sendMaster({ type: "popup_mouse_btn", displayId: activeDisplayId, button: btn, pressed: false, x: pt.x, y: pt.y });
 };
-canvas.addEventListener("pointerup", endDrag);
-canvas.addEventListener("pointercancel", endDrag);
+canvas.addEventListener("pointerup", (e) => endDrag(e, false));
+canvas.addEventListener("pointercancel", (e) => endDrag(e, true));
 canvas.addEventListener(
   "wheel",
   (e) => {
@@ -176,15 +193,16 @@ canvas.addEventListener("drop", (e) => {
     sendMaster({
       type: "popup_files_drop",
       files,
-      dropTarget: { displayId, xNorm: Math.round(pt.x * 65535), yNorm: Math.round(pt.y * 65535) },
+      dropTarget: { displayId: activeDisplayId, xNorm: Math.round(pt.x * 65535), yNorm: Math.round(pt.y * 65535) },
     });
   }
 });
 
-// window 级捕获键盘：避免刚开窗、Alt+Tab 切回或点完顶栏按钮后键盘无响应
+// window 级捕获物理键盘：避免刚开窗、Alt+Tab 切回或点完顶栏按钮后键盘无响应
 function handleWindowKey(e, pressed) {
-  if (composing || e.isComposing || e.keyCode === 229) return;
+  if (composing || e.isComposing || e.keyCode === 229 || !e.code) return;
   e.preventDefault();
+  if (pressed) lastPhysicalKeyAt = performance.now();
   const payload = {
     type: "popup_key",
     code: e.code,
@@ -198,7 +216,6 @@ function handleWindowKey(e, pressed) {
     syncClipboardBeforePaste(150).finally(() => {
       pasteInFlight = false;
       sendMaster(payload);
-      // 按原事件顺序补发粘贴同步期间到达的所有按键事件（含先抬起的 Ctrl/Meta 与 KeyV up），防止快按退化为裸字母 'v'
       for (const queued of pendingPasteQueue) sendMaster(queued);
       pendingPasteQueue = [];
     });
@@ -215,27 +232,32 @@ window.addEventListener("keydown", (e) => handleWindowKey(e, true));
 window.addEventListener("keyup", (e) => handleWindowKey(e, false));
 window.addEventListener("focus", () => focusImeInput());
 
-ime.addEventListener("compositionstart", () => {
-  composing = true;
-});
-ime.addEventListener("compositionend", (e) => {
-  composing = false;
-  const text = e.data || ime.value;
-  ime.value = "";
-  if (text) sendMaster({ type: "popup_ime_text", text });
-});
-ime.addEventListener("input", () => {
-  if (!composing) ime.value = "";
+bindImeSentinelInput({
+  ime,
+  isDisabled: () => false,
+  wasPhysicalKeyConsumed: () => performance.now() - lastPhysicalKeyAt < 35,
+  onComposingChange: (v) => { composing = v; },
+  onText: (text) => sendMaster({ type: "popup_ime_text", text }),
+  onBackspace: () => {
+    sendMaster({ type: "popup_key", code: "Backspace", pressed: true, mods: 0, localOs });
+    sendMaster({ type: "popup_key", code: "Backspace", pressed: false, mods: 0, localOs });
+  },
 });
 
 /**
- * 失焦或关窗前无条件补发按住的鼠标键抬起与修饰键全释放，杜绝远端卡拖拽或卡键。
+ * 失焦或关窗前逐一补发所有按住的鼠标键抬起与修饰键全释放，杜绝远端卡拖拽或卡键。
  */
 function releaseDragAndModifiers() {
-  if (dragBtn !== null) {
-    const btn = dragBtn;
-    dragBtn = null;
-    sendMaster({ type: "popup_mouse_btn", displayId, button: btn, pressed: false, x: 0.5, y: 0.5 });
+  for (const btn of Array.from(pressedButtons)) {
+    pressedButtons.delete(btn);
+    sendMaster({
+      type: "popup_mouse_btn",
+      displayId: activeDisplayId,
+      button: btn,
+      pressed: false,
+      x: lastCoord.x,
+      y: lastCoord.y,
+    });
   }
   sendMaster({ type: "popup_release_mods" });
 }
@@ -260,11 +282,11 @@ window.addEventListener("beforeunload", () => {
 
 const refreshBtn = document.getElementById("btn-pop-refresh");
 refreshBtn.onclick = () => {
-  sendMaster({ type: "popup_need_idr", displayId });
+  sendMaster({ type: "popup_need_idr", displayId: activeDisplayId });
   refreshBtn.blur();
   focusImeInput();
 };
 document.getElementById("btn-pop-dock").onclick = () => sendMaster({ type: "popup_dock_back" });
 
 focusImeInput();
-sendMaster({ type: "popup_ready", displayId });
+sendMaster({ type: "popup_ready", displayId: activeDisplayId });

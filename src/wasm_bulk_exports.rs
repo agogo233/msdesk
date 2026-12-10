@@ -381,6 +381,14 @@ fn bulk_frame_to_js(frame: BulkFrame) -> Result<JsValue, JsValue> {
                     &JsValue::from(resume_offset as f64),
                 );
             }
+            FileTransferFrame::StreamRangeRequest { transfer_id, .. } => {
+                let _ = Reflect::set(&obj, &"type".into(), &"stream_range_request".into());
+                let _ = Reflect::set(
+                    &obj,
+                    &"transfer_id".into(),
+                    &transfer_id.0.to_string().into(),
+                );
+            }
         }
         return Ok(obj.into());
     }

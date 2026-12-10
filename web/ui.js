@@ -3,6 +3,7 @@
 // 主控制台逻辑见 `ui_console.js`，会话顶栏/HUD/诊断/文件抽屉渲染见 `ui_session_panels.js`。
 
 import {
+  formatDisplayLabel,
   loadAuthSession,
   loadServerSettings,
   sanitizeRelayUrlsForPage,
@@ -27,6 +28,8 @@ import {
   renderAppsV2List,
   renderDisplayTabs,
   renderTransferList,
+  resetSessionPanelsUi,
+  syncMutationControls,
   updateSignalAndHud,
   wireSessionEvents,
 } from "./ui_session_panels.js";
@@ -54,7 +57,9 @@ const state = {
   displays: [],
   remoteOs: "windows",
   remoteHostName: "",
+  grantedFullControl: true,
   viewOnly: false,
+  qualityProfile: { maxBitrateKbps: 20_000, targetFps: 60 },
   hudVisible: true,
   mobileFitActive: false,
   appsV2: [],
@@ -75,9 +80,7 @@ function showToast(msg, ms = 2600) {
   el.textContent = msg;
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    el.hidden = true;
-  }, ms);
+  toastTimer = setTimeout(() => { el.hidden = true; }, ms);
 }
 
 /**
@@ -91,21 +94,33 @@ function applyTheme(theme) {
   state.popout?.syncThemeToPopup(valid);
 }
 
+function canMutateRemote() {
+  return Boolean(state.grantedFullControl && !state.viewOnly);
+}
+
+function restoreDesktopSessionFocus() {
+  const isTouch = window.matchMedia("(pointer: coarse)").matches || window.innerWidth < 760;
+  if (!isTouch && !$("session-view").hidden && $("file-drawer").hidden) state.input?.focusIme();
+}
+
 function closePopovers() {
   $("popover-network").hidden = true;
   $("popover-control").hidden = true;
+  restoreDesktopSessionFocus();
 }
 
 function openFileDrawer() {
   closePopovers();
   $("drawer-mask").hidden = false;
   $("file-drawer").hidden = false;
+  syncMutationControls(state);
   loadRemoteDir(state, showToast, state.fsPath);
 }
 
 function closeFileDrawer() {
   $("drawer-mask").hidden = true;
   $("file-drawer").hidden = true;
+  restoreDesktopSessionFocus();
 }
 
 function toggleFullscreen() {
@@ -114,16 +129,19 @@ function toggleFullscreen() {
 }
 
 /**
- * 下发流画质配置（支持动态码率/帧率与 HEVC 异常回退 H.264）。
+ * 下发流画质配置（以 `state.qualityProfile` 为单一真源，静音/切换 H.264 保留当前码率帧率）。
  */
-function sendQualityProfile(maxBitrateKbps, targetFps, codec = null) {
+function sendQualityProfile(maxBitrateKbps = null, targetFps = null, codec = null) {
+  if (typeof maxBitrateKbps === "number" && maxBitrateKbps > 0) state.qualityProfile.maxBitrateKbps = maxBitrateKbps;
+  if (typeof targetFps === "number" && targetFps > 0) state.qualityProfile.targetFps = targetFps;
+  const { maxBitrateKbps: kbps, targetFps: fps } = state.qualityProfile;
   const preferred = codec || (state.hevcSupported ? "Hevc" : "H264");
   state.transport?.sendControlMsg({
     UpdateProfile: {
       quality_preset: "Balanced",
-      target_fps: targetFps,
-      min_bitrate_kbps: Math.min(2000, maxBitrateKbps),
-      max_bitrate_kbps: maxBitrateKbps,
+      target_fps: fps,
+      min_bitrate_kbps: Math.min(2000, kbps),
+      max_bitrate_kbps: kbps,
       preferred_codec: preferred,
       chroma: "Yuv420",
       color_depth: "Bit8",
@@ -135,10 +153,14 @@ function sendQualityProfile(maxBitrateKbps, targetFps, codec = null) {
 }
 
 /**
- * 启动拖拽或选取的大文件 64 KiB 真流式上传。
+ * 启动拖拽或选取的大文件 64 KiB 真流式上传（受 `canMutateRemote` 门禁保护）。
  */
 async function handleDroppedFiles(files, dropTarget) {
   if (!files?.length || !state.files) return;
+  if (!canMutateRemote()) {
+    showToast("当前为仅观看模式，禁止向远端上传文件");
+    return;
+  }
   openFileDrawer();
   const basePath = dropTarget
     ? `/@drop/${dropTarget.displayId}/${dropTarget.xNorm}/${dropTarget.yNorm}`
@@ -164,7 +186,7 @@ function handleVideoPacket(pkt) {
         if (state.hevcSupported) {
           state.hevcSupported = false;
           showToast("当前浏览器 HEVC 解码异常，已自动回退 H.264");
-          sendQualityProfile(14_000, 60, "H264");
+          sendQualityProfile(null, null, "H264");
         }
       },
     });
@@ -179,7 +201,7 @@ function handleVideoPacket(pkt) {
 function handleControlEvent(msg) {
   if (msg.DisplayTopology) {
     state.displays = msg.DisplayTopology;
-    renderDisplayTabs(state);
+    renderDisplayTabs(state, restoreDesktopSessionFocus);
   } else if (msg.CursorShape) {
     const css = state.cursor.toCssCursor(msg.CursorShape);
     $("remote-canvas").style.cursor = css;
@@ -229,8 +251,9 @@ async function startSession({
   $("stage-banner").hidden = true;
   $("perf-hud").hidden = !state.hudVisible;
 
+  state.grantedFullControl = true;
   state.viewOnly = viewOnly;
-  $("menu-view-only-tag").textContent = viewOnly ? "开" : "关";
+  syncMutationControls(state);
 
   try {
     const wasm = await ensureWasmLoaded();
@@ -316,13 +339,17 @@ async function startSession({
 
     state.remoteHostName = bootstrap.remote_host_name || hostName || endpointId.slice(0, 12);
     state.remoteOs = String(bootstrap.remote_os || "windows").toLowerCase();
+    state.grantedFullControl = bootstrap.granted_mode !== "ViewOnly";
+    if (!state.grantedFullControl) state.viewOnly = true;
     state.displays = Array.isArray(bootstrap.displays) ? bootstrap.displays : [];
     state.activeDisplayId = bootstrap.negotiated?.display_id ?? state.displays[0]?.id ?? 0;
+    if (bootstrap.negotiated?.target_fps) state.qualityProfile.targetFps = bootstrap.negotiated.target_fps;
     $("sess-host-name").textContent = state.remoteHostName;
     $("connecting-card").hidden = true;
     saveRecentTarget(rawTarget, state.remoteHostName);
 
-    renderDisplayTabs(state);
+    syncMutationControls(state);
+    renderDisplayTabs(state, restoreDesktopSessionFocus);
     mountSessionControllers();
     state.sessionStartAt = performance.now();
     state.timerInterval = setInterval(() => updateSignalAndHud(state), 500);
@@ -330,6 +357,7 @@ async function startSession({
 
     const isTouch = window.matchMedia("(pointer: coarse)").matches || window.innerWidth < 760;
     $("mobile-bar").hidden = !isTouch;
+    if (!isTouch) state.input?.focusIme();
     if (openFilesAfter) openFileDrawer();
   } catch (err) {
     if (err?.message === "连接已取消") return;
@@ -349,7 +377,7 @@ function mountSessionControllers() {
     getActiveDisplayId: () => state.activeDisplayId,
     getRemoteOs: () => state.remoteOs,
     getTransport: () => state.transport,
-    isViewOnly: () => state.viewOnly,
+    isViewOnly: () => !canMutateRemote(),
     shouldSwapCtrlCmd: () => state.settings.swapCtrlCmd !== false,
     onStateChange: (mode) => {
       if (mode === "popup" || mode === "pip") {
@@ -371,7 +399,8 @@ function mountSessionControllers() {
 
   state.files = new StreamingFileManager(
     () => state.transport,
-    (tasks) => renderTransferList(state, tasks)
+    (tasks) => renderTransferList(state, tasks),
+    () => canMutateRemote()
   );
 
   state.input = new RemoteInputController({
@@ -381,7 +410,8 @@ function mountSessionControllers() {
     getActiveDisplayId: () => state.activeDisplayId,
     getRemoteOs: () => state.remoteOs,
     getLocalOs: () => detectBrowserOs(),
-    isViewOnly: () => state.viewOnly,
+    isSessionActive: () => !$("session-view").hidden && Boolean(state.transport),
+    isViewOnly: () => !canMutateRemote(),
     shouldSwapCtrlCmd: () => state.settings.swapCtrlCmd !== false,
     onLocalShortcut: (code) => {
       if (code === "KeyF") toggleFullscreen();
@@ -395,12 +425,13 @@ function mountSessionControllers() {
       } else if ((code === "ArrowLeft" || code === "ArrowRight") && state.displays.length > 1) {
         const idx = state.displays.findIndex((d) => d.id === state.activeDisplayId);
         const step = code === "ArrowLeft" ? -1 : 1;
-        const next = state.displays[(Math.max(0, idx) + step + state.displays.length) % state.displays.length];
+        const nextIdx = (Math.max(0, idx) + step + state.displays.length) % state.displays.length;
+        const next = state.displays[nextIdx];
         if (next && next.id !== state.activeDisplayId) {
           state.activeDisplayId = next.id;
           state.transport?.sendControlMsg({ SwitchDisplay: { display_id: next.id } });
-          renderDisplayTabs(state);
-          showToast(`已切换至 ${next.name}`, 1800);
+          renderDisplayTabs(state, restoreDesktopSessionFocus);
+          showToast(`已切换至 ${formatDisplayLabel(next, nextIdx)}`, 1800);
         }
       }
     },
@@ -422,10 +453,12 @@ function closeSession(hideView = true) {
   abortLinkDiagnosis(state);
   if (state.timerInterval) clearInterval(state.timerInterval);
   state.timerInterval = null;
+  state.files?.abortAll();
   state.input?.releaseAllModifiers();
   state.input?.destroy();
   state.input = null;
-  state.cursor.reset($("remote-canvas"));
+  const canvas = $("remote-canvas");
+  state.cursor.reset(canvas);
   state.popout?.destroy();
   state.popout = null;
   for (const dec of state.decoders.values()) dec.close();
@@ -433,6 +466,8 @@ function closeSession(hideView = true) {
   state.transport?.close(false);
   state.transport = null;
   state.files = null;
+  if (canvas) { canvas.width = 0; canvas.height = 0; }
+  resetSessionPanelsUi(state);
   closePopovers();
   closeFileDrawer();
   if (hideView) $("session-view").hidden = true;
@@ -446,15 +481,8 @@ async function bootstrapApp() {
   $("set-swap-mod").checked = state.settings.swapCtrlCmd !== false;
   wireConsoleEvents({ state, applyTheme, showToast, startSession });
   wireSessionEvents({
-    state,
-    showToast,
-    closeSession,
-    closePopovers,
-    openFileDrawer,
-    closeFileDrawer,
-    sendQualityProfile,
-    handleDroppedFiles,
-    toggleFullscreen,
+    state, showToast, closeSession, closePopovers, openFileDrawer,
+    closeFileDrawer, sendQualityProfile, handleDroppedFiles, toggleFullscreen, restoreDesktopSessionFocus,
   });
   renderRecentChips();
 

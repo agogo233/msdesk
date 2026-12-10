@@ -370,3 +370,16 @@ export async function heartbeatBrowserController(baseUrl, token, endpointId, rel
     },
   });
 }
+
+/**
+ * 将 Windows 原始设备名（如 `\\.\DISPLAY1`）与显示器型号规整为易读中文标签（如 `显示器 1 · PHL 279P1`）。
+ */
+export function formatDisplayLabel(display, index = 0) {
+  const rawName = String(display?.name || "").trim();
+  const model = String(display?.model_name || "").trim();
+  let friendly = rawName;
+  const winMatch = rawName.match(/^(?:\\\\\.\\)?DISPLAY(\d+)$/i);
+  if (winMatch) friendly = `显示器 ${winMatch[1]}`;
+  else if (!friendly) friendly = `显示器 ${index + 1}`;
+  return model ? `${friendly} · ${model}` : friendly;
+}

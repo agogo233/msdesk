@@ -1,78 +1,45 @@
 // @author kongweiguang
-// 远程输入、中文 IME `compositionend` 整句提交、剪贴板同步与移动端单指惯性滚屏引擎。
+// 远程输入、window 级物理键盘捕获、移动端软键盘（keyCode=229）哨兵差量、剪贴板同步与单/双指触控滚屏引擎。
 //
 // 铁律（对齐 code/nndesk/design.md §5）：
 // - 高频鼠标移动走 Plane 1 Datagram（11B 定长），按键/鼠标按下抬起/滚轮/IME 文本走 Plane 0 可靠流；
-// - 失焦、切标签页、关闭会话或切换观看模式时无条件发送 `ReleaseAllModifiers` 杜绝卡键；
-// - 手机端单指惯性滚屏采用帧率无关指数衰减 `0.95^(dt * 60)` 与首毫秒急停防误触。
+// - 用 `pressedButtons = new Set()` 对称追踪全部鼠标键，失焦/切标签/快捷键/观看模式/断连逐一补发抬起绝不卡拖拽；
+// - 触控锁定首个 `activeTouchId`，双指落屏先释放单指拖拽再平滑切换双指滚轮，杜绝坐标瞬移暴冲。
 
-const MOD_SHIFT = 1 << 0;
-const MOD_CTRL = 1 << 1;
-const MOD_ALT = 1 << 2;
-const MOD_META = 1 << 3;
+import {
+  MOD_CTRL,
+  MOD_META,
+  bindImeSentinelInput,
+  buildModifierBits,
+  getContainedCanvasRect,
+  isEditableLocalControl,
+  pointerToUnitCoord,
+} from "./input_ime.js";
 
-/**
- * 计算 canvas `object-fit: contain` 内部真实视频画面矩形，防止黑边区域坐标漂移。
- */
-export function getContainedCanvasRect(canvas) {
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) {
-    return { left: rect.left, top: rect.top, width: 0, height: 0 };
-  }
-  const cw = canvas.width;
-  const ch = canvas.height;
-  if (!cw || !ch) {
-    return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
-  }
-  const scale = Math.min(rect.width / cw, rect.height / ch);
-  const drawW = cw * scale;
-  const drawH = ch * scale;
-  return {
-    left: rect.left + (rect.width - drawW) / 2,
-    top: rect.top + (rect.height - drawH) / 2,
-    width: drawW,
-    height: drawH,
-  };
-}
+export { buildModifierBits, getContainedCanvasRect, pointerToUnitCoord };
 
 /**
- * 将指针事件坐标转换为 `[0.0, 1.0]` 归一化坐标，安全夹紧至画布内。
- */
-export function pointerToUnitCoord(ev, canvas) {
-  const box = getContainedCanvasRect(canvas);
-  if (box.width <= 0 || box.height <= 0) return { x: 0.5, y: 0.5 };
-  return {
-    x: Math.max(0, Math.min(1, (ev.clientX - box.left) / box.width)),
-    y: Math.max(0, Math.min(1, (ev.clientY - box.top) / box.height)),
-  };
-}
-
-/**
- * 从 DOM 事件构造协议 `ModifierFlags` 位图（叠加移动端快捷栏锁定修饰键）。
- */
-export function buildModifierBits(ev, latchedMods = 0) {
-  let m = latchedMods;
-  if (ev.shiftKey) m |= MOD_SHIFT;
-  if (ev.ctrlKey) m |= MOD_CTRL;
-  if (ev.altKey) m |= MOD_ALT;
-  if (ev.metaKey) m |= MOD_META;
-  return m;
-}
-
-/**
- * 远程会话输入与剪贴板控制器（挂载在主舞台 canvas 与隐藏 IME `<textarea>` 上）。
+ * 远程会话输入与剪贴板控制器（物理键监听提升至 `window`，兼容隐藏 IME 代理与触控手势）。
  */
 export class RemoteInputController {
   constructor(opts) {
     Object.assign(this, opts);
     this.mouseSeq = 1;
     this.isComposing = false;
+    this.lastPhysicalKeyAt = 0;
     this.latchedMods = 0;
     this.touchMode = "pointer"; // "pointer" | "scroll"
-    this.activeDragButton = null;
+    this.pressedButtons = new Set();
+    this.lastCoord = { x: 0.5, y: 0.5 };
     this.lastClipHash = "";
     this.pasteSyncInFlight = false;
     this.pendingPasteQueue = [];
+    // 触控主指针锁定与双指滚轮状态
+    this.activeTouchPointers = new Map();
+    this.activeTouchId = null;
+    this.twoFingerScrolling = false;
+    this.twoFingerMidX = 0;
+    this.twoFingerMidY = 0;
     this.touchLastY = 0;
     this.touchLastX = 0;
     this.touchVelY = 0;
@@ -102,19 +69,35 @@ export class RemoteInputController {
   }
 
   /**
-   * 主动向远端发送 `ReleaseAllModifiers`，并在存在按住的鼠标键时补发抬起，防止卡键/卡拖拽。
+   * 释放当前全部处于按下态的远端鼠标按键，防止失焦/双指介入/切观看模式后卡左键或卡拖拽。
+   */
+  releaseAllPressedButtons(coord = this.lastCoord) {
+    if (!this.pressedButtons.size) return;
+    const transport = this.getTransport();
+    const disp = this.getActiveDisplayId();
+    const pt = coord || { x: 0.5, y: 0.5 };
+    for (const btn of Array.from(this.pressedButtons)) {
+      this.pressedButtons.delete(btn);
+      if (transport?.wasm && !transport.closed) {
+        transport.sendControlBytes(transport.wasm.wasm_encode_mouse_button(btn, false, disp, pt.x, pt.y));
+      }
+    }
+  }
+
+  /**
+   * 主动释放全部按住的鼠标按键并发送 `ReleaseAllModifiers`，彻底杜绝远端卡键/卡拖拽。
    */
   releaseAllModifiers() {
     this.stopMomentum();
+    this.activeTouchPointers.clear();
+    this.activeTouchId = null;
+    this.twoFingerScrolling = false;
     const transport = this.getTransport();
-    if (!transport?.wasm || transport.closed) return;
-    if (this.activeDragButton !== null) {
-      const btn = this.activeDragButton;
-      this.activeDragButton = null;
-      transport.sendControlBytes(
-        transport.wasm.wasm_encode_mouse_button(btn, false, this.getActiveDisplayId(), 0.5, 0.5)
-      );
+    if (!transport?.wasm || transport.closed) {
+      this.pressedButtons.clear();
+      return;
     }
+    this.releaseAllPressedButtons();
     transport.sendControlBytes(transport.wasm.wasm_encode_release_modifiers());
   }
 
@@ -137,16 +120,15 @@ export class RemoteInputController {
       transport.sendControlMsg({ PowerAction: "SendCtrlAltDel" });
       return;
     }
-
     const tapKey = (code, mods = 0) => {
       const down = wasm.wasm_encode_key_frame(code, true, mods, localOs, remoteOs, false);
       const up = wasm.wasm_encode_key_frame(code, false, 0, localOs, remoteOs, false);
       if (down) transport.sendControlBytes(down);
       if (up) transport.sendControlBytes(up);
     };
-
     if (name === "esc") return tapKey("Escape");
     if (name === "tab") return tapKey("Tab");
+    if (name === "backspace") return tapKey("Backspace");
     if (name === "win_d" || name === "copy" || name === "paste" || name === "cut" || name === "undo") {
       const keyMap = { copy: "KeyC", paste: "KeyV", cut: "KeyX", undo: "KeyZ", win_d: "KeyD" };
       const modCode = name === "win_d" ? "MetaLeft" : primaryModCode;
@@ -197,9 +179,7 @@ export class RemoteInputController {
     try {
       if (typeof payload.Text === "string") {
         this.lastClipHash = payload.Text;
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(payload.Text);
-        }
+        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(payload.Text);
       } else if (payload.ImagePng && navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {
         const blob = new Blob([new Uint8Array(payload.ImagePng)], { type: "image/png" });
         await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
@@ -208,7 +188,7 @@ export class RemoteInputController {
   }
 
   /**
-   * 唤起移动端软键盘聚焦隐藏 IME 输入框。
+   * 聚焦隐藏 IME 输入框（桌面端进会话/点顶栏按钮后自动回收焦点；移动端按键盘按钮唤起软键盘）。
    */
   focusIme() {
     this.imeInput?.focus({ preventScroll: true });
@@ -238,7 +218,6 @@ export class RemoteInputController {
       const decay = Math.pow(0.95, dt * 60);
       this.touchVelX *= decay;
       this.touchVelY *= decay;
-
       const transport = this.getTransport();
       if (!transport?.wasm || this.isViewOnly() || Math.hypot(this.touchVelX, this.touchVelY) < 0.04) {
         this.momentumRaf = 0;
@@ -261,7 +240,21 @@ export class RemoteInputController {
   }
 
   /**
-   * 绑定画布鼠标、滚轮、触控、拖拽文件、键盘及隐藏中文 IME 事件。
+   * 计算当前所有活跃触点的中点屏幕坐标，用于双指平滑滚轮。
+   */
+  computeTouchMidpoint() {
+    let sx = 0;
+    let sy = 0;
+    for (const p of this.activeTouchPointers.values()) {
+      sx += p.x;
+      sy += p.y;
+    }
+    const n = Math.max(1, this.activeTouchPointers.size);
+    return { x: sx / n, y: sy / n };
+  }
+
+  /**
+   * 绑定画布鼠键/触控/拖拽、`window` 级物理键盘与隐藏 IME 哨兵输入事件。
    */
   bindEvents() {
     const sig = { signal: this.ac.signal };
@@ -270,36 +263,53 @@ export class RemoteInputController {
 
     canvas.addEventListener("contextmenu", (e) => e.preventDefault(), sig);
 
-    // 指针按下/移动/抬起（自动兼容桌面鼠标与手机触控单指滚屏）
     canvas.addEventListener("pointerdown", (e) => {
       e.preventDefault();
       canvas.setPointerCapture?.(e.pointerId);
       if (e.pointerType !== "touch") ime?.focus({ preventScroll: true });
       if (this.isViewOnly()) return;
-
-      if (e.pointerType === "touch" && this.touchMode === "scroll") {
-        this.brakedMomentum = this.momentumRaf !== 0;
-        this.stopMomentum();
-        this.touchLastX = e.clientX;
-        this.touchLastY = e.clientY;
-        this.touchLastMoveAt = performance.now();
-        this.touchMoved = false;
-        // 起滑前先将远端光标锚定至触点位置，确保滚轮作用在手指所指窗口而非旧光标位置
-        const t = this.getTransport();
-        if (t?.wasm) {
-          const pt = pointerToUnitCoord(e, canvas);
-          t.sendDatagramBytes(
-            t.wasm.wasm_encode_mouse_move_dg(this.mouseSeq++, this.getActiveDisplayId(), pt.x, pt.y)
-          );
-        }
-        return;
-      }
-
       const transport = this.getTransport();
       if (!transport?.wasm) return;
+
+      if (e.pointerType === "touch") {
+        this.activeTouchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (this.activeTouchPointers.size >= 2) {
+          // 第二指介入：立即安全释放单指拖拽并平滑切入双指滚轮，彻底消除坐标跳变
+          this.stopMomentum();
+          this.releaseAllPressedButtons();
+          this.twoFingerScrolling = true;
+          const mid = this.computeTouchMidpoint();
+          this.twoFingerMidX = mid.x;
+          this.twoFingerMidY = mid.y;
+          const pt = pointerToUnitCoord({ clientX: mid.x, clientY: mid.y }, canvas);
+          this.lastCoord = pt;
+          transport.sendDatagramBytes(
+            transport.wasm.wasm_encode_mouse_move_dg(this.mouseSeq++, this.getActiveDisplayId(), pt.x, pt.y)
+          );
+          return;
+        }
+        this.activeTouchId = e.pointerId;
+        this.twoFingerScrolling = false;
+        if (this.touchMode === "scroll") {
+          this.brakedMomentum = this.momentumRaf !== 0;
+          this.stopMomentum();
+          this.touchLastX = e.clientX;
+          this.touchLastY = e.clientY;
+          this.touchLastMoveAt = performance.now();
+          this.touchMoved = false;
+          const pt = pointerToUnitCoord(e, canvas);
+          this.lastCoord = pt;
+          transport.sendDatagramBytes(
+            transport.wasm.wasm_encode_mouse_move_dg(this.mouseSeq++, this.getActiveDisplayId(), pt.x, pt.y)
+          );
+          return;
+        }
+      }
+
       const pt = pointerToUnitCoord(e, canvas);
+      this.lastCoord = pt;
       const btn = e.button >= 0 && e.button <= 4 ? e.button : 0;
-      this.activeDragButton = btn;
+      this.pressedButtons.add(btn);
       transport.sendControlBytes(
         transport.wasm.wasm_encode_mouse_button(btn, true, this.getActiveDisplayId(), pt.x, pt.y)
       );
@@ -310,64 +320,97 @@ export class RemoteInputController {
       const transport = this.getTransport();
       if (!transport?.wasm) return;
 
-      if (e.pointerType === "touch" && this.touchMode === "scroll" && e.buttons > 0) {
-        const now = performance.now();
-        const dt = Math.max(4, now - this.touchLastMoveAt);
-        const dx = e.clientX - this.touchLastX;
-        const dy = e.clientY - this.touchLastY;
-        if (Math.hypot(dx, dy) > 2) this.touchMoved = true;
-        this.touchLastX = e.clientX;
-        this.touchLastY = e.clientY;
-        this.touchLastMoveAt = now;
-        this.touchVelX = dx / dt;
-        this.touchVelY = dy / dt;
-        transport.sendControlBytes(
-          transport.wasm.wasm_encode_mouse_wheel(
-            Math.round(dx * 3),
-            Math.round(dy * 3),
-            true
-          )
-        );
-        return;
+      if (e.pointerType === "touch") {
+        if (!this.activeTouchPointers.has(e.pointerId)) return;
+        this.activeTouchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (this.twoFingerScrolling) {
+          const mid = this.computeTouchMidpoint();
+          const dx = mid.x - this.twoFingerMidX;
+          const dy = mid.y - this.twoFingerMidY;
+          this.twoFingerMidX = mid.x;
+          this.twoFingerMidY = mid.y;
+          if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+            transport.sendControlBytes(
+              transport.wasm.wasm_encode_mouse_wheel(
+                Math.max(-1200, Math.min(1200, Math.round(dx * 3))),
+                Math.max(-1200, Math.min(1200, Math.round(dy * 3))),
+                true
+              )
+            );
+          }
+          return;
+        }
+        if (e.pointerId !== this.activeTouchId) return;
+        if (this.touchMode === "scroll" && e.buttons > 0) {
+          const now = performance.now();
+          const dt = Math.max(4, now - this.touchLastMoveAt);
+          const dx = e.clientX - this.touchLastX;
+          const dy = e.clientY - this.touchLastY;
+          if (Math.hypot(dx, dy) > 2) this.touchMoved = true;
+          this.touchLastX = e.clientX;
+          this.touchLastY = e.clientY;
+          this.touchLastMoveAt = now;
+          this.touchVelX = dx / dt;
+          this.touchVelY = dy / dt;
+          transport.sendControlBytes(
+            transport.wasm.wasm_encode_mouse_wheel(Math.round(dx * 3), Math.round(dy * 3), true)
+          );
+          return;
+        }
       }
 
       const pt = pointerToUnitCoord(e, canvas);
+      this.lastCoord = pt;
       transport.sendDatagramBytes(
         transport.wasm.wasm_encode_mouse_move_dg(this.mouseSeq++, this.getActiveDisplayId(), pt.x, pt.y)
       );
     }, sig);
 
-    const endPointer = (e) => {
-      if (this.isViewOnly()) return;
+    const endPointer = (e, isCancel) => {
       const transport = this.getTransport();
-      if (!transport?.wasm) return;
-
-      if (e.pointerType === "touch" && this.touchMode === "scroll") {
-        if (this.touchMoved) {
-          if (performance.now() - this.touchLastMoveAt <= 68) this.startMomentum();
-        } else if (!this.brakedMomentum) {
-          // 静止状态轻点即左键点击，急停刹住惯性时吞掉点击绝不误触链接
-          const pt = pointerToUnitCoord(e, canvas);
-          const disp = this.getActiveDisplayId();
-          transport.sendControlBytes(transport.wasm.wasm_encode_mouse_button(0, true, disp, pt.x, pt.y));
-          transport.sendControlBytes(transport.wasm.wasm_encode_mouse_button(0, false, disp, pt.x, pt.y));
+      const pt = pointerToUnitCoord(e, canvas);
+      this.lastCoord = pt;
+      if (e.pointerType === "touch") {
+        this.activeTouchPointers.delete(e.pointerId);
+        if (this.twoFingerScrolling) {
+          if (this.activeTouchPointers.size === 0) {
+            this.twoFingerScrolling = false;
+            this.activeTouchId = null;
+          }
+          return;
         }
-        this.brakedMomentum = false;
-        return;
+        if (e.pointerId !== this.activeTouchId) return;
+        this.activeTouchId = null;
+        if (this.touchMode === "scroll") {
+          if (!isCancel && !this.isViewOnly() && transport?.wasm) {
+            if (this.touchMoved) {
+              if (performance.now() - this.touchLastMoveAt <= 68) this.startMomentum();
+            } else if (!this.brakedMomentum) {
+              const disp = this.getActiveDisplayId();
+              transport.sendControlBytes(transport.wasm.wasm_encode_mouse_button(0, true, disp, pt.x, pt.y));
+              transport.sendControlBytes(transport.wasm.wasm_encode_mouse_button(0, false, disp, pt.x, pt.y));
+            }
+          }
+          this.brakedMomentum = false;
+          return;
+        }
       }
 
-      if (this.activeDragButton === null) return;
-      const btn = this.activeDragButton;
-      this.activeDragButton = null;
-      const pt = pointerToUnitCoord(e, canvas);
-      transport.sendControlBytes(
-        transport.wasm.wasm_encode_mouse_button(btn, false, this.getActiveDisplayId(), pt.x, pt.y)
-      );
+      if (isCancel) {
+        this.releaseAllPressedButtons(pt);
+        return;
+      }
+      const btn = e.button >= 0 && e.button <= 4 ? e.button : 0;
+      if (!this.pressedButtons.delete(btn)) return;
+      if (transport?.wasm && !transport.closed) {
+        transport.sendControlBytes(
+          transport.wasm.wasm_encode_mouse_button(btn, false, this.getActiveDisplayId(), pt.x, pt.y)
+        );
+      }
     };
-    canvas.addEventListener("pointerup", endPointer, sig);
-    canvas.addEventListener("pointercancel", endPointer, sig);
+    canvas.addEventListener("pointerup", (e) => endPointer(e, false), sig);
+    canvas.addEventListener("pointercancel", (e) => endPointer(e, true), sig);
 
-    // 鼠标/触控板高精度滚轮
     canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
       if (this.isViewOnly()) return;
@@ -376,19 +419,19 @@ export class RemoteInputController {
       const scale = e.deltaMode === 1 ? 40 : 1.5;
       const dx = Math.max(-1200, Math.min(1200, Math.round(-e.deltaX * scale)));
       const dy = Math.max(-1200, Math.min(1200, Math.round(-e.deltaY * scale)));
-      if (dx !== 0 || dy !== 0) {
-        transport.sendControlBytes(transport.wasm.wasm_encode_mouse_wheel(dx, dy, true));
-      }
+      if (dx !== 0 || dy !== 0) transport.sendControlBytes(transport.wasm.wasm_encode_mouse_wheel(dx, dy, true));
     }, { passive: false, signal: this.ac.signal });
 
-    // 本地大文件直接拖放进浏览器画布 → 计算归一化落点触发 64 KiB 流式上传
     canvas.addEventListener("dragover", (e) => {
+      if (this.isViewOnly()) return;
       e.preventDefault();
       this.onFileDrop?.("over", null, null);
     }, sig);
     canvas.addEventListener("dragleave", () => this.onFileDrop?.("leave", null, null), sig);
     canvas.addEventListener("drop", (e) => {
       e.preventDefault();
+      this.onFileDrop?.("leave", null, null);
+      if (this.isViewOnly()) return;
       const pt = pointerToUnitCoord(e, canvas);
       const files = Array.from(e.dataTransfer?.files || []);
       this.onFileDrop?.("drop", files, {
@@ -398,9 +441,11 @@ export class RemoteInputController {
       });
     }, sig);
 
-    // 键盘事件与本地保留快捷键拦截（Ctrl+Alt+F/H/M/←/→）
+    // 物理键盘捕获提升至 window：仅当会话激活且焦点不在本地其他输入框时生效，彻底消除点顶栏后全键盘失灵
     const onKey = (e, pressed) => {
-      if (this.isComposing || e.isComposing || e.keyCode === 229) return;
+      if (this.isSessionActive && !this.isSessionActive()) return;
+      if (isEditableLocalControl(document.activeElement, ime)) return;
+      if (this.isComposing || e.isComposing || e.keyCode === 229 || !e.code) return;
       if (pressed && e.ctrlKey && e.altKey) {
         if (["KeyF", "KeyH", "KeyM", "ArrowLeft", "ArrowRight"].includes(e.code)) {
           e.preventDefault();
@@ -412,7 +457,6 @@ export class RemoteInputController {
       if (this.isViewOnly()) return;
       const transport = this.getTransport();
       if (!transport?.wasm) return;
-
       const mods = buildModifierBits(e, this.latchedMods);
       const frame = transport.wasm.wasm_encode_key_frame(
         e.code,
@@ -424,7 +468,7 @@ export class RemoteInputController {
       );
       if (!frame) return;
       e.preventDefault();
-      // 粘贴前先等本地文本剪贴板发出再下发 KeyV，并保序缓冲期间全部按键事件（含提前抬起的 Ctrl/Meta），杜绝快按退化为字符 'v'
+      if (pressed) this.lastPhysicalKeyAt = performance.now();
       if (pressed && (e.ctrlKey || e.metaKey) && e.code === "KeyV") {
         this.pasteSyncInFlight = true;
         this.pendingPasteQueue = [];
@@ -444,29 +488,24 @@ export class RemoteInputController {
       }
       transport.sendControlBytes(frame);
     };
-    const keyTarget = ime || canvas;
-    keyTarget.addEventListener("keydown", (e) => onKey(e, true), sig);
-    keyTarget.addEventListener("keyup", (e) => onKey(e, false), sig);
+    window.addEventListener("keydown", (e) => onKey(e, true), sig);
+    window.addEventListener("keyup", (e) => onKey(e, false), sig);
 
-    // 中文输入法 `compositionend` 整句提交（通过 `ReliableInputEvent::UnicodeText` 零丢字直达远端）
-    if (ime) {
-      ime.addEventListener("compositionstart", () => {
-        this.isComposing = true;
-      }, sig);
-      ime.addEventListener("compositionend", (e) => {
-        this.isComposing = false;
-        const text = e.data || ime.value;
-        ime.value = "";
-        if (!text || this.isViewOnly()) return;
+    // 隐藏 IME 代理：同时支持中文组词整句提交与 Android/iOS 软键盘 `keyCode===229` 英文/数字/符号/退格
+    bindImeSentinelInput({
+      ime,
+      isDisabled: () => this.isViewOnly(),
+      wasPhysicalKeyConsumed: () => performance.now() - this.lastPhysicalKeyAt < 35,
+      onComposingChange: (v) => { this.isComposing = v; },
+      onText: (text) => {
         const transport = this.getTransport();
-        if (transport?.wasm) {
+        if (transport?.wasm && !transport.closed) {
           transport.sendControlBytes(transport.wasm.wasm_encode_unicode_text(text));
         }
-      }, sig);
-      ime.addEventListener("input", () => {
-        if (!this.isComposing) ime.value = "";
-      }, sig);
-    }
+      },
+      onBackspace: () => { this.sendQuickShortcut("backspace"); },
+      signal: this.ac.signal,
+    });
 
     window.addEventListener("blur", () => this.releaseAllModifiers(), sig);
   }

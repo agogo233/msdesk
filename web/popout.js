@@ -7,6 +7,9 @@
 // 前台可见的 `requestAnimationFrame` 中绘制并立即 `close()`；关闭弹窗时主画布立刻接管并
 // 保留最后一帧零黑屏收回。
 
+import { buildModifierBits, pointerToUnitCoord } from "./input.js";
+import { detectBrowserOs } from "./transport.js";
+
 /**
  * 跨窗弹出窗与 Document PiP 管理器。
  */
@@ -230,6 +233,7 @@ export class SessionPopoutManager {
     this.pipCanvas = canvas;
     this.pipCtx = canvas.getContext("2d", { alpha: false });
     if (this.lastCursorCss) canvas.style.cursor = this.lastCursorCss;
+    this.bindPipInput(pip, canvas);
     pip.addEventListener("pagehide", () => {
       this.pipWin = null;
       this.pipCanvas = null;
@@ -238,6 +242,113 @@ export class SessionPopoutManager {
     });
     this.onStateChange?.("pip");
     return true;
+  }
+
+  /**
+   * 为 Document Picture-in-Picture 画布挂载鼠标、滚轮与键盘交互（严格受 `isViewOnly` 门控并追踪多键释放）。
+   */
+  bindPipInput(pip, canvas) {
+    const localOs = detectBrowserOs();
+    const pressedButtons = new Set();
+    let mouseSeq = 1;
+    let lastCoord = { x: 0.5, y: 0.5 };
+
+    const releasePipInputs = () => {
+      const transport = this.getTransport();
+      const disp = this.getActiveDisplayId();
+      for (const btn of Array.from(pressedButtons)) {
+        pressedButtons.delete(btn);
+        if (transport?.wasm && !transport.closed) {
+          transport.sendControlBytes(
+            transport.wasm.wasm_encode_mouse_button(btn, false, disp, lastCoord.x, lastCoord.y)
+          );
+        }
+      }
+      if (transport?.wasm && !transport.closed) {
+        transport.sendControlBytes(transport.wasm.wasm_encode_release_modifiers());
+      }
+    };
+
+    canvas.tabIndex = 0;
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    canvas.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      canvas.focus({ preventScroll: true });
+      canvas.setPointerCapture?.(e.pointerId);
+      if (this.isViewOnly()) return;
+      const transport = this.getTransport();
+      if (!transport?.wasm) return;
+      const pt = pointerToUnitCoord(e, canvas);
+      lastCoord = pt;
+      const btn = e.button >= 0 && e.button <= 4 ? e.button : 0;
+      pressedButtons.add(btn);
+      transport.sendControlBytes(
+        transport.wasm.wasm_encode_mouse_button(btn, true, this.getActiveDisplayId(), pt.x, pt.y)
+      );
+    });
+    canvas.addEventListener("pointermove", (e) => {
+      if (this.isViewOnly()) return;
+      const transport = this.getTransport();
+      if (!transport?.wasm) return;
+      const pt = pointerToUnitCoord(e, canvas);
+      lastCoord = pt;
+      transport.sendDatagramBytes(
+        transport.wasm.wasm_encode_mouse_move_dg(mouseSeq++, this.getActiveDisplayId(), pt.x, pt.y)
+      );
+    });
+    const endPipBtn = (e, isCancel) => {
+      const pt = pointerToUnitCoord(e, canvas);
+      lastCoord = pt;
+      if (isCancel) {
+        releasePipInputs();
+        return;
+      }
+      const btn = e.button >= 0 && e.button <= 4 ? e.button : 0;
+      if (!pressedButtons.delete(btn)) return;
+      const transport = this.getTransport();
+      if (transport?.wasm && !transport.closed) {
+        transport.sendControlBytes(
+          transport.wasm.wasm_encode_mouse_button(btn, false, this.getActiveDisplayId(), pt.x, pt.y)
+        );
+      }
+    };
+    canvas.addEventListener("pointerup", (e) => endPipBtn(e, false));
+    canvas.addEventListener("pointercancel", (e) => endPipBtn(e, true));
+    canvas.addEventListener(
+      "wheel",
+      (e) => {
+        e.preventDefault();
+        if (this.isViewOnly()) return;
+        const transport = this.getTransport();
+        if (!transport?.wasm) return;
+        const s = e.deltaMode === 1 ? 40 : 1.5;
+        const dx = Math.max(-1200, Math.min(1200, Math.round(-e.deltaX * s)));
+        const dy = Math.max(-1200, Math.min(1200, Math.round(-e.deltaY * s)));
+        if (dx !== 0 || dy !== 0) transport.sendControlBytes(transport.wasm.wasm_encode_mouse_wheel(dx, dy, true));
+      },
+      { passive: false }
+    );
+    const onPipKey = (e, pressed) => {
+      if (e.isComposing || e.keyCode === 229 || !e.code || this.isViewOnly()) return;
+      const transport = this.getTransport();
+      if (!transport?.wasm) return;
+      const frame = transport.wasm.wasm_encode_key_frame(
+        e.code,
+        pressed,
+        buildModifierBits(e),
+        localOs,
+        this.getRemoteOs(),
+        Boolean(this.shouldSwapCtrlCmd())
+      );
+      if (frame) {
+        e.preventDefault();
+        transport.sendControlBytes(frame);
+      }
+    };
+    pip.addEventListener("keydown", (e) => onPipKey(e, true));
+    pip.addEventListener("keyup", (e) => onPipKey(e, false));
+    pip.addEventListener("blur", releasePipInputs);
+    pip.addEventListener("pagehide", releasePipInputs);
   }
 
   /**

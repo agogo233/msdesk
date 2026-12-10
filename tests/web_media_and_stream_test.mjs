@@ -314,3 +314,58 @@ test("apiFetch 正确提取服务端嵌套 error.message 且 logoutAccount 先�
     globalThis.fetch = prevFetch;
   }
 });
+
+test("移动端软键盘哨兵差量、本地输入框识别与友好显示器命名", async () => {
+  const { IME_SENTINEL, extractSoftKeyboardDiff, isEditableLocalControl } = await import("../web/input_ime.js");
+  const { formatDisplayLabel } = await import("../web/api.js");
+
+  // 软键盘输入英文/数字/符号（keyCode=229 无 compositionend）应准确提取新增文本
+  assert.deepEqual(extractSoftKeyboardDiff(`${IME_SENTINEL}abc123!`), { text: "abc123!", deleted: false });
+  // 软键盘按 Backspace 删掉哨兵应识别为 deleted=true
+  assert.deepEqual(extractSoftKeyboardDiff(""), { text: "", deleted: true });
+  // 本地输入框判定：排除 #ime-proxy 自身，放行 <input>/<textarea>/<select>
+  const imeProxy = { tagName: "TEXTAREA", isContentEditable: false };
+  const searchBox = { tagName: "INPUT", isContentEditable: false };
+  const topbarBtn = { tagName: "BUTTON", isContentEditable: false };
+  assert.equal(isEditableLocalControl(imeProxy, imeProxy), false);
+  assert.equal(isEditableLocalControl(searchBox, imeProxy), true);
+  assert.equal(isEditableLocalControl(topbarBtn, imeProxy), false);
+
+  // 友好显示器名规整 \\.\DISPLAYn
+  assert.equal(formatDisplayLabel({ name: "\\\\.\\DISPLAY1", model_name: "PHL 279P1" }, 0), "显示器 1 · PHL 279P1");
+  assert.equal(formatDisplayLabel({ name: "\\\\.\\DISPLAY35", model_name: null }, 1), "显示器 35");
+  assert.equal(formatDisplayLabel({ name: "", model_name: "" }, 2), "显示器 3");
+});
+
+test("WebRtcBulkSubstream 与 waitDataChannelDrain 响应 AbortSignal 立即中断，且仅观看模式拦截上传", async () => {
+  const { WebRtcBulkSubstream } = await import("../web/webrtc_bulk.js");
+  const { StreamingFileManager } = await import("../web/files.js");
+
+  // 1. 阻塞在 recvFrameObj() 时取消 AbortSignal 必须立即抛 AbortError
+  const sub = new WebRtcBulkSubstream(1, 1, async () => {}, () => {});
+  const ac1 = new AbortController();
+  const recvPromise = sub.recvFrameObj(ac1.signal);
+  ac1.abort();
+  await assert.rejects(recvPromise, (e) => e?.name === "AbortError");
+  assert.equal(sub.waiters.length, 0);
+
+  // 2. 阻塞在 waitDataChannelDrain 时取消 AbortSignal 必须立即抛 AbortError
+  const fakeDc = {
+    readyState: "open",
+    bufferedAmount: 2 * 1024 * 1024,
+    bufferedAmountLowThreshold: 0,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const ac2 = new AbortController();
+  const drainPromise = waitDataChannelDrain(fakeDc, 1024 * 1024, 256 * 1024, ac2.signal);
+  ac2.abort();
+  await assert.rejects(drainPromise, (e) => e?.name === "AbortError");
+
+  // 3. 仅观看模式（canMutate=false）直接拦截文件上传
+  const fm = new StreamingFileManager(() => ({ wasm: {} }), () => {}, () => false);
+  await assert.rejects(
+    () => fm.uploadFile({ name: "a.bin", size: 10 }, "/incoming"),
+    /仅观看模式/
+  );
+});

@@ -5,6 +5,8 @@
 // - 下载：优先使用 File System Access API `showSaveFilePicker().createWritable()` 直写本地磁盘，
 //   不支持时降级分块 Blob 写出，并在 `Complete` 校验增量 BLAKE3 后才回复 `Ack`。
 
+import { raceWithAbort } from "./webrtc_bulk.js";
+
 const BULK_KIND_FILE_TRANSFER = 1;
 const BULK_KIND_FILE_BROWSER = 4;
 export const STREAM_CHUNK_BYTES = 64 * 1024;
@@ -37,7 +39,7 @@ export async function* readFileIn64KiBChunks(file, startOffset = 0, signal = nul
   try {
     while (true) {
       if (signal?.aborted) return;
-      const { done, value } = await reader.read();
+      const { done, value } = await raceWithAbort(reader.read(), signal);
       if (done) break;
       if (!value || value.byteLength === 0) continue;
 
@@ -68,6 +70,11 @@ export async function* readFileIn64KiBChunks(file, startOffset = 0, signal = nul
       yield { offset, data: carry };
     }
   } finally {
+    if (signal?.aborted) {
+      try {
+        await reader.cancel();
+      } catch {}
+    }
     try {
       reader.releaseLock();
     } catch {}
@@ -99,9 +106,10 @@ export function formatSpeed(bytesPerSec) {
  * 真流式文件传输管理器：协调上传/下载任务状态、取消信号与远端目录浏览。
  */
 export class StreamingFileManager {
-  constructor(getTransport, onUpdate) {
+  constructor(getTransport, onUpdate, canMutate = () => true) {
     this.getTransport = getTransport;
     this.onUpdate = onUpdate;
+    this.canMutate = canMutate;
     this.tasks = new Map();
   }
 
@@ -125,12 +133,23 @@ export class StreamingFileManager {
   }
 
   /**
-   * 取消指定进行中的传输任务。
+   * 取消指定进行中的传输任务并立即中断阻塞读写 Promise。
    */
   cancelTask(transferId) {
     const task = this.tasks.get(transferId);
     if (task?.abortController) {
       task.abortController.abort();
+    }
+  }
+
+  /**
+   * 关闭会话前中止全部在途文件传输，立即释放本地写盘流与未决 Promise。
+   */
+  abortAll() {
+    for (const task of this.tasks.values()) {
+      if (["handshaking", "in_progress", "verifying"].includes(task.state)) {
+        task.abortController?.abort();
+      }
     }
   }
 
@@ -145,12 +164,14 @@ export class StreamingFileManager {
    * WASM `WasmBlake3Hasher` 增量计算完整文件摘要，末尾 `Complete` 校验通过并收到 `Ack` 才算完成。
    */
   async uploadFile(file, remotePath) {
+    if (!this.canMutate()) throw new Error("当前为仅观看模式，禁止向远端上传文件");
     const transport = this.getTransport();
     if (!transport || !transport.wasm) throw new Error("会话尚未连接");
     const wasm = transport.wasm;
 
     const transferId = safeRandomUuid();
     const abortController = new AbortController();
+    const signal = abortController.signal;
     const task = {
       id: transferId,
       direction: "upload",
@@ -180,9 +201,9 @@ export class StreamingFileManager {
         STREAM_CHUNK_BYTES,
         ""
       );
-      await stream.sendFrameBytes(offerBytes);
+      await stream.sendFrameBytes(offerBytes, signal);
 
-      const accept = await stream.recvFrameObj();
+      const accept = await stream.recvFrameObj(signal);
       if (!accept || accept.plane !== "file_transfer") {
         throw new Error("对端未响应文件传输握手");
       }
@@ -199,7 +220,7 @@ export class StreamingFileManager {
         task.state = "in_progress";
         task.detail = `断点续传校验前缀（${formatBytes(resumeOffset)}）...`;
         this.emit();
-        for await (const piece of readFileIn64KiBChunks(file.slice(0, resumeOffset), 0, abortController.signal)) {
+        for await (const piece of readFileIn64KiBChunks(file.slice(0, resumeOffset), 0, signal)) {
           hasher.update(piece.data);
         }
         task.transferredBytes = resumeOffset;
@@ -209,10 +230,10 @@ export class StreamingFileManager {
       task.detail = "64 KiB 流式上传中...";
       this.emit();
 
-      for await (const { offset, data } of readFileIn64KiBChunks(file, resumeOffset, abortController.signal)) {
+      for await (const { offset, data } of readFileIn64KiBChunks(file, resumeOffset, signal)) {
         hasher.update(data);
         const chunkBytes = wasm.wasm_encode_file_chunk(transferId, offset, data);
-        await stream.sendFrameBytes(chunkBytes);
+        await stream.sendFrameBytes(chunkBytes, signal);
         task.transferredBytes = offset + data.byteLength;
 
         const now = performance.now();
@@ -224,7 +245,7 @@ export class StreamingFileManager {
         }
       }
 
-      if (abortController.signal.aborted) {
+      if (signal.aborted) {
         const cancelBytes = wasm.wasm_encode_file_ctrl("cancel", transferId, 0, "用户取消上传");
         await stream.sendFrameBytes(cancelBytes).catch(() => {});
         task.state = "cancelled";
@@ -238,9 +259,9 @@ export class StreamingFileManager {
       this.emit();
 
       const finalHex = hasher.finalize_hex();
-      await stream.sendFrameBytes(wasm.wasm_encode_file_complete(transferId, finalHex));
+      await stream.sendFrameBytes(wasm.wasm_encode_file_complete(transferId, finalHex), signal);
 
-      const ack = await stream.recvFrameObj();
+      const ack = await stream.recvFrameObj(signal);
       if (ack?.type === "ack") {
         task.state = "completed";
         task.detail = `校验通过 · ${finalHex.slice(0, 10)}`;
@@ -249,6 +270,14 @@ export class StreamingFileManager {
       }
       throw new Error(ack?.reason || "对端 BLAKE3 校验未确认");
     } catch (err) {
+      if (err?.name === "AbortError" || signal.aborted) {
+        const cancelBytes = wasm.wasm_encode_file_ctrl("cancel", transferId, 0, "用户取消上传");
+        await stream.sendFrameBytes(cancelBytes).catch(() => {});
+        task.state = "cancelled";
+        task.detail = "已取消";
+        this.emit();
+        return task;
+      }
       if (task.state !== "cancelled") {
         task.state = "failed";
         task.detail = err?.message || String(err);
@@ -283,6 +312,7 @@ export class StreamingFileManager {
 
     const transferId = safeRandomUuid();
     const abortController = new AbortController();
+    const signal = abortController.signal;
     const task = {
       id: transferId,
       direction: "download",
@@ -306,10 +336,11 @@ export class StreamingFileManager {
 
     try {
       await stream.sendFrameBytes(
-        wasm.wasm_encode_file_ctrl("download_request", transferId, 0, remotePath)
+        wasm.wasm_encode_file_ctrl("download_request", transferId, 0, remotePath),
+        signal
       );
 
-      const offer = await stream.recvFrameObj();
+      const offer = await stream.recvFrameObj(signal);
       if (!offer || offer.plane !== "file_transfer") throw new Error("远端未响应下载请求");
       if (offer.type === "reject") throw new Error(offer.reason || "远端拒绝下载");
       if (offer.type !== "offer") throw new Error(`非预期下载握手帧：${offer.type}`);
@@ -320,21 +351,11 @@ export class StreamingFileManager {
       task.detail = writable ? "64 KiB 直写磁盘中..." : "64 KiB 流式接收中...";
       this.emit();
 
-      await stream.sendFrameBytes(wasm.wasm_encode_file_ctrl("accept", transferId, 0, ""));
+      await stream.sendFrameBytes(wasm.wasm_encode_file_ctrl("accept", transferId, 0, ""), signal);
 
       let expectedOffset = 0;
       while (true) {
-        if (abortController.signal.aborted) {
-          await stream
-            .sendFrameBytes(wasm.wasm_encode_file_ctrl("cancel", transferId, 0, "用户取消下载"))
-            .catch(() => {});
-          task.state = "cancelled";
-          task.detail = "已取消";
-          this.emit();
-          return task;
-        }
-
-        const frame = await stream.recvFrameObj();
+        const frame = await stream.recvFrameObj(signal);
         if (!frame) throw new Error("下载流在完成前中断");
         if (frame.type === "chunk") {
           if (Number(frame.offset) !== expectedOffset) {
@@ -390,6 +411,16 @@ export class StreamingFileManager {
     } catch (err) {
       if (writable) {
         await writable.abort?.().catch(() => {});
+        writable = null;
+      }
+      if (err?.name === "AbortError" || signal.aborted) {
+        await stream
+          .sendFrameBytes(wasm.wasm_encode_file_ctrl("cancel", transferId, 0, "用户取消下载"))
+          .catch(() => {});
+        task.state = "cancelled";
+        task.detail = "已取消";
+        this.emit();
+        return task;
       }
       if (task.state !== "cancelled") {
         task.state = "failed";

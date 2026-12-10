@@ -20,6 +20,7 @@ const PRECACHE_URLS = [
   "./media_codec.js",
   "./media.js",
   "./files.js",
+  "./input_ime.js",
   "./input.js",
   "./popout.js",
   "./ui_console.js",

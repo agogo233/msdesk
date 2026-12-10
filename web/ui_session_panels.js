@@ -2,6 +2,7 @@
 // 远程会话面板渲染器：顶栏显示器页签、穿透式等宽性能 HUD、8 分支白话链路诊断、
 // 拼音搜索应用目录 V2 与右侧 400px 64 KiB 流式文件传输/目录抽屉。
 
+import { formatDisplayLabel } from "./api.js";
 import { startLinkDiagnosis } from "./diag_probe.js";
 import { formatBytes, formatSpeed } from "./files.js";
 
@@ -33,24 +34,74 @@ export function formatDuration(ms) {
 }
 
 /**
- * 渲染顶栏多显示器页签并支持一键切换远端屏幕。
+ * 依据 `canMutate = grantedFullControl && !viewOnly` 统一同步控制中心与文件抽屉全部写操作控件的禁用态。
  */
-export function renderDisplayTabs(state) {
+export function syncMutationControls(state) {
+  const canMutate = Boolean(state.grantedFullControl && !state.viewOnly);
+  const viewOnlyBtn = $("menu-view-only");
+  const viewOnlyTag = $("menu-view-only-tag");
+  if (viewOnlyTag) viewOnlyTag.textContent = !state.grantedFullControl ? "锁定" : state.viewOnly ? "开" : "关";
+  if (viewOnlyBtn) viewOnlyBtn.disabled = !state.grantedFullControl;
+  for (const id of ["menu-mobile-fit", "menu-apps-v2", "menu-sync-clip", "menu-cad"]) {
+    const el = $(id);
+    if (el) el.disabled = !canMutate;
+  }
+  const uploadInput = $("file-upload-input");
+  if (uploadInput) {
+    uploadInput.disabled = !canMutate;
+    uploadInput.parentElement?.classList.toggle("btn-disabled", !canMutate);
+  }
+  if (!canMutate) {
+    const appsPanel = $("apps-v2-panel");
+    if (appsPanel) appsPanel.hidden = true;
+  }
+}
+
+/**
+ * 关闭会话时重置瞬态字段并清空顶栏页签、诊断面板、音频图标与状态标签，避免重连闪现旧会话残留。
+ */
+export function resetSessionPanelsUi(state) {
+  Object.assign(state, {
+    displays: [],
+    activeDisplayId: 0,
+    mobileFitActive: false,
+    grantedFullControl: true,
+    viewOnly: false,
+    appsV2: [],
+    lastDiagBundle: null,
+    lastDiagMetrics: null,
+    qualityProfile: { maxBitrateKbps: 20_000, targetFps: 60 },
+  });
+  state.audio.setEnabled(true);
+  $("btn-sess-audio").textContent = "🔊";
+  $("menu-fit-tag").textContent = "关";
+  $("sess-display-tabs").innerHTML = "";
+  $("diag-result-box").hidden = true;
+  $("apps-v2-panel").hidden = true;
+  syncMutationControls(state);
+}
+
+/**
+ * 渲染顶栏多显示器页签并支持一键切换远端屏幕（点击后自动释放按钮焦点并归还键盘捕获）。
+ */
+export function renderDisplayTabs(state, restoreFocus = null) {
   const box = $("sess-display-tabs");
   box.innerHTML = "";
-  const list = state.displays.length ? state.displays : [{ id: 0, name: "显示屏 1", model_name: null }];
-  for (const d of list) {
+  const list = state.displays.length ? state.displays : [{ id: 0, name: "显示器 1", model_name: null }];
+  list.forEach((d, idx) => {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = `display-tab${d.id === state.activeDisplayId ? " active" : ""}`;
-    btn.textContent = d.model_name ? `${d.name} (${d.model_name})` : d.name;
+    btn.textContent = formatDisplayLabel(d, idx);
     btn.onclick = () => {
       state.activeDisplayId = d.id;
       state.transport?.sendControlMsg({ SwitchDisplay: { display_id: d.id } });
-      renderDisplayTabs(state);
+      btn.blur();
+      renderDisplayTabs(state, restoreFocus);
+      restoreFocus?.();
     };
     box.appendChild(btn);
-  }
+  });
 }
 
 /**
@@ -137,6 +188,10 @@ export function renderAppsV2List(state, closePopovers, showToast) {
     tagSpan.textContent = app.is_running ? "运行中" : "启动";
     btn.append(nameSpan, tagSpan);
     btn.onclick = () => {
+      if (!state.grantedFullControl || state.viewOnly) {
+        showToast("当前为仅观看模式，禁止启动远端应用");
+        return;
+      }
       state.transport?.sendControlMsg({
         LaunchRemoteApp: { name: app.name, executable_path: app.executable_path, args: [] },
       });
@@ -255,31 +310,48 @@ export function wireSessionEvents({
   sendQualityProfile,
   handleDroppedFiles,
   toggleFullscreen,
+  restoreDesktopSessionFocus,
 }) {
+  const canMutate = () => Boolean(state.grantedFullControl && !state.viewOnly);
+  const blurAndRestore = (el) => {
+    el?.blur?.();
+    restoreDesktopSessionFocus?.();
+  };
+
   $("btn-cancel-connect").onclick = () => closeSession(true);
-  $("btn-sess-audio").onclick = () => {
+  $("btn-sess-audio").onclick = (e) => {
     const next = !state.audio.enabled;
     state.audio.setEnabled(next);
     $("btn-sess-audio").textContent = next ? "🔊" : "🔇";
+    // 同步向被控端下发 UpdateProfile(audio_enabled)，静音时真正停掉远端编码推流
+    sendQualityProfile();
+    blurAndRestore(e.currentTarget);
   };
-  $("btn-sess-files").onclick = () => openFileDrawer();
+  $("btn-sess-files").onclick = (e) => {
+    e.currentTarget.blur();
+    openFileDrawer();
+  };
   $("btn-drawer-close").onclick = () => closeFileDrawer();
   $("drawer-mask").onclick = () => closeFileDrawer();
-  $("btn-sess-popout").onclick = () => {
+  $("btn-sess-popout").onclick = (e) => {
     if (!state.popout?.openSystemPopup()) showToast("请允许浏览器弹出独立窗口");
+    blurAndRestore(e.currentTarget);
   };
-  $("btn-sess-pip").onclick = async () => {
+  $("btn-sess-pip").onclick = async (e) => {
     if (!(await state.popout?.openDocumentPip())) showToast("当前浏览器不支持 Document Picture-in-Picture");
+    blurAndRestore(e.currentTarget);
   };
-  $("btn-signal-pill").onclick = () => {
+  $("btn-signal-pill").onclick = (e) => {
     const s = $("popover-network").hidden;
     closePopovers();
     $("popover-network").hidden = !s;
+    e.currentTarget.blur();
   };
-  $("btn-ctrl-center").onclick = () => {
+  $("btn-ctrl-center").onclick = (e) => {
     const s = $("popover-control").hidden;
     closePopovers();
     $("popover-control").hidden = !s;
+    e.currentTarget.blur();
   };
   $("btn-toggle-hud").onclick = () => {
     state.hudVisible = !state.hudVisible;
@@ -287,23 +359,11 @@ export function wireSessionEvents({
   };
   $("btn-run-diag").onclick = () => startLinkDiagnosis(state, showToast);
   $("btn-copy-clash").onclick = () =>
-    state.lastDiagBundle &&
-    navigator.clipboard?.writeText(state.lastDiagBundle.clash_rules).then(() => {
-      flashCopyButton($("btn-copy-clash"));
-      showToast("已复制 Clash 规则");
-    });
+    state.lastDiagBundle && navigator.clipboard?.writeText(state.lastDiagBundle.clash_rules).then(() => { flashCopyButton($("btn-copy-clash")); showToast("已复制 Clash 规则"); });
   $("btn-copy-surge").onclick = () =>
-    state.lastDiagBundle &&
-    navigator.clipboard?.writeText(state.lastDiagBundle.surge_rules).then(() => {
-      flashCopyButton($("btn-copy-surge"));
-      showToast("已复制 Surge 规则");
-    });
+    state.lastDiagBundle && navigator.clipboard?.writeText(state.lastDiagBundle.surge_rules).then(() => { flashCopyButton($("btn-copy-surge")); showToast("已复制 Surge 规则"); });
   $("btn-copy-ai-prompt").onclick = () =>
-    state.lastDiagBundle &&
-    navigator.clipboard?.writeText(state.lastDiagBundle.ai_prompt_chat).then(() => {
-      flashCopyButton($("btn-copy-ai-prompt"));
-      showToast("已复制 AI 排障提示词");
-    });
+    state.lastDiagBundle && navigator.clipboard?.writeText(state.lastDiagBundle.ai_prompt_chat).then(() => { flashCopyButton($("btn-copy-ai-prompt")); showToast("已复制 AI 排障提示词"); });
 
   document.querySelectorAll("#popover-control [data-quality]").forEach((btn) => {
     btn.onclick = () => {
@@ -315,7 +375,7 @@ export function wireSessionEvents({
   });
   $("menu-force-h264").onclick = () => {
     state.hevcSupported = false;
-    sendQualityProfile(14_000, 60, "H264");
+    sendQualityProfile(null, null, "H264");
     closePopovers();
   };
   $("menu-refresh-idr").onclick = () => {
@@ -323,12 +383,21 @@ export function wireSessionEvents({
     closePopovers();
   };
   $("menu-view-only").onclick = () => {
+    if (!state.grantedFullControl) {
+      showToast("主机已锁定为仅观看权限，无法切换为操控模式");
+      return;
+    }
     state.viewOnly = !state.viewOnly;
-    $("menu-view-only-tag").textContent = state.viewOnly ? "开" : "关";
+    syncMutationControls(state);
     if (state.viewOnly) state.input?.releaseAllModifiers();
   };
+  const guardMutate = (msg) => {
+    if (canMutate()) return true;
+    showToast(msg);
+    return false;
+  };
   $("menu-mobile-fit").onclick = () => {
-    if (!state.transport?.wasm) return;
+    if (!guardMutate("当前为仅观看模式，禁止调整远端窗口") || !state.transport?.wasm) return;
     const next = !state.mobileFitActive;
     state.transport.sendControlBytes(
       state.transport.wasm.wasm_encode_mobile_viewport_fit({
@@ -343,6 +412,7 @@ export function wireSessionEvents({
     );
   };
   $("menu-apps-v2").onclick = () => {
+    if (!guardMutate("当前为仅观看模式，禁止远程启动应用")) return;
     const panel = $("apps-v2-panel");
     panel.hidden = !panel.hidden;
     if (!panel.hidden) {
@@ -352,11 +422,13 @@ export function wireSessionEvents({
   };
   $("apps-v2-search").oninput = () => renderAppsV2List(state, closePopovers, showToast);
   $("menu-sync-clip").onclick = () => {
+    if (!guardMutate("当前为仅观看模式，禁止写入远端剪贴板")) return;
     state.input?.pushLocalClipboardText();
     closePopovers();
     showToast("已同步本机剪贴板");
   };
   $("menu-cad").onclick = () => {
+    if (!guardMutate("当前为仅观看模式，禁止发送系统组合键")) return;
     state.input?.sendQuickShortcut("ctrl_alt_del");
     closePopovers();
   };
@@ -409,12 +481,16 @@ export function wireSessionEvents({
   );
   document.addEventListener("pointerdown", (e) => {
     const t = e.target;
+    let closed = false;
     if (!$("popover-network").hidden && !$("popover-network").contains(t) && !$("btn-signal-pill").contains(t)) {
       $("popover-network").hidden = true;
+      closed = true;
     }
     if (!$("popover-control").hidden && !$("popover-control").contains(t) && !$("btn-ctrl-center").contains(t)) {
       $("popover-control").hidden = true;
+      closed = true;
     }
+    if (closed) restoreDesktopSessionFocus?.();
   });
 
   document.addEventListener("visibilitychange", () => {

@@ -306,7 +306,7 @@ export class WebRtcP2pUpgrade {
     if (!this.active || !this.dcBulk || this.dcBulk.readyState !== "open") return null;
     const streamId = this.nextBulkStreamId;
     this.nextBulkStreamId += 2;
-    const sendFn = async (kind, sid, framedBulk) => {
+    const sendFn = async (kind, sid, framedBulk, signal = null) => {
       if (this.closed || !this.dcBulk || this.dcBulk.readyState !== "open") {
         throw new Error("WebRTC bulk 通道已断开");
       }
@@ -314,7 +314,7 @@ export class WebRtcP2pUpgrade {
       const chunks = this.wasm.wasm_split_dc_chunks(DC_KIND_BULK, this.msgIdSeq++, muxed);
       for (const c of chunks) {
         if (this.closed) throw new Error("WebRTC bulk 通道已关闭");
-        await waitDataChannelDrain(this.dcBulk);
+        await waitDataChannelDrain(this.dcBulk, BULK_HIGH_WATER_BYTES, BULK_LOW_WATER_BYTES, signal);
         this.dcBulk.send(c);
       }
     };

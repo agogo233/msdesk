@@ -2,6 +2,7 @@
 // Scheme B 混合传输协调器：按需懒加载 WASM → `iroh-relay` 四平面建连鉴权 → 后台并发
 // 委托 `WebRtcP2pUpgrade`（`webrtc_p2p.js`）完成零中继 P2P 升级与断线无缝热回退。
 
+import { raceWithAbort } from "./webrtc_bulk.js";
 import { WebRtcP2pUpgrade } from "./webrtc_p2p.js";
 
 // 由 build.ps1 / build.sh 按产物内容哈希注入，确保 JS 胶水与 .wasm 原子成对加载，零版本失配
@@ -310,11 +311,11 @@ export class NnDeskHybridTransport {
     const rawStream = await this.iroh.open_bulk_stream(channelKind);
     const wasm = this.wasm;
     return {
-      async sendFrameBytes(framedBytes) {
-        await rawStream.send_frame(framedBytes);
+      async sendFrameBytes(framedBytes, signal = null) {
+        await raceWithAbort(rawStream.send_frame(framedBytes), signal);
       },
-      async recvFrameObj() {
-        const bytes = await rawStream.recv_frame();
+      async recvFrameObj(signal = null) {
+        const bytes = await raceWithAbort(rawStream.recv_frame(), signal);
         return bytes ? wasm.wasm_decode_bulk_frame(bytes) : null;
       },
       async finish() {

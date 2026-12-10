@@ -342,23 +342,25 @@ button, input, select { font-family: inherit; font-size: var(--text-sm); color: 
   pointer-events: none;
 }
 
-/* 顶栏互斥悬浮层（控制中心 / 网络详情与白话诊断） */
+/* 顶栏互斥悬浮层（控制中心 / 网络详情与白话诊断，严防小屏底部与右侧裁切） */
 .popover {
-  position: absolute; top: 42px; right: 10px; z-index: 12;
-  width: 276px; max-height: calc(100vh - 60px); overflow-y: auto;
+  position: absolute; top: 8px; right: 8px; z-index: 12;
+  width: 276px; max-width: calc(100vw - 16px); max-height: calc(100% - 16px); overflow-y: auto;
   padding: 8px; border-radius: var(--radius-panel);
   background: var(--popup-surface); border: 1px solid var(--border);
   box-shadow: var(--shadow-popup); backdrop-filter: blur(14px);
 }
-.popover.wide { width: 340px; }
+.popover.wide { width: 340px; max-width: calc(100vw - 16px); }
 .menu-group-label { padding: 6px 8px 3px; font-size: 11px; color: var(--subtle); }
 .menu-row {
   width: 100%; min-height: 32px; padding: 4px 8px; border: none; background: transparent;
   border-radius: var(--radius-ctrl); display: flex; align-items: center; justify-content: space-between;
   gap: 8px; cursor: pointer; font-size: var(--text-sm); text-align: left;
 }
-.menu-row:hover { background: var(--hover); }
+.menu-row:hover:not(:disabled) { background: var(--hover); }
+.menu-row:disabled { opacity: 0.45; cursor: not-allowed; }
 .menu-row.danger { color: var(--danger); }
+.btn-disabled { opacity: 0.45; pointer-events: none; }
 .menu-sep { height: 1px; background: var(--border); margin: 6px 2px; }
 .diag-box {
   margin-top: 8px; padding: 8px 10px; border-radius: var(--radius-ctrl);
@@ -420,5 +422,5 @@ button, input, select { font-family: inherit; font-size: var(--text-sm); color: 
   .session-topbar { overflow-x: auto; scrollbar-width: none; }
   .session-topbar::-webkit-scrollbar { display: none; }
   .session-host-name { display: none; }
-  .session-topbar .btn-icon, .session-topbar .signal-pill, .session-topbar .btn { flex: 0 0 auto; }
+  .session-topbar .icon-btn, .session-topbar .signal-pill, .session-topbar .btn { flex: 0 0 auto; }
 }
