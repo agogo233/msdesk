@@ -1,34 +1,29 @@
 // @author kongweiguang
-// nnDesk Web 主入口控制器：编排会话生命周期、Scheme B 混合传输、WebCodecs 硬解与会话顶栏事件。
-// 主控制台逻辑见 `ui_console.js`，会话顶栏/HUD/诊断/文件抽屉渲染见 `ui_session_panels.js`。
+// nnDesk Web 主入口控制器：编排会话生命周期、Scheme B 混合传输、WebCodecs 硬解与本地浮层输入门控。
+// 主控制台逻辑见 `ui_console.js`，会话顶栏/控制中心/HUD/诊断/文件抽屉见 `ui_session_panels.js`。
 
 import {
   formatDisplayLabel,
   loadAuthSession,
   loadServerSettings,
-  sanitizeRelayUrlsForPage,
+  resolveConnectTarget,
   saveServerSettings,
 } from "./api.js";
 import { RemoteCursorRenderer } from "./cursor.js";
+import { abortLinkDiagnosis, handleDiagProbeResponse } from "./diag_probe.js";
 import { StreamingFileManager } from "./files.js";
 import { RemoteInputController } from "./input.js";
 import { DisplayVideoDecoder, OpusAudioPlayer, probeHevcSupport } from "./media.js";
 import { SessionPopoutManager } from "./popout.js";
 import { NnDeskHybridTransport, detectBrowserOs, ensureWasmLoaded } from "./transport.js";
-import {
-  renderDevices,
-  renderRecentChips,
-  saveRecentTarget,
-  syncAccountAndDevices,
-  wireConsoleEvents,
-} from "./ui_console.js";
-import { abortLinkDiagnosis, handleDiagProbeResponse } from "./diag_probe.js";
+import { renderDevices, renderRecentChips, saveRecentTarget, syncAccountAndDevices, wireConsoleEvents } from "./ui_console.js";
 import {
   loadRemoteDir,
   renderAppsV2List,
   renderDisplayTabs,
   renderTransferList,
   resetSessionPanelsUi,
+  syncControlCenterVisuals,
   syncMutationControls,
   updateSignalAndHud,
   wireSessionEvents,
@@ -39,10 +34,16 @@ const $ = (id) => document.getElementById(id);
 const state = {
   settings: loadServerSettings(),
   auth: loadAuthSession(),
+  activeConsoleView: "assist",
+  lastMainView: "assist",
+  devicesCollapsed: false,
   registerMode: false,
   devices: [],
   selectedEndpointId: "",
-  hevcSupported: false,
+  localEndpointId: "",
+  hevcCapable: false,
+  preferredCodec: "H264",
+  hevcFallbackNotified: false,
   transport: null,
   decoders: new Map(),
   audio: new OpusAudioPlayer(),
@@ -59,10 +60,12 @@ const state = {
   remoteHostName: "",
   grantedFullControl: true,
   viewOnly: false,
-  qualityProfile: { maxBitrateKbps: 20_000, targetFps: 60 },
+  qualityProfile: { maxBitrateKbps: 14_000, targetFps: 60 },
+  ccTab: "quality",
   hudVisible: true,
   mobileFitActive: false,
   appsV2: [],
+  appsV2Loaded: false,
   telemetry: { linkMode: "connecting", p2pActive: false, rttMs: 0, hostEncodeMs: 0 },
   lastDiagBundle: null,
   pendingDiagProbe: null,
@@ -72,9 +75,7 @@ const state = {
 
 let toastTimer = null;
 
-/**
- * 在底部展示非阻塞轻量提示 Toast。
- */
+/** 在底部展示非阻塞轻量提示 Toast。 */
 function showToast(msg, ms = 2600) {
   const el = $("toast");
   el.textContent = msg;
@@ -83,9 +84,7 @@ function showToast(msg, ms = 2600) {
   toastTimer = setTimeout(() => { el.hidden = true; }, ms);
 }
 
-/**
- * 应用并持久化浅色 / 深色 / 跟随系统主题。
- */
+/** 应用并持久化浅色 / 深色 / 跟随系统主题。 */
 function applyTheme(theme) {
   const valid = ["light", "dark", "system"].includes(theme) ? theme : "system";
   document.documentElement.dataset.theme = valid;
@@ -98,19 +97,61 @@ function canMutateRemote() {
   return Boolean(state.grantedFullControl && !state.viewOnly);
 }
 
+/** 判断当前是否处于纯远控画布捕获态（任何本地弹层/抽屉/连接卡打开时阻断物理键盘防泄漏）。 */
+function isInputCaptured() {
+  return (
+    !$("session-view").hidden &&
+    Boolean(state.transport) &&
+    $("popover-network").hidden &&
+    $("popover-control").hidden &&
+    $("file-drawer").hidden &&
+    $("connecting-card").hidden
+  );
+}
+
 function restoreDesktopSessionFocus() {
   const isTouch = window.matchMedia("(pointer: coarse)").matches || window.innerWidth < 760;
-  if (!isTouch && !$("session-view").hidden && $("file-drawer").hidden) state.input?.focusIme();
+  if (!isTouch && isInputCaptured()) state.input?.focusIme();
+}
+
+function syncPopoverChrome() {
+  const netOpen = !$("popover-network").hidden;
+  const ctrlOpen = !$("popover-control").hidden;
+  $("btn-signal-pill")?.classList.toggle("active", netOpen);
+  $("btn-ctrl-center")?.classList.toggle("active", ctrlOpen);
+  $("stage-wrap")?.classList.toggle("popover-open", netOpen || ctrlOpen);
+}
+
+/** 互斥打开顶栏浮层（`"network"` / `"control"`）；打开瞬间立即释放修饰键防止远端卡键。 */
+function openPopover(kind) {
+  const targetId = kind === "network" ? "popover-network" : "popover-control";
+  const willOpen = $(targetId).hidden;
+  $("popover-network").hidden = true;
+  $("popover-control").hidden = true;
+  if (willOpen) {
+    state.input?.releaseAllModifiers();
+    $(targetId).hidden = false;
+    syncControlCenterVisuals(state);
+    if (kind === "control" && state.ccTab === "tools" && canMutateRemote() && !state.appsV2Loaded) {
+      state.appsV2Loaded = true;
+      state.transport?.sendControlMsg("ListAppsCatalogV2");
+    }
+  } else {
+    restoreDesktopSessionFocus();
+  }
+  syncPopoverChrome();
 }
 
 function closePopovers() {
   $("popover-network").hidden = true;
   $("popover-control").hidden = true;
+  syncPopoverChrome();
   restoreDesktopSessionFocus();
 }
 
 function openFileDrawer() {
   closePopovers();
+  state.input?.releaseAllModifiers();
   $("drawer-mask").hidden = false;
   $("file-drawer").hidden = false;
   syncMutationControls(state);
@@ -128,17 +169,39 @@ function toggleFullscreen() {
   else document.exitFullscreen?.().catch(() => {});
 }
 
-/**
- * 下发流画质配置（以 `state.qualityProfile` 为单一真源，静音/切换 H.264 保留当前码率帧率）。
- */
+/** 切换活跃远端显示器（切屏前释放已按修饰键与鼠键，避免跨屏卡键/卡拖拽）。 */
+function selectDisplay(displayId, idxHint = -1) {
+  if (displayId === state.activeDisplayId) {
+    restoreDesktopSessionFocus();
+    return;
+  }
+  state.input?.releaseAllModifiers();
+  state.activeDisplayId = displayId;
+  state.transport?.sendControlMsg({ SwitchDisplay: { display_id: displayId } });
+  renderDisplayTabs(state, selectDisplay);
+  restoreDesktopSessionFocus();
+  const idx = idxHint >= 0 ? idxHint : state.displays.findIndex((d) => d.id === displayId);
+  if (idx >= 0 && state.displays[idx]) showToast(`已切换至 ${formatDisplayLabel(state.displays[idx], idx)}`, 1800);
+}
+
+function cycleDisplay(step) {
+  if (state.displays.length <= 1) return;
+  const idx = state.displays.findIndex((d) => d.id === state.activeDisplayId);
+  const nextIdx = (Math.max(0, idx) + step + state.displays.length) % state.displays.length;
+  if (state.displays[nextIdx]) selectDisplay(state.displays[nextIdx].id, nextIdx);
+}
+
+/** 下发流画质配置（`hevcCapable` 与 `preferredCodec` 分离，HEVC/H.264 可自由往返切换）。 */
 function sendQualityProfile(maxBitrateKbps = null, targetFps = null, codec = null) {
   if (typeof maxBitrateKbps === "number" && maxBitrateKbps > 0) state.qualityProfile.maxBitrateKbps = maxBitrateKbps;
   if (typeof targetFps === "number" && targetFps > 0) state.qualityProfile.targetFps = targetFps;
+  if (codec === "Hevc" && state.hevcCapable) state.preferredCodec = "Hevc";
+  else if (codec === "H264") state.preferredCodec = "H264";
   const { maxBitrateKbps: kbps, targetFps: fps } = state.qualityProfile;
-  const preferred = codec || (state.hevcSupported ? "Hevc" : "H264");
+  const preferred = state.preferredCodec === "Hevc" && state.hevcCapable ? "Hevc" : "H264";
   state.transport?.sendControlMsg({
     UpdateProfile: {
-      quality_preset: "Balanced",
+      quality_preset: kbps >= 25000 ? "Ultra" : kbps >= 12000 ? "Balanced" : "Smooth",
       target_fps: fps,
       min_bitrate_kbps: Math.min(2000, kbps),
       max_bitrate_kbps: kbps,
@@ -152,15 +215,10 @@ function sendQualityProfile(maxBitrateKbps = null, targetFps = null, codec = nul
   });
 }
 
-/**
- * 启动拖拽或选取的大文件 64 KiB 真流式上传（受 `canMutateRemote` 门禁保护）。
- */
+/** 启动拖拽或选取的大文件 64 KiB 真流式上传（受 `canMutateRemote` 门禁保护）。 */
 async function handleDroppedFiles(files, dropTarget) {
   if (!files?.length || !state.files) return;
-  if (!canMutateRemote()) {
-    showToast("当前为仅观看模式，禁止向远端上传文件");
-    return;
-  }
+  if (!canMutateRemote()) return showToast("当前为仅观看模式，禁止向远端上传文件");
   openFileDrawer();
   const basePath = dropTarget
     ? `/@drop/${dropTarget.displayId}/${dropTarget.xNorm}/${dropTarget.yNorm}`
@@ -170,9 +228,7 @@ async function handleDroppedFiles(files, dropTarget) {
   }
 }
 
-/**
- * 将收到的一帧视频送入对应显示器的 WebCodecs 硬解管线，并交由弹出窗/主画布渲染。
- */
+/** 将视频帧送入对应显示器 WebCodecs 硬解管线并交付弹出窗/主画布渲染。 */
 function handleVideoPacket(pkt) {
   let dec = state.decoders.get(pkt.displayId);
   if (!dec) {
@@ -183,10 +239,12 @@ function handleVideoPacket(pkt) {
       },
       onNeedIdr: (dispId) => state.transport?.requestIdrThrottled(dispId, 4),
       onHevcUnsupported: () => {
-        if (state.hevcSupported) {
-          state.hevcSupported = false;
-          showToast("当前浏览器 HEVC 解码异常，已自动回退 H.264");
+        if (state.preferredCodec === "Hevc" && !state.hevcFallbackNotified) {
+          state.hevcFallbackNotified = true;
+          state.preferredCodec = "H264";
+          showToast("当前画面 HEVC 解码异常，已自动回退 H.264");
           sendQualityProfile(null, null, "H264");
+          syncControlCenterVisuals(state);
         }
       },
     });
@@ -195,13 +253,11 @@ function handleVideoPacket(pkt) {
   dec.decodePacket(pkt);
 }
 
-/**
- * 处理被控端发来的 Plane 0 控制事件（拓扑变化、剪贴板、诊断响应、应用目录 V2、视口适配）。
- */
+/** 处理被控端发来的 Plane 0 控制事件（拓扑变化、剪贴板、诊断响应、应用目录 V2、视口适配）。 */
 function handleControlEvent(msg) {
   if (msg.DisplayTopology) {
     state.displays = msg.DisplayTopology;
-    renderDisplayTabs(state, restoreDesktopSessionFocus);
+    renderDisplayTabs(state, selectDisplay);
   } else if (msg.CursorShape) {
     const css = state.cursor.toCssCursor(msg.CursorShape);
     $("remote-canvas").style.cursor = css;
@@ -214,34 +270,21 @@ function handleControlEvent(msg) {
     state.appsV2 = msg.AppsCatalogV2.apps || [];
     renderAppsV2List(state, closePopovers, showToast);
   } else if (msg.InstalledAppsList) {
-    state.appsV2 = (msg.InstalledAppsList.apps || []).map((a) => ({
-      ...a,
-      english_name: null,
-      is_running: false,
-      window_titles: [],
-    }));
+    state.appsV2 = (msg.InstalledAppsList.apps || []).map((a) => ({ ...a, english_name: null, is_running: false, window_titles: [] }));
     renderAppsV2List(state, closePopovers, showToast);
   } else if (msg.MobileViewportFitAck) {
     state.mobileFitActive = Boolean(msg.MobileViewportFitAck.active);
-    $("menu-fit-tag").textContent = state.mobileFitActive ? "开" : "关";
+    syncControlCenterVisuals(state);
     if (msg.MobileViewportFitAck.detail) showToast(msg.MobileViewportFitAck.detail);
   } else if (msg.RemoteFilesOffered?.files?.length) {
     showToast(`远端复制了 ${msg.RemoteFilesOffered.files[0].file_name}，可在文件抽屉直接流式下载`, 3500);
   }
 }
 
-/**
- * 发起远程会话连接（支持 `nnd1:` + 6 位 PIN、无人值守密码与同账号免密 `TrustedPeerKey` 直连）。
- */
+/** 发起远程会话连接；连接失败时彻底退回控制台，避免黑屏画布卡死。 */
 async function startSession({
-  rawTarget,
-  credential = "",
-  authMethod = "",
-  relayUrlOverride = "",
-  hostNameHint = "",
-  viewOnly = false,
-  forceRelay = false,
-  openFilesAfter = false,
+  rawTarget, credential = "", authMethod = "", relayUrlOverride = "",
+  hostNameHint = "", viewOnly = false, forceRelay = false, openFilesAfter = false,
 }) {
   closeSession(false);
   $("session-view").hidden = false;
@@ -254,36 +297,21 @@ async function startSession({
   state.grantedFullControl = true;
   state.viewOnly = viewOnly;
   syncMutationControls(state);
+  updateSignalAndHud(state);
 
   try {
     const wasm = await ensureWasmLoaded();
     const identity = wasm.get_or_create_browser_identity();
+    state.localEndpointId = identity.endpoint_id;
     $("local-ep-display").value = identity.endpoint_id;
 
-    let endpointId = String(rawTarget || "").trim();
-    let effectiveCred = String(credential || "").trim();
-    let hostName = hostNameHint;
-    const relayUrls = [];
-
-    const parsed = wasm.wasm_parse_share_input(endpointId);
-    if (parsed?.pin && !effectiveCred) effectiveCred = parsed.pin;
-    if (endpointId.includes("nnd1:")) {
-      if (!parsed?.ticket) throw new Error("无法解析 nnd1: 分享票据，请检查是否复制完整");
-      endpointId = parsed.ticket.address.endpoint_id;
-      if (parsed.ticket.address.relay_url) relayUrls.push(parsed.ticket.address.relay_url);
-      if (!hostName && parsed.ticket.device_name) hostName = parsed.ticket.device_name;
-    } else if (parsed?.bare_endpoint_id) {
-      endpointId = parsed.bare_endpoint_id;
-    }
-
-    if (relayUrlOverride) relayUrls.push(relayUrlOverride);
-    const safeRelayUrls = sanitizeRelayUrlsForPage(relayUrls, {
-      pageOrigin: window.location.origin,
-      pageProtocol: window.location.protocol,
-      serverUrl: state.settings.serverUrl,
-      customRelayUrl: state.settings.relayUrl,
+    const { endpointId, effectiveCred, hostName, safeRelayUrls } = resolveConnectTarget({
+      wasm, rawTarget, credential, hostNameHint, relayUrlOverride,
+      pageCfg: {
+        pageOrigin: window.location.origin, pageProtocol: window.location.protocol,
+        serverUrl: state.settings.serverUrl, customRelayUrl: state.settings.relayUrl,
+      },
     });
-    if (!endpointId) throw new Error("请输入对端 EndpointId 或 nnd1: 分享票据");
 
     const transport = new NnDeskHybridTransport({
       getActiveDisplayId: () => state.activeDisplayId,
@@ -297,10 +325,7 @@ async function startSession({
         updateSignalAndHud(state);
         state.popout?.syncTelemetryToPopup(t);
       },
-      onTransportUpgraded: () => {
-        showToast("已无感升级至 WebRTC P2P 零中继直连");
-        updateSignalAndHud(state);
-      },
+      onTransportUpgraded: () => { showToast("已无感升级至 WebRTC P2P 零中继直连"); updateSignalAndHud(state); },
       onRelayFallback: (reason) => {
         if (reason && reason !== "soft_timeout") showToast("P2P 通道中断，已无缝热回退至加密中继");
         updateSignalAndHud(state);
@@ -316,20 +341,11 @@ async function startSession({
     state.transport = transport;
 
     const { bootstrap } = await transport.connect({
-      endpointId,
-      relayUrls: safeRelayUrls,
-      authMethod,
-      credential: effectiveCred,
-      viewOnly,
-      forceRelay,
-      supportsHevc: state.hevcSupported,
-      audioEnabled: true,
+      endpointId, relayUrls: safeRelayUrls, authMethod, credential: effectiveCred,
+      viewOnly, forceRelay, supportsHevc: state.hevcCapable, audioEnabled: true,
+      maxBitrateKbps: state.qualityProfile.maxBitrateKbps, targetFps: state.qualityProfile.targetFps,
       customIce: state.settings.customIceUrl
-        ? {
-            url: state.settings.customIceUrl,
-            username: state.settings.customIceUser,
-            credential: state.settings.customIceCredential,
-          }
+        ? { url: state.settings.customIceUrl, username: state.settings.customIceUser, credential: state.settings.customIceCredential }
         : null,
     });
     if (state.transport !== transport || transport.closed) {
@@ -349,7 +365,7 @@ async function startSession({
     saveRecentTarget(rawTarget, state.remoteHostName);
 
     syncMutationControls(state);
-    renderDisplayTabs(state, restoreDesktopSessionFocus);
+    renderDisplayTabs(state, selectDisplay);
     mountSessionControllers();
     state.sessionStartAt = performance.now();
     state.timerInterval = setInterval(() => updateSignalAndHud(state), 500);
@@ -362,14 +378,12 @@ async function startSession({
   } catch (err) {
     if (err?.message === "连接已取消") return;
     $("connecting-card").hidden = true;
-    closeSession(false);
+    closeSession(true);
     showToast(`连接失败：${err?.message || err}`, 4200);
   }
 }
 
-/**
- * 挂载独立弹出窗/PiP、64 KiB 流式文件传输与输入/IME 控制器。
- */
+/** 挂载独立弹出窗/PiP、64 KiB 流式文件传输与输入/IME 控制器。 */
 function mountSessionControllers() {
   state.popout = new SessionPopoutManager({
     mainCanvas: $("remote-canvas"),
@@ -381,74 +395,41 @@ function mountSessionControllers() {
     shouldSwapCtrlCmd: () => state.settings.swapCtrlCmd !== false,
     onStateChange: (mode) => {
       if (mode === "popup" || mode === "pip") {
-        $("stage-banner-text").textContent =
-          mode === "popup" ? "画面已在独立系统窗口运行（前台 rAF 零掉帧）" : "画面已在置顶画中画窗口运行";
+        $("stage-banner-text").textContent = mode === "popup" ? "画面已在独立系统窗口运行（前台 rAF 零掉帧）" : "画面已在置顶画中画窗口运行";
         $("btn-banner-action").textContent = "收回主舞台";
-        $("btn-banner-action").onclick = () => {
-          state.popout?.closePopup();
-          state.popout?.closePip();
-        };
+        $("btn-banner-action").onclick = () => { state.popout?.closePopup(true); state.popout?.closePip(true); };
         $("stage-banner").hidden = false;
       } else {
         $("stage-banner").hidden = true;
+        restoreDesktopSessionFocus();
       }
     },
     onPopupFilesDrop: (files, dropTarget) => handleDroppedFiles(files, dropTarget),
     onPopupClipboardText: (text) => state.input?.pushExplicitClipboardText(text),
   });
 
-  state.files = new StreamingFileManager(
-    () => state.transport,
-    (tasks) => renderTransferList(state, tasks),
-    () => canMutateRemote()
-  );
-
+  state.files = new StreamingFileManager(() => state.transport, (tasks) => renderTransferList(state, tasks), () => canMutateRemote());
   state.input = new RemoteInputController({
-    canvas: $("remote-canvas"),
-    imeInput: $("ime-proxy"),
-    getTransport: () => state.transport,
-    getActiveDisplayId: () => state.activeDisplayId,
-    getRemoteOs: () => state.remoteOs,
-    getLocalOs: () => detectBrowserOs(),
-    isSessionActive: () => !$("session-view").hidden && Boolean(state.transport),
-    isViewOnly: () => !canMutateRemote(),
+    canvas: $("remote-canvas"), imeInput: $("ime-proxy"),
+    getTransport: () => state.transport, getActiveDisplayId: () => state.activeDisplayId,
+    getRemoteOs: () => state.remoteOs, getLocalOs: () => detectBrowserOs(),
+    isSessionActive: () => isInputCaptured(), isViewOnly: () => !canMutateRemote(),
     shouldSwapCtrlCmd: () => state.settings.swapCtrlCmd !== false,
     onLocalShortcut: (code) => {
       if (code === "KeyF") toggleFullscreen();
-      else if (code === "KeyH") {
-        state.hudVisible = !state.hudVisible;
-        $("perf-hud").hidden = !state.hudVisible;
-      } else if (code === "KeyM") {
-        const show = $("popover-control").hidden;
-        closePopovers();
-        $("popover-control").hidden = !show;
-      } else if ((code === "ArrowLeft" || code === "ArrowRight") && state.displays.length > 1) {
-        const idx = state.displays.findIndex((d) => d.id === state.activeDisplayId);
-        const step = code === "ArrowLeft" ? -1 : 1;
-        const nextIdx = (Math.max(0, idx) + step + state.displays.length) % state.displays.length;
-        const next = state.displays[nextIdx];
-        if (next && next.id !== state.activeDisplayId) {
-          state.activeDisplayId = next.id;
-          state.transport?.sendControlMsg({ SwitchDisplay: { display_id: next.id } });
-          renderDisplayTabs(state, restoreDesktopSessionFocus);
-          showToast(`已切换至 ${formatDisplayLabel(next, nextIdx)}`, 1800);
-        }
-      }
+      else if (code === "KeyH") { state.hudVisible = !state.hudVisible; $("perf-hud").hidden = !state.hudVisible; syncControlCenterVisuals(state); }
+      else if (code === "KeyM") openPopover("control");
+      else if (code === "ArrowLeft" || code === "ArrowRight") cycleDisplay(code === "ArrowLeft" ? -1 : 1);
     },
     onFileDrop: (phase, files, dropTarget) => {
       if (phase === "over") $("stage-drop-overlay").hidden = false;
       else if (phase === "leave") $("stage-drop-overlay").hidden = true;
-      else if (phase === "drop") {
-        $("stage-drop-overlay").hidden = true;
-        handleDroppedFiles(files, dropTarget);
-      }
+      else if (phase === "drop") { $("stage-drop-overlay").hidden = true; handleDroppedFiles(files, dropTarget); }
     },
   });
 }
 
-/**
- * 彻底关闭当前会话并回收所有解码器、弹出窗、输入监听器与 QUIC/WebRTC 资源。
- */
+/** 彻底关闭当前会话并回收所有解码器、弹出窗、输入监听器与 QUIC/WebRTC 资源。 */
 function closeSession(hideView = true) {
   abortLinkDiagnosis(state);
   if (state.timerInterval) clearInterval(state.timerInterval);
@@ -467,40 +448,37 @@ function closeSession(hideView = true) {
   state.transport = null;
   state.files = null;
   if (canvas) { canvas.width = 0; canvas.height = 0; }
+  $("stage-banner").hidden = true;
   resetSessionPanelsUi(state);
   closePopovers();
   closeFileDrawer();
   if (hideView) $("session-view").hidden = true;
 }
 
-/**
- * 启动入口：注册 Service Worker、探测 WebCodecs/FSA 能力并初始化主控制台。
- */
+/** 启动入口：注册 Service Worker、探测 WebCodecs/FSA 能力并初始化主控制台。 */
 async function bootstrapApp() {
   applyTheme(state.settings.theme);
   $("set-swap-mod").checked = state.settings.swapCtrlCmd !== false;
   wireConsoleEvents({ state, applyTheme, showToast, startSession });
   wireSessionEvents({
-    state, showToast, closeSession, closePopovers, openFileDrawer,
-    closeFileDrawer, sendQualityProfile, handleDroppedFiles, toggleFullscreen, restoreDesktopSessionFocus,
+    state, showToast, closeSession, openPopover, closePopovers, openFileDrawer, closeFileDrawer,
+    sendQualityProfile, handleDroppedFiles, toggleFullscreen, cycleDisplay, restoreDesktopSessionFocus,
   });
   renderRecentChips();
 
   window.addEventListener("beforeunload", () => closeSession(false));
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).catch(() => {});
 
-  if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).catch(() => {});
-  }
-
-  state.hevcSupported = await probeHevcSupport();
-  $("cap-webcodecs").textContent =
-    typeof VideoDecoder !== "undefined"
-      ? `WebCodecs 硬解：已就绪（${state.hevcSupported ? "HEVC + H.264" : "H.264"}）`
-      : "WebCodecs：需在 HTTPS 或 localhost 安全上下文运行";
-  $("cap-fsa").textContent =
-    typeof window.showSaveFilePicker === "function"
-      ? "大文件直写：支持 File System Access API（恒定 < 4 MiB 内存）"
-      : "大文件直写：64 KiB 分块流式回退模式";
+  state.hevcCapable = await probeHevcSupport();
+  state.preferredCodec = state.hevcCapable ? "Hevc" : "H264";
+  const hasWebCodecs = typeof VideoDecoder !== "undefined";
+  $("cap-webcodecs-dot").className = `dot${hasWebCodecs ? " online" : " warning"}`;
+  $("cap-webcodecs").textContent = hasWebCodecs
+    ? `WebCodecs 硬解：已就绪（${state.hevcCapable ? "HEVC + H.264" : "H.264"}）`
+    : "WebCodecs：需在 HTTPS 或 localhost 安全上下文运行";
+  const hasFsa = typeof window.showSaveFilePicker === "function";
+  $("cap-fsa-dot").className = `dot${hasFsa ? " online" : ""}`;
+  $("cap-fsa").textContent = hasFsa ? "大文件直写：支持 File System Access API（恒定 < 4 MiB 内存）" : "大文件直写：64 KiB 分块流式回退模式";
 
   if (state.auth?.token) syncAccountAndDevices(state, showToast, true);
   else renderDevices(state);

@@ -21,7 +21,11 @@ export async function ensureWasmLoaded() {
         module_or_path: new URL(`./pkg/nndesk_web_bg.wasm${suffix}`, import.meta.url),
       });
       return mod;
-    })();
+    })().catch((err) => {
+      // 首次拉取遇瞬时网络波动时立即清空缓存，允许后续点击自愈重试而非永久卡死
+      wasmModulePromise = null;
+      throw err;
+    });
   }
   return wasmModulePromise;
 }

@@ -187,12 +187,14 @@ export class StreamingFileManager {
     this.tasks.set(transferId, task);
     this.emit();
 
-    const stream = await transport.openBulkStream(BULK_KIND_FILE_TRANSFER);
-    const hasher = new wasm.WasmBlake3Hasher();
+    let stream = null;
+    let hasher = null;
     const t0 = performance.now();
     let lastEmitAt = t0;
 
     try {
+      stream = await transport.openBulkStream(BULK_KIND_FILE_TRANSFER);
+      hasher = new wasm.WasmBlake3Hasher();
       const offerBytes = wasm.wasm_encode_file_offer(
         transferId,
         task.fileName,
@@ -271,8 +273,10 @@ export class StreamingFileManager {
       throw new Error(ack?.reason || "对端 BLAKE3 校验未确认");
     } catch (err) {
       if (err?.name === "AbortError" || signal.aborted) {
-        const cancelBytes = wasm.wasm_encode_file_ctrl("cancel", transferId, 0, "用户取消上传");
-        await stream.sendFrameBytes(cancelBytes).catch(() => {});
+        if (stream) {
+          const cancelBytes = wasm.wasm_encode_file_ctrl("cancel", transferId, 0, "用户取消上传");
+          await stream.sendFrameBytes(cancelBytes).catch(() => {});
+        }
         task.state = "cancelled";
         task.detail = "已取消";
         this.emit();
@@ -285,8 +289,8 @@ export class StreamingFileManager {
       }
       throw err;
     } finally {
-      hasher.free?.();
-      await stream.finish().catch(() => {});
+      hasher?.free?.();
+      await stream?.finish().catch(() => {});
     }
   }
 
@@ -328,13 +332,15 @@ export class StreamingFileManager {
     this.tasks.set(transferId, task);
     this.emit();
 
-    const stream = await transport.openBulkStream(BULK_KIND_FILE_TRANSFER);
-    const hasher = new wasm.WasmBlake3Hasher();
+    let stream = null;
+    let hasher = null;
     const fallbackBlobs = writable ? null : [];
     const t0 = performance.now();
     let lastEmitAt = t0;
 
     try {
+      stream = await transport.openBulkStream(BULK_KIND_FILE_TRANSFER);
+      hasher = new wasm.WasmBlake3Hasher();
       await stream.sendFrameBytes(
         wasm.wasm_encode_file_ctrl("download_request", transferId, 0, remotePath),
         signal
@@ -414,9 +420,11 @@ export class StreamingFileManager {
         writable = null;
       }
       if (err?.name === "AbortError" || signal.aborted) {
-        await stream
-          .sendFrameBytes(wasm.wasm_encode_file_ctrl("cancel", transferId, 0, "用户取消下载"))
-          .catch(() => {});
+        if (stream) {
+          await stream
+            .sendFrameBytes(wasm.wasm_encode_file_ctrl("cancel", transferId, 0, "用户取消下载"))
+            .catch(() => {});
+        }
         task.state = "cancelled";
         task.detail = "已取消";
         this.emit();
@@ -429,8 +437,8 @@ export class StreamingFileManager {
       }
       throw err;
     } finally {
-      hasher.free?.();
-      await stream.finish().catch(() => {});
+      hasher?.free?.();
+      await stream?.finish().catch(() => {});
     }
   }
 

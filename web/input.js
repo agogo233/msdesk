@@ -469,6 +469,10 @@ export class RemoteInputController {
       if (!frame) return;
       e.preventDefault();
       if (pressed) this.lastPhysicalKeyAt = performance.now();
+      if (this.pasteSyncInFlight) {
+        this.pendingPasteQueue.push(frame);
+        return;
+      }
       if (pressed && (e.ctrlKey || e.metaKey) && e.code === "KeyV") {
         this.pasteSyncInFlight = true;
         this.pendingPasteQueue = [];
@@ -480,10 +484,6 @@ export class RemoteInputController {
           }
           this.pendingPasteQueue = [];
         });
-        return;
-      }
-      if (this.pasteSyncInFlight) {
-        this.pendingPasteQueue.push(frame);
         return;
       }
       transport.sendControlBytes(frame);

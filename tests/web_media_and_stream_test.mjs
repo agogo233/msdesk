@@ -369,3 +369,143 @@ test("WebRtcBulkSubstream 与 waitDataChannelDrain 响应 AbortSignal 立即中�
     /仅观看模式/
   );
 });
+
+test("openBulkStream 失败时文件任务转 failed 且下载磁盘句柄被可靠中止，不永久卡 handshaking", async () => {
+  const { StreamingFileManager } = await import("../web/files.js");
+  let abortedWritable = false;
+  const prevWindow = globalThis.window;
+  globalThis.window = {
+    showSaveFilePicker: async () => ({
+      createWritable: async () => ({
+        write: async () => {},
+        close: async () => {},
+        abort: async () => { abortedWritable = true; },
+      }),
+    }),
+  };
+  try {
+    const updates = [];
+    const fm = new StreamingFileManager(
+      () => ({
+        wasm: {},
+        openBulkStream: async () => { throw new Error("QUIC 批量通道未就绪"); },
+      }),
+      (tasks) => updates.push(tasks.map((t) => ({ state: t.state, detail: t.detail }))),
+      () => true
+    );
+    await assert.rejects(() => fm.uploadFile({ name: "up.bin", size: 1024 }, "/incoming"), /批量通道未就绪/);
+    await assert.rejects(() => fm.downloadFile("/remote/down.bin", "down.bin"), /批量通道未就绪/);
+    assert.equal(abortedWritable, true);
+    const states = fm.listTasks().map((t) => t.state);
+    assert.deepEqual(states, ["failed", "failed"]);
+    fm.clearFinished();
+    assert.equal(fm.listTasks().length, 0);
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
+
+test("OpusAudioPlayer.reset 清理旧解码器与排程且不主动创建 AudioContext，resolveConnectTarget 正确解析并校验", async () => {
+  const { OpusAudioPlayer } = await import("../web/media.js");
+  const { resolveConnectTarget } = await import("../web/api.js");
+  const { copyTextSafely, formatOsName, normalizeDeviceOs } = await import("../web/ui_icons.js");
+
+  const player = new OpusAudioPlayer();
+  let decoderClosed = false;
+  player.decoder = { state: "configured", close() { decoderClosed = true; } };
+  player.nextPlayAt = 42;
+  player.enabled = false;
+  player.reset();
+  assert.equal(decoderClosed, true);
+  assert.equal(player.decoder, null);
+  assert.equal(player.ctx, null);
+  assert.equal(player.nextPlayAt, 0);
+  assert.equal(player.enabled, true);
+
+  const resolved = resolveConnectTarget({
+    wasm: {
+      wasm_parse_share_input: () => ({
+        pin: "654321",
+        ticket: { address: { endpoint_id: "ep123", relay_url: "http://desk.example/relay" }, device_name: "Studio" },
+      }),
+    },
+    rawTarget: "nnd1:abc 654321",
+    credential: "",
+    hostNameHint: "",
+    relayUrlOverride: "",
+    pageCfg: { pageOrigin: "https://desk.example", pageProtocol: "https:", serverUrl: "https://desk.example", customRelayUrl: "" },
+  });
+  assert.equal(resolved.endpointId, "ep123");
+  assert.equal(resolved.effectiveCred, "654321");
+  assert.equal(resolved.hostName, "Studio");
+  assert.equal(resolved.safeRelayUrls[0], "https://desk.example/relay");
+
+  assert.equal(normalizeDeviceOs("Darwin"), "macos");
+  assert.equal(formatOsName("windows"), "Windows");
+  assert.equal(await copyTextSafely("abc"), false);
+});
+
+test("Web 布局与桌面端同步契约及 Service Worker 预缓存完整性检查", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const webDir = path.resolve(import.meta.dirname, "../web");
+  const html = fs.readFileSync(path.join(webDir, "index.html"), "utf8");
+  const sw = fs.readFileSync(path.join(webDir, "sw.js"), "utf8");
+
+  // 1. 已移除冗余「全部设备」入口，设置位于顶栏，本机节点输入框使用 placeholder 而非假 value
+  assert.equal(html.includes("全部设备"), false);
+  assert.ok(html.includes('id="btn-nav-settings"'));
+  assert.ok(html.includes('id="local-ep-display" class="field mono" readonly value="" placeholder="首次连接或登录时生成"'));
+  // 2. 控制中心为三分段（画质 / 视图 / 工具）+ 固定底栏，HUD 为双列网格
+  assert.ok(html.includes('data-cc-tab="quality"'));
+  assert.ok(html.includes('data-cc-tab="view"'));
+  assert.ok(html.includes('data-cc-tab="tools"'));
+  assert.ok(html.includes('class="hud-grid"'));
+  // 3. web 目录下全部前端 JS 模块均已登记在 sw.js PRECACHE_URLS，防止发版缓存漏网
+  const jsFiles = fs.readdirSync(webDir).filter((f) => f.endsWith(".js") && f !== "sw.js");
+  for (const file of jsFiles) {
+    assert.ok(sw.includes(`"./${file}"`), `sw.js PRECACHE_URLS 缺少 ./${file}`);
+  }
+});
+
+test("SessionPopoutManager 手动收回弹窗/PiP 必回发 docked 且 destroy 静默清理", async () => {
+  const { SessionPopoutManager } = await import("../web/popout.js");
+  const prevWin = globalThis.window;
+  const listeners = new Map();
+  globalThis.window = {
+    location: { origin: "https://desk.example" },
+    addEventListener: (k, fn) => listeners.set(k, fn),
+    removeEventListener: (k) => listeners.delete(k),
+  };
+  try {
+    const events = [];
+    let idrCount = 0;
+    const mgr = new SessionPopoutManager({
+      mainCanvas: { getContext: () => ({ drawImage() {} }) },
+      getHostName: () => "Studio",
+      getActiveDisplayId: () => 0,
+      getRemoteOs: () => "windows",
+      getTransport: () => ({ requestIdrThrottled: () => { idrCount += 1; } }),
+      onStateChange: (m) => events.push(m),
+    });
+    let closedPop = false;
+    mgr.popupWin = { closed: false, close() { closedPop = true; } };
+    mgr.closePopup(true);
+    assert.equal(closedPop, true);
+    assert.deepEqual(events, ["docked"]);
+    assert.equal(idrCount, 1);
+
+    let closedPip = false;
+    mgr.pipWin = { closed: false, close() { closedPip = true; } };
+    mgr.closePip(true);
+    assert.equal(closedPip, true);
+    assert.deepEqual(events, ["docked", "docked"]);
+
+    // destroy 不应再误发 docked 事件
+    mgr.popupWin = { closed: false, close() {} };
+    mgr.destroy();
+    assert.deepEqual(events, ["docked", "docked"]);
+  } finally {
+    globalThis.window = prevWin;
+  }
+});

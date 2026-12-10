@@ -454,6 +454,18 @@ export class OpusAudioPlayer {
   }
 
   /**
+   * 会话关闭时静默重置 Opus 解码器与播放排程指针，不主动唤醒空闲 `AudioContext`。
+   */
+  reset() {
+    this.enabled = true;
+    this.nextPlayAt = 0;
+    try {
+      if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
+    } catch {}
+    this.decoder = null;
+  }
+
+  /**
    * 关闭解码器与音频上下文。
    */
   close() {

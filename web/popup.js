@@ -30,7 +30,7 @@ document.title = `${hostName} · nnDesk`;
 let pendingFrame = null;
 let rafId = 0;
 let mouseSeq = 1;
-const pressedButtons = new Set();
+const pressedButtons = new Map();
 let lastCoord = { x: 0.5, y: 0.5 };
 let composing = false;
 let lastPhysicalKeyAt = 0;
@@ -143,7 +143,7 @@ canvas.addEventListener("pointerdown", (e) => {
   const pt = pointerToUnitCoord(e, canvas);
   lastCoord = pt;
   const btn = e.button >= 0 && e.button <= 4 ? e.button : 0;
-  pressedButtons.add(btn);
+  pressedButtons.set(btn, activeDisplayId);
   sendMaster({ type: "popup_mouse_btn", displayId: activeDisplayId, button: btn, pressed: true, x: pt.x, y: pt.y });
 });
 canvas.addEventListener("pointermove", (e) => {
@@ -155,15 +155,17 @@ const endDrag = (e, isCancel) => {
   const pt = pointerToUnitCoord(e, canvas);
   lastCoord = pt;
   if (isCancel) {
-    for (const btn of Array.from(pressedButtons)) {
+    for (const [btn, disp] of Array.from(pressedButtons.entries())) {
       pressedButtons.delete(btn);
-      sendMaster({ type: "popup_mouse_btn", displayId: activeDisplayId, button: btn, pressed: false, x: pt.x, y: pt.y });
+      sendMaster({ type: "popup_mouse_btn", displayId: disp, button: btn, pressed: false, x: pt.x, y: pt.y });
     }
     return;
   }
   const btn = e.button >= 0 && e.button <= 4 ? e.button : 0;
-  if (!pressedButtons.delete(btn)) return;
-  sendMaster({ type: "popup_mouse_btn", displayId: activeDisplayId, button: btn, pressed: false, x: pt.x, y: pt.y });
+  if (!pressedButtons.has(btn)) return;
+  const disp = pressedButtons.get(btn);
+  pressedButtons.delete(btn);
+  sendMaster({ type: "popup_mouse_btn", displayId: disp, button: btn, pressed: false, x: pt.x, y: pt.y });
 };
 canvas.addEventListener("pointerup", (e) => endDrag(e, false));
 canvas.addEventListener("pointercancel", (e) => endDrag(e, true));
@@ -210,6 +212,10 @@ function handleWindowKey(e, pressed) {
     mods: buildModifierBits(e),
     localOs,
   };
+  if (pasteInFlight) {
+    pendingPasteQueue.push(payload);
+    return;
+  }
   if (pressed && (e.ctrlKey || e.metaKey) && e.code === "KeyV") {
     pasteInFlight = true;
     pendingPasteQueue = [];
@@ -219,10 +225,6 @@ function handleWindowKey(e, pressed) {
       for (const queued of pendingPasteQueue) sendMaster(queued);
       pendingPasteQueue = [];
     });
-    return;
-  }
-  if (pasteInFlight) {
-    pendingPasteQueue.push(payload);
     return;
   }
   sendMaster(payload);
@@ -248,11 +250,11 @@ bindImeSentinelInput({
  * 失焦或关窗前逐一补发所有按住的鼠标键抬起与修饰键全释放，杜绝远端卡拖拽或卡键。
  */
 function releaseDragAndModifiers() {
-  for (const btn of Array.from(pressedButtons)) {
+  for (const [btn, disp] of Array.from(pressedButtons.entries())) {
     pressedButtons.delete(btn);
     sendMaster({
       type: "popup_mouse_btn",
-      displayId: activeDisplayId,
+      displayId: disp,
       button: btn,
       pressed: false,
       x: lastCoord.x,

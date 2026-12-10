@@ -151,7 +151,7 @@ export class SessionPopoutManager {
       this.popupWin.focus();
       return true;
     }
-    this.closePip();
+    this.closePip(false);
     const disp = this.getActiveDisplayId();
     const w = Math.min(screen.availWidth - 40, Math.max(960, this.mainCanvas.width || 1280));
     const h = Math.min(screen.availHeight - 60, Math.max(600, (this.mainCanvas.height || 720) + 36));
@@ -183,7 +183,7 @@ export class SessionPopoutManager {
       this.pipWin.focus();
       return true;
     }
-    this.closePopup();
+    this.closePopup(false);
 
     const pip = await window.documentPictureInPicture.requestWindow({
       width: 640,
@@ -448,33 +448,32 @@ export class SessionPopoutManager {
   }
 
   /**
-   * 关闭独立系统弹窗。
+   * 关闭独立系统弹窗；默认回发 `"docked"` 状态并请求关键帧，避免手动「收回主舞台」时横幅永久滞留。
    */
-  closePopup() {
-    if (this.popupPollTimer) {
-      clearInterval(this.popupPollTimer);
-      this.popupPollTimer = null;
-    }
-    if (this.popupWin && !this.popupWin.closed) {
-      try {
-        this.popupWin.close();
-      } catch {}
-    }
+  closePopup(notifyDocked = true) {
+    const wasOpen = Boolean(this.popupWin || this.popupPollTimer);
+    if (this.popupPollTimer) { clearInterval(this.popupPollTimer); this.popupPollTimer = null; }
+    if (this.popupWin && !this.popupWin.closed) { try { this.popupWin.close(); } catch {} }
     this.popupWin = null;
+    if (notifyDocked && wasOpen) {
+      this.onStateChange?.("docked");
+      this.getTransport()?.requestIdrThrottled(this.getActiveDisplayId(), 3);
+    }
   }
 
   /**
-   * 关闭 Document PiP 窗口。
+   * 关闭 Document PiP 窗口；默认同步通知主舞台切回 `"docked"` 状态，消除收回后提示条滞留。
    */
-  closePip() {
-    if (this.pipWin && !this.pipWin.closed) {
-      try {
-        this.pipWin.close();
-      } catch {}
-    }
+  closePip(notifyDocked = true) {
+    const wasOpen = Boolean(this.pipWin);
+    if (this.pipWin && !this.pipWin.closed) { try { this.pipWin.close(); } catch {} }
     this.pipWin = null;
     this.pipCanvas = null;
     this.pipCtx = null;
+    if (notifyDocked && wasOpen) {
+      this.onStateChange?.("docked");
+      this.getTransport()?.requestIdrThrottled(this.getActiveDisplayId(), 3);
+    }
   }
 
   /**
@@ -482,8 +481,8 @@ export class SessionPopoutManager {
    */
   destroy() {
     window.removeEventListener("message", this.onMessageBound);
-    this.closePopup();
-    this.closePip();
+    this.closePopup(false);
+    this.closePip(false);
     if (this.mainRaf) {
       cancelAnimationFrame(this.mainRaf);
       this.mainRaf = 0;

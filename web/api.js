@@ -383,3 +383,27 @@ export function formatDisplayLabel(display, index = 0) {
   else if (!friendly) friendly = `显示器 ${index + 1}`;
   return model ? `${friendly} · ${model}` : friendly;
 }
+
+/**
+ * 统一解析用户输入的协助目标（`nnd1:` 分享票据、整段分享口令或裸 `EndpointId`）并清洗可用中继列表。
+ */
+export function resolveConnectTarget({ wasm, rawTarget, credential, hostNameHint, relayUrlOverride, pageCfg }) {
+  let endpointId = String(rawTarget || "").trim();
+  let effectiveCred = String(credential || "").trim();
+  let hostName = hostNameHint || "";
+  const relayUrls = [];
+  const parsed = wasm.wasm_parse_share_input(endpointId);
+  if (parsed?.pin && !effectiveCred) effectiveCred = parsed.pin;
+  if (endpointId.includes("nnd1:")) {
+    if (!parsed?.ticket) throw new Error("无法解析 nnd1: 分享票据，请检查是否复制完整");
+    endpointId = parsed.ticket.address.endpoint_id;
+    if (parsed.ticket.address.relay_url) relayUrls.push(parsed.ticket.address.relay_url);
+    if (!hostName && parsed.ticket.device_name) hostName = parsed.ticket.device_name;
+  } else if (parsed?.bare_endpoint_id) {
+    endpointId = parsed.bare_endpoint_id;
+  }
+  if (relayUrlOverride) relayUrls.push(relayUrlOverride);
+  const safeRelayUrls = sanitizeRelayUrlsForPage(relayUrls, pageCfg);
+  if (!endpointId) throw new Error("请输入对端 EndpointId 或 nnd1: 分享票据");
+  return { endpointId, effectiveCred, hostName, safeRelayUrls };
+}
