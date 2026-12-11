@@ -1,6 +1,6 @@
 // @author kongweiguang
 // Scheme B WebRTC P2P DataChannel 升级与热回退子引擎：
-// - 内置小米/腾讯/B站/CF 公共 STUN + 可选自定义 ICE；
+// - 内置小米/B站/CF 公共 STUN + 可选自定义 ICE；
 // - 创建 `nndesk-ctrl`（ordered）、`nndesk-bulk`（ordered，奇数 stream_id 多路复用）与
 //   低延迟部分可靠 `nndesk-media`（ordered: false, maxRetransmits: 0，彻底消除 SCTP 队头阻塞）；
 // - 缺片立刻按 display_id 锁死 P 帧并触发 RequestIdr；2.5s 软回退不拆桥，ICE 断开无缝热回退。
@@ -16,7 +16,6 @@ export { BULK_HIGH_WATER_BYTES, BULK_LOW_WATER_BYTES, WebRtcBulkSubstream, waitD
 
 export const PUBLIC_STUN_URLS = [
   "stun:stun.miwifi.com:3478",
-  "stun:stun.qq.com:3478",
   "stun:stun.chat.bilibili.com:3478",
   "stun:stun.cloudflare.com:3478",
 ];
@@ -100,7 +99,7 @@ export class WebRtcP2pUpgrade {
   }
 
   /**
-   * 启动 WebRTC Offer 协商与 2.5s 软回退计时器。
+   * 仅短暂等待首批 ICE 候选；2.5s 后仍保留连接，让迟到的通道可以升级。
    */
   async start(customIce) {
     if (this.closed || typeof RTCPeerConnection === "undefined") {
@@ -206,20 +205,22 @@ export class WebRtcP2pUpgrade {
     };
 
     const offer = await pc.createOffer();
+    if (this.closed) return;
     await pc.setLocalDescription(offer);
+    if (this.closed) return;
     await new Promise((resolve) => {
       if (pc.iceGatheringState === "complete") return resolve();
-      const t = setTimeout(resolve, 150);
-      pc.addEventListener(
-        "icegatheringstatechange",
-        () => {
-          if (pc.iceGatheringState === "complete") {
-            clearTimeout(t);
-            resolve();
-          }
-        },
-        { once: true }
-      );
+      const onGatheringChange = () => {
+        if (pc.iceGatheringState === "complete") this.finishIceWait();
+      };
+      this.finishIceWait = () => {
+        clearTimeout(timer);
+        pc.removeEventListener("icegatheringstatechange", onGatheringChange);
+        this.finishIceWait = null;
+        resolve();
+      };
+      const timer = setTimeout(this.finishIceWait, 150);
+      pc.addEventListener("icegatheringstatechange", onGatheringChange);
     });
     if (this.closed) return;
     this.offerSent = true;
@@ -395,8 +396,9 @@ export class WebRtcP2pUpgrade {
     } catch {}
   }
 
+  /** 本地与远端的软超时只通知一次；后续硬超时仍须释放连接。 */
   triggerFallback(hardTeardown, reason, notifyHost = true) {
-    if (this.closed) return;
+    if (this.closed || (!hardTeardown && this.softFallbackReported)) return;
     if (this.fallbackTimer) {
       clearTimeout(this.fallbackTimer);
       this.fallbackTimer = null;
@@ -413,13 +415,16 @@ export class WebRtcP2pUpgrade {
       this.close();
       return;
     }
+    this.softFallbackReported = true;
     this.onFallback?.(reason);
   }
 
+  /** 通道就绪后才报告 P2P 路径，防止迟到的统计结果覆盖中继状态。 */
   async inspectPath() {
-    if (!this.pc || this.closed) return;
+    if (!this.active || !this.pc || this.closed) return;
     try {
       const stats = await this.pc.getStats();
+      if (!this.active || this.closed) return;
       let selected = null;
       const cands = new Map();
       stats.forEach((r) => {
@@ -428,7 +433,7 @@ export class WebRtcP2pUpgrade {
           if (!selected || r.nominated) selected = r;
         }
       });
-      let linkMode = this.active ? "p2p_wan" : "relay";
+      let linkMode = "p2p_wan";
       let rttMs = 0;
       if (selected) {
         const remote = cands.get(selected.remoteCandidateId);
@@ -443,11 +448,12 @@ export class WebRtcP2pUpgrade {
   }
 
   /**
-   * 销毁连接、所有 DataChannel 与 WASM 分片重组器实例。
+   * 先解除 ICE 等待，避免拆除连接后仍有计时器或未结束的协商。
    */
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.finishIceWait?.();
     if (this.fallbackTimer) clearTimeout(this.fallbackTimer);
     this.fallbackTimer = null;
     for (const sub of this.bulkSubstreams.values()) sub.finish();

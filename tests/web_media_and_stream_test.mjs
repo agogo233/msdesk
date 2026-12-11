@@ -194,6 +194,87 @@ test("waitDataChannelDrain 严格遵守高水位背压，超时不盲放行且�
   await assert.rejects(closedPromise, /已断开/);
 });
 
+/** 用可控时钟和通道事件经过真实 start 路径，避免依赖公网 ICE 的时序。 */
+function setupIceAttempt(context, iceGatheringState = "complete") {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const gatherStarted = Promise.withResolvers();
+  const pc = Object.assign(new EventTarget(), {
+    iceGatheringState,
+    localDescription: { sdp: "offer" },
+    createOffer: async () => ({}),
+    setLocalDescription: async () => {},
+    createDataChannel: () => ({ readyState: "connecting", close: context.mock.fn() }),
+    getStats: async () => new Map(),
+    close: context.mock.fn(),
+  });
+  context.mock.method(pc, "addEventListener", (kind, listener) => {
+    EventTarget.prototype.addEventListener.call(pc, kind, listener);
+    gatherStarted.resolve();
+  });
+  const previous = globalThis.RTCPeerConnection;
+  globalThis.RTCPeerConnection = class {
+    constructor({ iceServers }) {
+      assert.deepEqual(iceServers[0].urls, [
+        "stun:stun.miwifi.com:3478", "stun:stun.chat.bilibili.com:3478", "stun:stun.cloudflare.com:3478",
+      ]);
+      return pc;
+    }
+  };
+  context.after(() => {
+    if (previous === undefined) delete globalThis.RTCPeerConnection;
+    else globalThis.RTCPeerConnection = previous;
+  });
+  const events = [];
+  const up = new WebRtcP2pUpgrade({
+    wasm: { WasmDcReassembler: class { reset() {} } },
+    sendSignal: (kind) => events.push(kind),
+    onFallback: (reason) => events.push(reason),
+    onReady: () => events.push("ready"),
+    onPathStats: (mode) => events.push(mode),
+  });
+  return { up, pc, events, gatherStarted: gatherStarted.promise };
+}
+
+/** 本地先超时、主机随后通知时，中继应保持可用直到最后一条通道打开。 */
+test("重复 soft_timeout 后仍可通过迟到的 DataChannel 升级", async (context) => {
+  const { up, pc, events } = setupIceAttempt(context);
+  await up.start();
+  context.mock.timers.tick(2500);
+  await up.handleSignal({ kind: "FallbackRelay", payload: "soft_timeout" });
+  await up.handleSignal({ kind: "UpgradeReady" });
+  assert.equal(up.pc, pc);
+  for (const dc of [up.dcBulk, up.dcMedia, up.dcCtrl]) {
+    assert.equal(up.active, false);
+    dc.readyState = "open";
+    dc.onopen();
+  }
+  assert.equal(up.active, true);
+  await Promise.resolve();
+  assert.deepEqual(events, ["Offer", "EndOfCandidates", "soft_timeout", "UpgradeReady", "ready", "p2p_wan"]);
+});
+
+/** 在两种等待阶段分别终止，验证排队的 open 事件和计时器无法恢复旧连接。 */
+for (const gathering of ["gathering", "complete"]) {
+  test(`hard_timeout 在 ICE ${gathering} 时清理计时器和通道`, async (context) => {
+    const { up, pc, events, gatherStarted } = setupIceAttempt(context, gathering);
+    const starting = up.start();
+    await (gathering === "complete" ? starting : gatherStarted);
+    const channels = [up.dcCtrl, up.dcBulk, up.dcMedia];
+    await up.handleSignal({ kind: "FallbackRelay", payload: "hard_timeout" });
+    await starting;
+    assert.equal(up.fallbackTimer, null);
+    assert.equal(pc.close.mock.callCount(), 1);
+    for (const channel of channels) {
+      assert.equal(channel.close.mock.callCount(), 1);
+      channel.readyState = "open";
+      channel.onopen();
+    }
+    context.mock.timers.tick(15000);
+    assert.equal(up.active, false);
+    assert.deepEqual(events, gathering === "complete" ? ["Offer", "EndOfCandidates", "hard_timeout"] : ["hard_timeout"]);
+  });
+}
+
 test("WebRtcP2pUpgrade 忽略已开通道时的迟到 soft_timeout 且音视频重组隔离不触发 IDR 风暴", async () => {
   const signals = [];
   const idrReqs = [];
