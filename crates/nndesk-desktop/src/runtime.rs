@@ -500,7 +500,10 @@ impl DesktopRuntime {
             runtime_handle.clone(),
             window_cmd_tx.clone(),
         );
-        update_manager.run_startup_maintenance(!isolated_env);
+        // 关闭自动静默检查更新：正式模式不再于启动 5s 后 + 每 6h 静默探测 GitHub 版本
+        // （此前为 !isolated_env）。保留手动「检查更新」入口与上次失败通知回显；
+        // 如需恢复自动检查，改回 !isolated_env 即可。
+        update_manager.run_startup_maintenance(false);
 
         let initial_host_service_status = if isolated_env {
             HostServiceStatusSnapshot::default()
