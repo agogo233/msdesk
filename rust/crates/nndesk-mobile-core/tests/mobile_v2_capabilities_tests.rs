@@ -34,12 +34,13 @@ use nndesk_protocol::{
     FEAT_DIAG_PROBE, InstalledAppDescriptor, PeerCapabilitiesExtInfo, VideoFrameHeader,
 };
 
-/// 使用非默认升级阶段，防止遥测映射悄悄丢弃传输层状态。
+/// 使用非默认升级阶段和诊断，防止遥测映射悄悄丢弃传输层状态。
 #[test]
 fn telemetry_snapshot_with_ext_populates_addresses_jitter_tx_bitrate_and_host_hw_encode() {
     let stats = PeerConnectionStats {
         path_kind: TransportPathKind::DirectLan,
         p2p_upgrade_phase: nndesk_domain::P2pUpgradePhase::UpgradedDirect,
+        p2p_diagnostics: "连通性检查失败".to_owned(),
         rtt_ms: 4,
         packet_loss_pct: 0.1,
         tx_bitrate_kbps: 380,
@@ -66,6 +67,7 @@ fn telemetry_snapshot_with_ext_populates_addresses_jitter_tx_bitrate_and_host_hw
     );
     assert_eq!(snap.remote_addr.as_deref(), Some("192.168.31.88"));
     assert_eq!(snap.p2p_upgrade_phase, stats.p2p_upgrade_phase);
+    assert_eq!(snap.p2p_diagnostics, stats.p2p_diagnostics);
     assert_eq!(snap.local_addr.as_deref(), Some("192.168.31.12"));
     assert_eq!(snap.jitter_ms, 2);
     assert_eq!(snap.tx_bitrate_kbps, 380);
@@ -403,6 +405,7 @@ async fn link_diagnosis_evaluates_8_branch_causes_and_generates_proxy_rules_and_
         stats: PeerConnectionStats {
             path_kind: TransportPathKind::Relay,
             p2p_upgrade_phase: Default::default(),
+            p2p_diagnostics: String::new(),
             rtt_ms: 48,
             packet_loss_pct: 0.2,
             tx_bitrate_kbps: 200,

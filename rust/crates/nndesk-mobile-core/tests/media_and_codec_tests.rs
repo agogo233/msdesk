@@ -350,6 +350,7 @@ fn telemetry_snapshot_preserves_honest_connecting_path_kind_even_with_nonzero_rt
     let connecting_stats = PeerConnectionStats {
         path_kind: TransportPathKind::Connecting,
         p2p_upgrade_phase: Default::default(),
+        p2p_diagnostics: String::new(),
         rtt_ms: 0,
         packet_loss_pct: 0.0,
         tx_bitrate_kbps: 0,
@@ -377,6 +378,7 @@ fn telemetry_snapshot_preserves_honest_connecting_path_kind_even_with_nonzero_rt
     let relay_stats = PeerConnectionStats {
         path_kind: TransportPathKind::Relay,
         p2p_upgrade_phase: Default::default(),
+        p2p_diagnostics: String::new(),
         rtt_ms: 42,
         packet_loss_pct: 0.5,
         tx_bitrate_kbps: 0,

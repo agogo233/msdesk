@@ -2237,7 +2237,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-application"
-version = "0.1.20"
+version = "0.1.23"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2255,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-domain"
-version = "0.1.20"
+version = "0.1.23"
 dependencies = [
  "chrono",
  "serde",
@@ -2265,7 +2265,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-infrastructure"
-version = "0.1.20"
+version = "0.1.23"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2281,6 +2281,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "toml",
@@ -2291,7 +2292,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-media"
-version = "0.1.20"
+version = "0.1.23"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2308,7 +2309,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-mobile-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2349,7 +2350,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-protocol"
-version = "0.1.20"
+version = "0.1.23"
 dependencies = [
  "blake3",
  "nndesk-domain",
@@ -2361,7 +2362,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-transport"
-version = "0.1.20"
+version = "0.1.23"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2393,7 +2394,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-uniffi-bindgen"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "uniffi",
 ]

@@ -165,6 +165,7 @@ impl PeerTransport for SimHostConnection {
         PeerConnectionStats {
             path_kind: TransportPathKind::DirectLan,
             p2p_upgrade_phase: Default::default(),
+            p2p_diagnostics: String::new(),
             rtt_ms: 5,
             packet_loss_pct: 0.0,
             tx_bitrate_kbps: 500,

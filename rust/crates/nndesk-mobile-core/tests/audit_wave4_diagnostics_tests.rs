@@ -48,6 +48,7 @@ impl PeerTransport for AsymmetricAndDropDiagTransport {
         PeerConnectionStats {
             path_kind: TransportPathKind::DirectWan,
             p2p_upgrade_phase: Default::default(),
+            p2p_diagnostics: String::new(),
             rtt_ms: 10,
             packet_loss_pct: 0.0,
             tx_bitrate_kbps: 300,
