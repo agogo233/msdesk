@@ -121,10 +121,11 @@ async fn malformed_and_oversize_packets_are_silently_dropped() {
 /// 跨端口的总突发量受同一额度限制，冷却后再次接受合法请求。
 #[tokio::test]
 async fn excess_burst_drops_then_refills() {
+    const SENT: usize = 400;
     let stun = EmbeddedStun::start(&config(LOCAL)).await;
     let ports = stun.ports().unwrap();
     let client = UdpSocket::bind((LOCAL, 0)).await.unwrap();
-    for index in 0..80 {
+    for index in 0..SENT {
         client
             .send_to(&REQUEST, (LOCAL, ports[index % 2]))
             .await
@@ -137,7 +138,7 @@ async fn excess_burst_drops_then_refills() {
     {
         received += 1;
     }
-    assert!((1..80).contains(&received), "received {received}");
+    assert!((1..SENT).contains(&received), "received {received}");
     probe(&client, (LOCAL, ports[0]).into(), &REQUEST).await;
     stun.shutdown().await;
 }
@@ -165,7 +166,7 @@ async fn collision_degrades_and_shutdown_releases_both_sockets() {
     restarted.shutdown().await;
 }
 
-/// 从 HTTP 读取发现结果并探测实际端口，验证禁用与占用时均序列化为显式 null。
+/// 从 HTTP 读取发现结果并探测实际端口，验证仅显式禁用或端口占用时序列化为 null。
 #[tokio::test]
 async fn health_advertises_only_the_live_pair() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -197,13 +198,21 @@ async fn health_advertises_only_the_live_pair() {
             .await
             .unwrap();
         let ports = response.get("relay_stun_ports").unwrap();
-        if disable_stun || disable_relay || collide {
+        if disable_stun || collide {
             assert!(ports.is_null());
+            assert!(response.get("nat_discovery").is_none());
         } else {
             let ports: [u16; 2] = serde_json::from_value(ports.clone()).unwrap();
             for port in ports {
                 probe(&client, (LOCAL, port).into(), &REQUEST).await;
             }
+            let discovery = response.get("nat_discovery").unwrap();
+            assert_eq!(discovery["version"], 2);
+            assert_eq!(discovery["stun_sites"][0]["id"], "embedded");
+            assert_eq!(
+                discovery["stun_sites"][0]["ports"],
+                serde_json::json!(ports)
+            );
         }
         server.shutdown().await.unwrap();
     }

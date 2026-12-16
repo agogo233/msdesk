@@ -15,7 +15,7 @@
 
 ### 2.1 桌面受控端 / 一体端（`nndesk-desktop` / `nndesk-host`，`role = "host"`）
 
-1. 调用 `GET /api/v1/health` 探测连通性，读取 `relay_url`、`relay_quic_port`（UDP QAD 端口，默认 `7842`）、`relay_quic_cert_pem`（QAD 证书固定 PEM）与 `registration_mode`，自动配置 Iroh `RelayPolicy::Custom([relay_url])` 与自定义 QAD 端口/额外信任根证书（严禁跳过 TLS 校验）。
+1. 调用 `GET /api/v1/health` 探测连通性，读取 `relay_url`、`relay_quic_port`（UDP QAD 端口，默认 `7842`）、`relay_quic_cert_pem`（QAD 证书固定 PEM）与 `registration_mode`，自动配置 Iroh `RelayPolicy::Custom([relay_url])` 与自定义 QAD 端口/额外信任根证书（严禁跳过 TLS 校验）。支持新版发现协议的客户端可额外读取可选 `nat_discovery`（v2）获取显式对外 STUN 站点与逐中继 QAD 端点；旧客户端忽略该字段仍按旧字段工作。
 2. 调用 `POST /api/v1/auth/register` 或 `POST /api/v1/auth/login` 获取 `token` 与 `expires_at`（客户端将 `token` 存入加密 `SecretVault`）。
 3. 应用启动后调用 `POST /api/v1/devices/register`（`os: "windows" | "macos" | "linux"`，`role` 可省略默认 `"host"`）将本机持久 `endpoint_id`、设备名、操作系统、当前中继与直连地址绑定到账号。
 4. 按推荐周期（如每 `30s`，严格小于服务端默认 `heartbeat_ttl = 90s`）调用 `POST /api/v1/devices/heartbeat` 续期在线态并上报最新直连地址。
@@ -78,13 +78,37 @@
 ```json
 {
   "status": "ok",
-  "version": "0.1.0",
+  "version": "0.1.5",
   "relay_url": "https://relay.example.com",
   "embedded_relay_enabled": true,
   "relay_quic_port": 7842,
   "relay_stun_ports": [3478, 3479],
   "relay_quic_cert_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
-  "registration_mode": "open"
+  "registration_mode": "open",
+  "nat_discovery": {
+    "version": 2,
+    "stun_sites": [
+      {
+        "id": "embedded",
+        "host": "relay.example.com",
+        "ports": [3478, 3479],
+        "supports_rfc5780": false
+      },
+      {
+        "id": "cn-b",
+        "host": "stun-b.example.com",
+        "ports": [3478, 3479],
+        "supports_rfc5780": true
+      }
+    ],
+    "qad": [
+      {
+        "relay_url": "https://relay.example.com",
+        "host": "relay.example.com",
+        "port": 7842
+      }
+    ]
+  }
 }
 ```
 
@@ -95,21 +119,39 @@
 | `relay_url` | `string \| null` | 客户端应连接的自定义 Iroh Relay 地址；若禁用内置中继且未配置 `--public-relay-url` 则为 `null` |
 | `embedded_relay_enabled` | `bool` | 是否启用了内置 `iroh-relay` |
 | `relay_quic_port` | `u16 \| null` | 内置 QUIC 地址发现（QAD）实际监听的 UDP 端口（默认 `7842`）；禁用内置中继或 `--disable-relay-quic` 时为 `null` |
-| `relay_stun_ports` | `[u16, u16] \| null` | RFC 5389 STUN 实际绑定的 `[主端口, 备用端口]`。关闭内置 STUN 或中继、或任一端口绑定失败时为 `null`。客户端应兼容旧版服务端缺少此字段。 |
+| `relay_stun_ports` | `[u16, u16] \| null` | RFC 5389 STUN 实际绑定的 `[主端口, 备用端口]`，独立于内置中继。显式关闭 STUN、或任一端口绑定失败时为 `null`。客户端应兼容旧版服务端缺少此字段。 |
 | `relay_quic_cert_pem` | `string \| null` | 内置 QUIC QAD 服务公钥证书 PEM，供客户端通过 `CaTlsConfig::embedded().with_extra_roots(...)` 执行精确证书固定校验，支持裸 IP 自建部署安全完成 UDP 打洞探测 |
 | `registration_mode` | `string` | `"open"` \| `"closed"` \| `"invite"` |
+| `nat_discovery` | `object`（可选，缺省不输出） | NAT 发现协议 v2 扩展；存在可用 STUN 站点或 QAD 端点时返回，旧客户端可安全忽略 |
+
+`nat_discovery` 字段：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `version` | `number` | 固定 `2` |
+| `stun_sites` | `array` | STUN 观测站点列表，每项含 `id`（`string`，内置站点固定 `"embedded"`）、`host`（`string`）、`ports`（`[u16, u16]` 双观测端口）、`supports_rfc5780`（`bool`，内置基础服务为 `false`）。 |
+| `qad` | `array` | 逐中继关联的 QAD 端点列表，每项含 `relay_url`（`string`）、`host`（`string`）、`port`（`u16`）；禁用内置中继或无 QAD 时为 `[]`。 |
+
+> `nat_discovery` 中 `ports` / `host` 可显式配置为外部可达地址，以适配反向代理或 NAT 端口映射；未配置时 `ports` 回退为实际绑定端口，`host` 回退为中继 URL 主机名（再退到请求同源主机名或非通配监听 IP）。旧字段 `relay_quic_port` 与 `relay_stun_ports` 始终保留实际绑定端口语义，确保旧客户端兼容。`nat_discovery` 整体缺省时不输出该键。
 
 > **防火墙提示**：云服务器安全组/防火墙**必须放行 UDP 7842**（或自定义 `--relay-quic-bind` 端口），否则客户端无法通过自建服完成 QUIC 地址发现（QAD）与跨网 P2P UDP 打洞，只能退化为纯中继转发。
 
-双端口 STUN 默认监听 `0.0.0.0:3478` 和 `0.0.0.0:3479`。防火墙和安全组需放行 **UDP 3478、3479**，如使用 NAT 转发，请保持对外端口号与通告值一致。客户端可从同一 UDP 套接字向服务端同一 IP 的两个端口发送 Binding 请求，比较观察到的映射端口差值。两次观测本身不足以确认 NAT 类型或预测下次分配。
+双端口 STUN 默认监听 `0.0.0.0:3478` 和 `0.0.0.0:3479`，与内置中继生命周期解耦：即使配置 `--disable-embedded-relay`，只要未显式关闭 STUN 仍会独立启动并通告。防火墙和安全组需放行 **UDP 3478、3479**；如使用 NAT 转发或不同外部端口，请通过 `--public-stun-host` / `--public-stun-ports` 配置 `nat_discovery` 中的外部可达值。客户端可从同一 UDP 套接字向服务端同一 IP 的两个端口发送 Binding 请求，比较观察到的映射端口差值。两次观测本身不足以确认 NAT 类型或预测下次分配。
 
 | CLI 参数 | 环境变量 | TOML 字段 |
 | --- | --- | --- |
 | `--stun-bind` | `NNDESK_SERVER_STUN_BIND` | `stun_bind` |
 | `--stun-alt-bind` | `NNDESK_SERVER_STUN_ALT_BIND` | `stun_alt_bind` |
 | `--disable-embedded-stun` | `NNDESK_SERVER_DISABLE_EMBEDDED_STUN` | `disable_embedded_stun`（默认 `false`） |
+| `--public-stun-host` | `NNDESK_SERVER_PUBLIC_STUN_HOST` | `public_stun_host` |
+| `--public-stun-ports` | `NNDESK_SERVER_PUBLIC_STUN_PORTS` | `public_stun_ports`（两端口数组，如 `[3478, 3479]`） |
+| `--public-relay-quic-host` | `NNDESK_SERVER_PUBLIC_RELAY_QUIC_HOST` | `public_relay_quic_host` |
+| `--public-relay-quic-port` | `NNDESK_SERVER_PUBLIC_RELAY_QUIC_PORT` | `public_relay_quic_port` |
+| `--extra-stun-site` | `NNDESK_SERVER_EXTRA_STUN_SITES` | `extra_stun_sites`（`id` / `host` / `ports` / `supports_rfc5780` 对象数组） |
 
-每个有效请求最多收到一个响应，包含 `XOR-MAPPED-ADDRESS` 和 `MAPPED-ADDRESS`。IPv4 响应固定为 44 字节，IPv6 为 68 字节，均大于最短的 20 字节请求。两个端口共用每个源 IP 每秒 20 次、突发 40 次的限额。
+`--extra-stun-site` 取值为 `id=host:port1,port2`（可重复传参或分号分隔），用于在拥有多个不同公网 IP 的部署中同时通告外部 STUN 观测点；TOML 使用 `[[extra_stun_sites]]` 表数组并可显式设置 `supports_rfc5780`。`id` 不能重复，且不能占用内置保留值 `embedded`。
+
+每个有效请求最多收到一个响应，包含 `XOR-MAPPED-ADDRESS` 和 `MAPPED-ADDRESS`。IPv4 响应固定为 44 字节，IPv6 为 68 字节，均大于最短的 20 字节请求。两个端口共用每个源 IP 每秒 80 次、突发 160 次的限额（适配多客户端共享 CGNAT 出口与双端口观测，同时保持固定响应尺寸和有限来源表上限）。
 
 ---
 

@@ -4,7 +4,7 @@
 //!
 //! @author kongweiguang
 
-use std::{fs, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{collections::HashSet, fs, net::SocketAddr, path::PathBuf, time::Duration};
 
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,31 @@ pub struct CliArgs {
     /// 对外通告的中继地址（如 https://relay.example.com）；未填时按内置中继地址自动推导。
     #[arg(long, env = "NNDESK_SERVER_PUBLIC_RELAY_URL")]
     pub public_relay_url: Option<String>,
+
+    /// 对外通告的 STUN 主机名或 IP；未填时回退为中继 URL 主机名。
+    #[arg(long, env = "NNDESK_SERVER_PUBLIC_STUN_HOST")]
+    pub public_stun_host: Option<String>,
+
+    /// 对外通告的 STUN 端口列表（`主端口,备用端口`）；未填时回退为实际监听端口。
+    #[arg(long, env = "NNDESK_SERVER_PUBLIC_STUN_PORTS", value_delimiter = ',')]
+    pub public_stun_ports: Vec<u16>,
+
+    /// 对外通告的 QAD 主机名或 IP；未填时回退为中继 URL 主机名。
+    #[arg(long, env = "NNDESK_SERVER_PUBLIC_RELAY_QUIC_HOST")]
+    pub public_relay_quic_host: Option<String>,
+
+    /// 对外通告的 QAD UDP 端口；未填时回退为实际监听端口。
+    #[arg(long, env = "NNDESK_SERVER_PUBLIC_RELAY_QUIC_PORT")]
+    pub public_relay_quic_port: Option<u16>,
+
+    /// 额外的外部 STUN 发现站点（格式 `id=host:port1,port2`，可重复或分号分隔）。
+    #[arg(
+        long = "extra-stun-site",
+        env = "NNDESK_SERVER_EXTRA_STUN_SITES",
+        value_delimiter = ';',
+        value_name = "ID=HOST:PORT1,PORT2"
+    )]
+    pub extra_stun_sites: Vec<String>,
 
     /// 禁用内置 Iroh Relay（仅使用外部独立中继并通过 `--public-relay-url` 通告）。
     #[arg(
@@ -158,6 +183,17 @@ pub struct CliArgs {
     pub cors_allow_origins: Vec<String>,
 }
 
+/// 额外外部 STUN 发现站点的显式配置，供双公网 IP 等多出口部署通告观测点。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StunSiteConfig {
+    pub id: String,
+    pub host: String,
+    pub ports: [u16; 2],
+    #[serde(default)]
+    pub supports_rfc5780: bool,
+}
+
 /// 可选 TOML 配置文件结构，全部字段均为可选以便按需覆盖。
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -169,6 +205,11 @@ pub struct FileConfig {
     pub data_dir: Option<PathBuf>,
     pub relay_bind: Option<SocketAddr>,
     pub public_relay_url: Option<String>,
+    pub public_stun_host: Option<String>,
+    pub public_stun_ports: Option<Vec<u16>>,
+    pub public_relay_quic_host: Option<String>,
+    pub public_relay_quic_port: Option<u16>,
+    pub extra_stun_sites: Option<Vec<StunSiteConfig>>,
     pub disable_embedded_relay: Option<bool>,
     pub relay_quic_bind: Option<SocketAddr>,
     pub disable_relay_quic: Option<bool>,
@@ -193,6 +234,11 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     pub relay_bind: SocketAddr,
     pub public_relay_url: Option<String>,
+    pub public_stun_host: Option<String>,
+    pub public_stun_ports: Option<[u16; 2]>,
+    pub public_relay_quic_host: Option<String>,
+    pub public_relay_quic_port: Option<u16>,
+    pub extra_stun_sites: Vec<StunSiteConfig>,
     pub disable_embedded_relay: bool,
     pub relay_quic_bind: SocketAddr,
     pub disable_relay_quic: bool,
@@ -218,6 +264,11 @@ impl Default for ServerConfig {
             stun_alt_bind: SocketAddr::from(([0, 0, 0, 0], 3479)),
             disable_embedded_stun: false,
             public_relay_url: None,
+            public_stun_host: None,
+            public_stun_ports: None,
+            public_relay_quic_host: None,
+            public_relay_quic_port: None,
+            extra_stun_sites: Vec::new(),
             disable_embedded_relay: false,
             relay_quic_bind: SocketAddr::from(([0, 0, 0, 0], DEFAULT_RELAY_QUIC_PORT)),
             disable_relay_quic: false,
@@ -259,6 +310,39 @@ impl ServerConfig {
             .filter(|value| !value.is_empty())
             .map(|value| validate_relay_url_str(&value))
             .transpose()?;
+        let public_stun_host = normalize_optional_host(
+            cli.public_stun_host.or(file_cfg.public_stun_host),
+            "public_stun_host",
+        )?;
+        let public_stun_ports = normalize_optional_stun_ports(
+            if !cli.public_stun_ports.is_empty() {
+                Some(cli.public_stun_ports)
+            } else {
+                file_cfg.public_stun_ports
+            },
+            "public_stun_ports",
+        )?;
+        let public_relay_quic_host = normalize_optional_host(
+            cli.public_relay_quic_host
+                .or(file_cfg.public_relay_quic_host),
+            "public_relay_quic_host",
+        )?;
+        let public_relay_quic_port = cli
+            .public_relay_quic_port
+            .or(file_cfg.public_relay_quic_port);
+        let extra_stun_sites = if !cli.extra_stun_sites.is_empty() {
+            cli.extra_stun_sites
+                .iter()
+                .map(|spec| parse_extra_stun_site(spec))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            file_cfg
+                .extra_stun_sites
+                .unwrap_or_default()
+                .into_iter()
+                .map(normalize_stun_site_config)
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let disable_embedded_relay =
             cli.disable_embedded_relay || file_cfg.disable_embedded_relay.unwrap_or(false);
         let relay_quic_bind = cli
@@ -316,6 +400,11 @@ impl ServerConfig {
             data_dir,
             relay_bind,
             public_relay_url,
+            public_stun_host,
+            public_stun_ports,
+            public_relay_quic_host,
+            public_relay_quic_port,
+            extra_stun_sites,
             disable_embedded_relay,
             relay_quic_bind,
             disable_relay_quic,
@@ -335,8 +424,8 @@ impl ServerConfig {
 
     /// 提前拒绝互斥配置，保留双端口 0 供系统分别分配空闲端口。
     pub fn validate(&self) -> Result<(), ServerError> {
+        // 内置 STUN 已与内置中继解耦，只要未显式禁用 STUN 就必须校验固定监听地址不冲突。
         if !self.disable_embedded_stun
-            && !self.disable_embedded_relay
             && self.stun_bind.port() != 0
             && self.stun_bind == self.stun_alt_bind
         {
@@ -346,6 +435,36 @@ impl ServerConfig {
         }
         if let Some(raw_url) = &self.public_relay_url {
             validate_relay_url_str(raw_url)?;
+        }
+        if let Some(host) = &self.public_stun_host {
+            normalize_advertised_host(host, "public_stun_host")?;
+        }
+        if let Some(ports) = &self.public_stun_ports {
+            validate_stun_ports(*ports, "public_stun_ports")?;
+        }
+        if let Some(host) = &self.public_relay_quic_host {
+            normalize_advertised_host(host, "public_relay_quic_host")?;
+        }
+        if self.public_relay_quic_port == Some(0) {
+            return Err(ServerError::Config(
+                "public_relay_quic_port 不能为 0".to_owned(),
+            ));
+        }
+        let mut extra_ids = HashSet::new();
+        for site in &self.extra_stun_sites {
+            let id = validate_stun_site_id(&site.id)?;
+            if id == "embedded" {
+                return Err(ServerError::Config(
+                    "extra_stun_sites 的 id 不能占用保留值 `embedded`".to_owned(),
+                ));
+            }
+            if !extra_ids.insert(id.to_owned()) {
+                return Err(ServerError::Config(format!(
+                    "extra_stun_sites 存在重复 id `{id}`"
+                )));
+            }
+            normalize_advertised_host(&site.host, "extra_stun_sites.host")?;
+            validate_stun_ports(site.ports, "extra_stun_sites.ports")?;
         }
         if self.relay_tls_cert.is_some() != self.relay_tls_key.is_some() {
             return Err(ServerError::Config(
@@ -385,6 +504,124 @@ impl ServerConfig {
     pub fn database_path(&self) -> PathBuf {
         self.data_dir.join("nndesk-server.db")
     }
+}
+
+/// 规范化可选的外部通告主机名：忽略空白/空串，其余按主机名规则校验并去除 IPv6 方括号。
+fn normalize_optional_host(
+    raw: Option<String>,
+    field: &'static str,
+) -> Result<Option<String>, ServerError> {
+    let Some(trimmed) = raw
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    normalize_advertised_host(&trimmed, field).map(Some)
+}
+
+/// 校验对外通告主机名/裸 IP 值，拒绝路径、凭据、空白与控制字符，避免污染 JSON 发现响应。
+fn normalize_advertised_host(raw: &str, field: &'static str) -> Result<String, ServerError> {
+    let trimmed = raw.trim();
+    let host = trimmed
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if host.is_empty()
+        || host.len() > 255
+        || host.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@' | b',')
+        })
+    {
+        return Err(ServerError::Config(format!(
+            "{field} 不是合法的对外通告主机名或 IP：`{raw}`"
+        )));
+    }
+    Ok(host.to_owned())
+}
+
+/// 校验显式通告的 STUN 双端口：两个端口都必须非零且互不相同，保持双观测点语义。
+fn validate_stun_ports(ports: [u16; 2], field: &'static str) -> Result<(), ServerError> {
+    if ports[0] == 0 || ports[1] == 0 || ports[0] == ports[1] {
+        return Err(ServerError::Config(format!(
+            "{field} 必须为两个非零且互不相同的 UDP 端口"
+        )));
+    }
+    Ok(())
+}
+
+/// 将来自 CLI/TOML 的可选端口列表规范化为固定双端口，并区分未配置与错误长度。
+fn normalize_optional_stun_ports(
+    raw: Option<Vec<u16>>,
+    field: &'static str,
+) -> Result<Option<[u16; 2]>, ServerError> {
+    let Some(values) = raw else {
+        return Ok(None);
+    };
+    let ports: [u16; 2] = values
+        .as_slice()
+        .try_into()
+        .map_err(|_| ServerError::Config(format!("{field} 必须恰好包含两个 UDP 端口")))?;
+    validate_stun_ports(ports, field)?;
+    Ok(Some(ports))
+}
+
+/// 校验额外 STUN 站点标识，限制长度并拒绝空白/控制字符，防止发现契约出现不可匹配 id。
+fn validate_stun_site_id(raw: &str) -> Result<&str, ServerError> {
+    let id = raw.trim();
+    if id.is_empty()
+        || id.len() > 64
+        || id
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(ServerError::Config(format!(
+            "extra_stun_sites.id 非法：`{raw}`"
+        )));
+    }
+    Ok(id)
+}
+
+/// 规范化 TOML 中声明的额外 STUN 站点字段，保证后续运行期直接复用已验证字符串。
+fn normalize_stun_site_config(mut site: StunSiteConfig) -> Result<StunSiteConfig, ServerError> {
+    site.id = validate_stun_site_id(&site.id)?.to_owned();
+    validate_stun_ports(site.ports, "extra_stun_sites.ports")?;
+    site.host = normalize_advertised_host(&site.host, "extra_stun_sites.host")?;
+    Ok(site)
+}
+
+/// 解析单条 CLI/环境变量站点规格 `id=host:port1,port2`，仅提供基础能力声明（默认不支持 RFC 5780）。
+fn parse_extra_stun_site(spec: &str) -> Result<StunSiteConfig, ServerError> {
+    let (raw_id, rest) = spec.split_once('=').ok_or_else(|| {
+        ServerError::Config(format!(
+            "extra_stun_site 规格必须为 `id=host:port1,port2`：`{spec}`"
+        ))
+    })?;
+    let id = validate_stun_site_id(raw_id)?.to_owned();
+    let (raw_host, raw_ports) = rest.trim().rsplit_once(':').ok_or_else(|| {
+        ServerError::Config(format!("extra_stun_site 规格缺少端口列表：`{spec}`"))
+    })?;
+    let host = normalize_advertised_host(raw_host, "extra_stun_sites.host")?;
+    let ports = raw_ports
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            token
+                .parse::<u16>()
+                .map_err(|_| ServerError::Config(format!("extra_stun_site 端口非法：`{token}`")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let ports = normalize_optional_stun_ports(Some(ports), "extra_stun_sites.ports")?
+        .ok_or_else(|| ServerError::Config("extra_stun_sites.ports 不能为空".to_owned()))?;
+    Ok(StunSiteConfig {
+        id,
+        host,
+        ports,
+        supports_rfc5780: false,
+    })
 }
 
 /// 读取并解析 TOML 配置文件，限制最大字节数防止异常大文件撑爆内存。

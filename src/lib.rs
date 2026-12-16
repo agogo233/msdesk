@@ -116,6 +116,7 @@ impl RunningServer {
             }
         };
 
+        // STUN 与内置 Relay 解耦：即使禁用内置 Relay，只要未禁用 STUN 仍独立启动并发布发现信息。
         let stun = EmbeddedStun::start(&config).await;
         let router = build_router(AppState {
             config: Arc::new(config.clone()),
@@ -156,6 +157,7 @@ impl RunningServer {
             relay_quic_bind = ?relay_quic_addr,
             relay_stun_ports = ?stun.ports(),
             relay_url = ?advertised_relay_url,
+            extra_stun_site_count = config.extra_stun_sites.len(),
             web_dir = ?effective_web_dir,
             trusted_proxy_count = config.trusted_proxies.len(),
             cors_origin_count = config.cors_allow_origins.len(),

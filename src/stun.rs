@@ -1,4 +1,5 @@
 //! 内置双端口 RFC 5389 Binding 服务。两个端口共享同一来源额度，只回送观测到的地址。
+//! 额度按 CGNAT 共享出口场景放宽突发与补充速率，同时保留有限桶表和固定响应上限抵御放大滥用。
 //!
 //! @author kongweiguang
 
@@ -19,8 +20,11 @@ const HEADER: usize = 20;
 const MAX_REQUEST: usize = 548;
 const MAX_RESPONSE: usize = 68;
 const MAX_IPS: usize = 4096;
-const TOKEN_INTERVAL: Duration = Duration::from_millis(50);
-const BURST: u32 = 40;
+// 每 12.5ms 补充 1 个令牌（80 次/秒），突发 160 次，满桶恢复仍需 2 秒。
+// 多个客户端共享同一 CGNAT 公网 IP 或单客户端同时探测双端口时，旧版 40 突发容易误伤；
+// 另一方面固定上限与 4096 桶表仍将内存、响应尺寸和单源速率限制在可控范围。
+const TOKEN_INTERVAL: Duration = Duration::from_micros(12_500);
+const BURST: u32 = 160;
 
 /// 套接字由同一任务持有，确保限流和双端口生命周期一致。
 #[derive(Default)]
@@ -33,7 +37,8 @@ impl EmbeddedStun {
     /// 两个监听都就绪才发布；可选发现服务绑定失败时仍允许 HTTP 和中继启动。
     pub async fn start(config: &ServerConfig) -> Self {
         let mut service = Self::default();
-        if config.disable_embedded_stun || config.disable_embedded_relay {
+        // STUN 生命周期独立于内置 Relay：只要未显式禁用且双端口可绑定即提供服务。
+        if config.disable_embedded_stun {
             return service;
         }
         let pair = async {
@@ -248,19 +253,20 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    /// 固定时钟精确检查跨地址表示共享的 40 个令牌，以及每 50 毫秒补充一个的边界。
+    /// 固定时钟精确检查跨地址表示共享的突发令牌，以及逐个补充的边界。
     #[test]
     fn canonical_bucket_refills_one_token_at_a_time() {
         let mut limiter = Limiter::default();
         let now = Instant::now();
         let ip = Ipv4Addr::LOCALHOST;
-        for _ in 0..40 {
+        for _ in 0..BURST {
             assert!(limiter.allow(ip.into(), now));
         }
         let mapped = ip.to_ipv6_mapped().into();
-        assert!(!limiter.allow(mapped, now + Duration::from_millis(49)));
-        assert!(limiter.allow(mapped, now + Duration::from_millis(50)));
-        assert!(!limiter.allow(ip.into(), now + Duration::from_millis(50)));
+        let just_before = now + TOKEN_INTERVAL - Duration::from_nanos(1);
+        assert!(!limiter.allow(mapped, just_before));
+        assert!(limiter.allow(mapped, now + TOKEN_INTERVAL));
+        assert!(!limiter.allow(ip.into(), now + TOKEN_INTERVAL));
     }
 
     /// 满表时拒绝新来源，等桶恢复后再回收，避免伪造来源挤掉仍欠额的桶。
@@ -269,7 +275,7 @@ mod tests {
         let mut limiter = Limiter::default();
         let now = Instant::now();
         let active = Ipv4Addr::UNSPECIFIED.into();
-        for _ in 0..40 {
+        for _ in 0..BURST {
             assert!(limiter.allow(active, now));
         }
         for index in 1..MAX_IPS {
@@ -281,7 +287,9 @@ mod tests {
         let later = now + Duration::from_secs(1);
         assert!(limiter.allow(extra, later));
         assert_eq!(limiter.full_at.len(), 2);
-        for _ in 0..20 {
+        let refilled = (Duration::from_secs(1).as_nanos() / TOKEN_INTERVAL.as_nanos()) as u32;
+        assert_eq!(refilled, 80);
+        for _ in 0..refilled {
             assert!(limiter.allow(active, later));
         }
         assert!(!limiter.allow(active, later));

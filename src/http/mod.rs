@@ -26,6 +26,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde::Serialize;
+use url::Url;
 
 use crate::{
     config::{RegistrationMode, ServerConfig},
@@ -105,6 +106,31 @@ impl FromRequestParts<AppState> for AuthenticatedSession {
     }
 }
 
+/// NAT 发现契约 v2：在保留旧健康字段的前提下，显式区分 STUN 观测点与逐中继 QAD 端点。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct NatDiscovery {
+    pub version: u8,
+    pub stun_sites: Vec<StunSite>,
+    pub qad: Vec<QadEndpoint>,
+}
+
+/// 单个 STUN 观测站点；显式声明能力避免客户端把基础 RFC 5389 误当作 RFC 5780 过滤行为探测。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct StunSite {
+    pub id: String,
+    pub host: String,
+    pub ports: [u16; 2],
+    pub supports_rfc5780: bool,
+}
+
+/// 与具体中继 URL 绑定的 QAD（QUIC 地址发现）端点，避免多中继时主机/端口歧义。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct QadEndpoint {
+    pub relay_url: String,
+    pub host: String,
+    pub port: u16,
+}
+
 #[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
@@ -115,11 +141,14 @@ struct HealthResponse {
     pub relay_stun_ports: Option<[u16; 2]>,
     relay_quic_cert_pem: Option<String>,
     registration_mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nat_discovery: Option<NatDiscovery>,
 }
 
-/// `GET /api/v1/health`：返回服务健康状态、版本、自发现中继地址、QAD UDP 端口/最新固定证书及注册策略。
+/// `GET /api/v1/health`：返回服务健康状态、版本、自发现中继地址、QAD UDP 端口/最新固定证书、注册策略
+/// 以及向后兼容的 `nat_discovery` v2 扩展。
 ///
-/// 双端口 STUN 仅发布已成功绑定的一对端口。缺失时保持其他发现字段可用。
+/// 双端口 STUN 仅发布已成功绑定的一对端口，缺失时保持其他发现字段可用；旧字段值语义不变。
 /// 同源中继推导规则：
 /// - 显式配置了 `--public-relay-url` 或禁用了内置中继时，始终原样返回 `advertised_relay_url`；
 /// - 未显式配置 `--public-relay-url` 且内置中继监听通配地址（`0.0.0.0` / `::`），或内置中继监听环回
@@ -137,6 +166,7 @@ async fn health_handler(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     let relay_url = resolve_health_relay_url(&state, peer_ip, &headers);
+    let nat_discovery = build_nat_discovery(&state, relay_url.as_deref(), peer_ip, &headers);
     Json(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
@@ -146,7 +176,89 @@ async fn health_handler(
         relay_stun_ports: state.relay_stun_ports,
         relay_quic_cert_pem,
         registration_mode: mode.as_str(),
+        nat_discovery,
     })
+}
+
+/// 构建 NAT 发现 v2 扩展：旧字段始终按实际绑定值保留，本结构仅承载外部可达地址与能力声明。
+///
+/// 回退规则：未显式配置对外主机时优先取本次解析出的中继 URL 主机，再退到请求 Host 推导的同源主机名；
+/// 未显式配置对外端口时回退为实际绑定端口。只有存在可用 STUN 站点或 QAD 端点时才输出对象。
+fn build_nat_discovery(
+    state: &AppState,
+    relay_url: Option<&str>,
+    peer_ip: Option<std::net::IpAddr>,
+    headers: &HeaderMap,
+) -> Option<NatDiscovery> {
+    let relay_host = relay_url.and_then(url_host);
+    let fallback_host = relay_host.clone().or_else(|| {
+        derive_same_origin_relay_url(peer_ip, headers, &state.config.trusted_proxies)
+            .as_deref()
+            .and_then(url_host)
+    });
+
+    let mut stun_sites = Vec::new();
+    if let Some(bound_ports) = state.relay_stun_ports {
+        let host = state
+            .config
+            .public_stun_host
+            .clone()
+            .or_else(|| fallback_host.clone())
+            .or_else(|| advertiseable_bind_ip(state.config.stun_bind));
+        if let Some(host) = host {
+            stun_sites.push(StunSite {
+                id: "embedded".to_owned(),
+                host,
+                ports: state.config.public_stun_ports.unwrap_or(bound_ports),
+                supports_rfc5780: false,
+            });
+        }
+    }
+    for site in &state.config.extra_stun_sites {
+        stun_sites.push(StunSite {
+            id: site.id.trim().to_owned(),
+            host: site.host.trim().to_owned(),
+            ports: site.ports,
+            supports_rfc5780: site.supports_rfc5780,
+        });
+    }
+
+    let mut qad = Vec::new();
+    if let (Some(bound_port), Some(url)) = (state.relay_quic_port, relay_url) {
+        let host = state
+            .config
+            .public_relay_quic_host
+            .clone()
+            .or_else(|| relay_host.or_else(|| url_host(url)));
+        if let Some(host) = host {
+            qad.push(QadEndpoint {
+                relay_url: url.to_owned(),
+                host,
+                port: state.config.public_relay_quic_port.unwrap_or(bound_port),
+            });
+        }
+    }
+
+    (!stun_sites.is_empty() || !qad.is_empty()).then_some(NatDiscovery {
+        version: 2,
+        stun_sites,
+        qad,
+    })
+}
+
+/// 提取合法 URL 的主机名（IPv6 返回裸地址），用于关联对外主机与中继地址。
+fn url_host(url: &str) -> Option<String> {
+    match Url::parse(url).ok()?.host()? {
+        url::Host::Domain(domain) => Some(domain.to_owned()),
+        url::Host::Ipv4(ip) => Some(ip.to_string()),
+        url::Host::Ipv6(ip) => Some(ip.to_string()),
+    }
+}
+
+/// 监听地址仅在非通配时作为最后的对外 STUN 主机回退，避免通告不可达的 0.0.0.0/::。
+fn advertiseable_bind_ip(bind: SocketAddr) -> Option<String> {
+    let ip = bind.ip().to_canonical();
+    (!ip.is_unspecified()).then(|| ip.to_string())
 }
 
 /// 根据显式配置、内置中继绑定形态及当前请求头决定 `/api/v1/health` 返回的 `relay_url`。
