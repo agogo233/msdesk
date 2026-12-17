@@ -4,7 +4,13 @@
 //!
 //! @author kongweiguang
 
-use std::{collections::HashSet, fs, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    collections::HashSet,
+    fs,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
 
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -424,14 +430,10 @@ impl ServerConfig {
 
     /// 提前拒绝互斥配置，保留双端口 0 供系统分别分配空闲端口。
     pub fn validate(&self) -> Result<(), ServerError> {
-        // 内置 STUN 已与内置中继解耦，只要未显式禁用 STUN 就必须校验固定监听地址不冲突。
-        if !self.disable_embedded_stun
-            && self.stun_bind.port() != 0
-            && self.stun_bind == self.stun_alt_bind
-        {
-            return Err(ServerError::Config(
-                "--stun-bind 与 --stun-alt-bind 不能使用相同的固定地址".to_owned(),
-            ));
+        // 内置 STUN 已与内置中继解耦，只要未显式禁用 STUN 就必须在启动前确认双端口绑定
+        // 仍能被 `nat_discovery` 的单个主机条目通告。
+        if !self.disable_embedded_stun {
+            validate_stun_bind_pair(self.stun_bind, self.stun_alt_bind)?;
         }
         if let Some(raw_url) = &self.public_relay_url {
             validate_relay_url_str(raw_url)?;
@@ -520,13 +522,18 @@ fn normalize_optional_host(
     normalize_advertised_host(&trimmed, field).map(Some)
 }
 
-/// 校验对外通告主机名/裸 IP 值，拒绝路径、凭据、空白与控制字符，避免污染 JSON 发现响应。
+/// 校验对外通告主机名/裸 IP 值，返回可直接写入 JSON 发现响应的裸主机串。
+///
+/// 端口一律由独立字段承载，因此这里同时拒绝 `host:port`、未指定地址（`0.0.0.0` / `::`）
+/// 与非法方括号；裸 IPv6 仍按 `IpAddr` 解析通过，避免把 `2001:db8::1` 误判为端口。
 fn normalize_advertised_host(raw: &str, field: &'static str) -> Result<String, ServerError> {
     let trimmed = raw.trim();
-    let host = trimmed
-        .strip_prefix('[')
-        .and_then(|inner| inner.strip_suffix(']'))
-        .unwrap_or(trimmed);
+    let bracketed = trimmed.len() >= 2 && trimmed.starts_with('[') && trimmed.ends_with(']');
+    let host = if bracketed {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
     if host.is_empty()
         || host.len() > 255
         || host.bytes().any(|b| {
@@ -539,7 +546,49 @@ fn normalize_advertised_host(raw: &str, field: &'static str) -> Result<String, S
             "{field} 不是合法的对外通告主机名或 IP：`{raw}`"
         )));
     }
+    // 先按 IP 解析：通配地址对外不可达，且 IPv4 映射写法需要归一化为客户端可直连的裸地址。
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let canonical = ip.to_canonical();
+        if canonical.is_unspecified() {
+            return Err(ServerError::Config(format!(
+                "{field} 不能使用未指定地址（0.0.0.0 或 ::）：`{raw}`"
+            )));
+        }
+        return Ok(canonical.to_string());
+    }
+    if host.contains(':') {
+        return Err(ServerError::Config(format!(
+            "{field} 不能包含端口或非法 IPv6 地址，端口请使用独立配置项：`{raw}`"
+        )));
+    }
+    if bracketed {
+        return Err(ServerError::Config(format!(
+            "{field} 的方括号只用于 IPv6 字面量：`{raw}`"
+        )));
+    }
     Ok(host.to_owned())
+}
+
+/// 校验内置 STUN 双监听地址能否由同一个对外主机同时提供。
+///
+/// `nat_discovery` 的内置站点只有一个 `host` 与两个 `ports`，客户端会在同一主机上比较两次映射；
+/// 两个不同的具体绑定 IP 或相同的固定端口都无法用该条目表达，必须在打开套接字前拒绝，
+/// 否则运行期只能静默丢弃 STUN，健康检查却仍可能给出不可用发现信息。
+pub fn validate_stun_bind_pair(bind: SocketAddr, alt: SocketAddr) -> Result<(), ServerError> {
+    if bind.port() != 0 && bind.port() == alt.port() {
+        return Err(ServerError::Config(format!(
+            "--stun-bind 与 --stun-alt-bind 不能使用相同的固定端口 `{}`，双端口观测需要两个不同端口",
+            bind.port()
+        )));
+    }
+    let (primary, secondary) = (bind.ip().to_canonical(), alt.ip().to_canonical());
+    if !primary.is_unspecified() && !secondary.is_unspecified() && primary != secondary {
+        return Err(ServerError::Config(format!(
+            "--stun-bind（{primary}）与 --stun-alt-bind（{secondary}）不能绑定不同的具体 IP，\
+             单个 STUN 站点只能由一个对外主机通告两个端口；请改为通配地址或同一 IP"
+        )));
+    }
+    Ok(())
 }
 
 /// 校验显式通告的 STUN 双端口：两个端口都必须非零且互不相同，保持双观测点语义。

@@ -13,7 +13,7 @@ use std::{
 use tokio::{net::UdpSocket, task::JoinSet};
 use tracing::warn;
 
-use crate::config::ServerConfig;
+use crate::config::{ServerConfig, validate_stun_bind_pair};
 
 const COOKIE: [u8; 4] = 0x2112_A442_u32.to_be_bytes();
 const HEADER: usize = 20;
@@ -39,6 +39,12 @@ impl EmbeddedStun {
         let mut service = Self::default();
         // STUN 生命周期独立于内置 Relay：只要未显式禁用且双端口可绑定即提供服务。
         if config.disable_embedded_stun {
+            return service;
+        }
+        // 打开套接字前复用与启动校验相同的约束，避免直接构造配置的调用方先占端口再静默降级，
+        // 使健康检查与实际监听出现分叉。
+        if let Err(error) = validate_stun_bind_pair(config.stun_bind, config.stun_alt_bind) {
+            warn!(%error, primary = %config.stun_bind, secondary = %config.stun_alt_bind, "内置 STUN 绑定地址无法由单个对外主机通告，已跳过启动");
             return service;
         }
         let pair = async {

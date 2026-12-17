@@ -151,6 +151,12 @@
 
 `--extra-stun-site` 取值为 `id=host:port1,port2`（可重复传参或分号分隔），用于在拥有多个不同公网 IP 的部署中同时通告外部 STUN 观测点；TOML 使用 `[[extra_stun_sites]]` 表数组并可显式设置 `supports_rfc5780`。`id` 不能重复，且不能占用内置保留值 `embedded`。
 
+> **通告主机约束**：`public_stun_host`、`public_relay_quic_host` 与 `extra_stun_sites[].host` 只接受裸主机名或 IP（`2001:db8::1` 与 `[2001:db8::1]` 均可，落盘/输出统一为不带方括号的形式）；端口必须写在 `public_stun_ports`、`public_relay_quic_port` 或站点 `ports` 中。含 `:port` 的值、未指定地址（`0.0.0.0` / `::`）与非法方括号会在启动前直接拒绝，避免健康检查通告客户端无法建连的地址。
+
+> **双端口绑定约束**：内置 STUN 的两个监听需能被单个 `host` 同时通告，因此不能使用相同的固定端口，也不能绑定到两个不同的具体 IP（二者要么为同一 IP，要么至少一方为通配地址）。不满足时启动即失败，而不是先占用端口再静默丢弃 STUN，使健康检查与实际监听分叉；`--disable-embedded-stun` 时该项不再校验。
+
+> **QAD 证书 SAN**：自动签发的 QAD 证书覆盖 `--public-relay-quic-host`（若配置）、中继 URL 主机、QAD/Relay 监听 IP 与回环地址；变更 `--public-relay-quic-host` 后重启会按新 SAN 列表自动重签，无需手工删除 `data_dir` 中的旧证书。
+
 每个有效请求最多收到一个响应，包含 `XOR-MAPPED-ADDRESS` 和 `MAPPED-ADDRESS`。IPv4 响应固定为 44 字节，IPv6 为 68 字节，均大于最短的 20 字节请求。两个端口共用每个源 IP 每秒 80 次、突发 160 次的限额（适配多客户端共享 CGNAT 出口与双端口观测，同时保持固定响应尺寸和有限来源表上限）。
 
 ---

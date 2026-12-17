@@ -328,3 +328,111 @@ supports_rfc5780 = true
     assert!(parse(&["--public-relay-quic-port", "0"]).is_err());
     Ok(())
 }
+
+/// 对外通告主机必须在配置期拒绝端口、未指定地址与非法方括号，同时原样接受裸 IPv6。
+#[test]
+fn config_rejects_unusable_advertised_hosts() -> Result<(), Box<dyn std::error::Error>> {
+    let parse = |args: &[&str]| {
+        let cli =
+            CliArgs::try_parse_from(["server"].into_iter().chain(args.iter().copied())).unwrap();
+        ServerConfig::from_cli(cli)
+    };
+
+    // 端口属于独立字段，通配地址与残方括号都无法被客户端直连。
+    for host in [
+        "stun.example.com:3478",
+        "127.0.0.1:3478",
+        "[::1]:3478",
+        "0.0.0.0",
+        "::",
+        "[::]",
+    ] {
+        assert!(
+            parse(&["--public-stun-host", host]).is_err(),
+            "public_stun_host 应拒绝 `{host}`"
+        );
+        assert!(
+            parse(&["--public-relay-quic-host", host]).is_err(),
+            "public_relay_quic_host 应拒绝 `{host}`"
+        );
+        let spec = format!("cn={host}:3478,3479");
+        assert!(
+            parse(&["--extra-stun-site", &spec]).is_err(),
+            "extra_stun_sites.host 应拒绝 `{host}`"
+        );
+    }
+
+    // 域名、IPv4 与裸 IPv6（可带方括号书写）保持可用，并归一化为不带方括号的裸主机。
+    for (raw, expected) in [
+        ("stun.example.com", "stun.example.com"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("2001:db8::1", "2001:db8::1"),
+        ("[2001:db8::1]", "2001:db8::1"),
+    ] {
+        assert_eq!(
+            parse(&["--public-stun-host", raw])?
+                .public_stun_host
+                .as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            parse(&["--public-relay-quic-host", raw])?
+                .public_relay_quic_host
+                .as_deref(),
+            Some(expected)
+        );
+    }
+    let ipv6_site = parse(&["--extra-stun-site", "cn=[2001:db8::1]:3478,3479"])?;
+    assert_eq!(ipv6_site.extra_stun_sites[0].host, "2001:db8::1");
+    Ok(())
+}
+
+/// 双端口 STUN 的绑定对必须能被单个对外主机同时通告，否则在启动前拒绝。
+#[test]
+fn config_rejects_incompatible_stun_bind_pairs() -> Result<(), Box<dyn std::error::Error>> {
+    let parse = |args: &[&str]| {
+        let cli =
+            CliArgs::try_parse_from(["server"].into_iter().chain(args.iter().copied())).unwrap();
+        ServerConfig::from_cli(cli)
+    };
+
+    // 固定端口相同会让运行期双端口观测失效；不同具体 IP 无法由一个主机名同时通告。
+    for (primary, alt) in [
+        ("0.0.0.0:3478", "0.0.0.0:3478"),
+        ("127.0.0.1:3478", "127.0.0.2:3478"),
+        ("127.0.0.1:3478", "127.0.0.2:3479"),
+        ("[::1]:3478", "127.0.0.1:3479"),
+    ] {
+        assert!(
+            parse(&["--stun-bind", primary, "--stun-alt-bind", alt]).is_err(),
+            "{primary} / {alt} 应在启动前被拒绝"
+        );
+    }
+
+    // 通配地址、相同具体 IP 与系统临时端口仍能启动。
+    for (primary, alt) in [
+        ("0.0.0.0:3478", "0.0.0.0:3479"),
+        ("0.0.0.0:3478", "[::]:3479"),
+        ("127.0.0.1:3478", "127.0.0.1:3479"),
+        ("[::1]:3478", "[::1]:3479"),
+        ("127.0.0.1:0", "127.0.0.1:0"),
+    ] {
+        assert!(
+            parse(&["--stun-bind", primary, "--stun-alt-bind", alt]).is_ok(),
+            "{primary} / {alt} 应允许启动"
+        );
+    }
+
+    // 显式关闭内置 STUN 后绑定地址不再参与运行，保留可解析。
+    assert!(
+        parse(&[
+            "--disable-embedded-stun",
+            "--stun-bind",
+            "127.0.0.1:3478",
+            "--stun-alt-bind",
+            "127.0.0.2:3478",
+        ])
+        .is_ok()
+    );
+    Ok(())
+}

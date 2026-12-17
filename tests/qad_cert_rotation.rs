@@ -157,3 +157,102 @@ async fn qad_cert_hot_rotates_live_and_reissues_when_expired_on_disk()
     restarted.shutdown().await?;
     Ok(())
 }
+
+/// 以指定 PEM 为唯一额外信任根、以上述主机名完成一次真实 QAD 握手，证明 SAN 覆盖该主机。
+async fn assert_qad_handshake(
+    cert_pem: &str,
+    quic_addr: SocketAddr,
+    server_name: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let extra_roots: Vec<CertificateDer<'static>> =
+        CertificateDer::pem_slice_iter(cert_pem.as_bytes()).collect::<Result<Vec<_>, _>>()?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls_cfg = CaTlsConfig::embedded()
+        .with_extra_roots(extra_roots)
+        .client_config(provider)?;
+    let client_ep = noq::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    let expected_local = client_ep.local_addr()?;
+    let quic_client = QuicClient::new(client_ep.clone(), tls_cfg);
+
+    let conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        quic_client.create_conn(quic_addr, server_name),
+    )
+    .await??;
+    let mut stream = conn.observed_external_addr();
+    let observed = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await?
+        .ok_or("QAD 未返回观测地址")?;
+    assert_eq!(
+        SocketAddr::new(observed.ip().to_canonical(), observed.port()),
+        expected_local
+    );
+    conn.close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
+    client_ep.wait_idle().await;
+    Ok(())
+}
+
+/// 独立通告的 `public_relay_quic_host` 必须进入自签 QAD 证书 SAN，并在主机变更后重启时重签。
+#[tokio::test]
+async fn auto_cert_covers_advertised_qad_host_and_reissues_on_change()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let config = |qad_host: &str| ServerConfig {
+        bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        data_dir: dir.path().to_path_buf(),
+        relay_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        public_relay_url: Some("http://127.0.0.1:3340".to_owned()),
+        public_relay_quic_host: Some(qad_host.to_owned()),
+        relay_quic_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        disable_relay_quic: false,
+        ..ServerConfig::default()
+    };
+    let meta_path = dir.path().join(AUTO_META_FILE);
+    let client = test_http_client()?;
+
+    // 1) 启动签发即包含独立 QAD 主机，且真实 QUIC 握手能按该主机名通过 TLS 校验。
+    let server =
+        RunningServer::start_with_password_params(config("qad.public.example"), fast_params())
+            .await?;
+    let meta: AutoCertMetadata = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
+    assert!(
+        meta.sans.iter().any(|san| san == "qad.public.example"),
+        "自签 QAD 证书 SAN 缺少独立通告主机：{:?}",
+        meta.sans
+    );
+    let first_addr = server.relay_quic_addr().ok_or("缺少 QAD UDP 监听地址")?;
+    let health: Value = client
+        .get(format!("{}/api/v1/health", server.http_base_url()))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let cert_pem = health["relay_quic_cert_pem"]
+        .as_str()
+        .ok_or("缺少 relay_quic_cert_pem")?
+        .to_owned();
+    assert_qad_handshake(&cert_pem, first_addr, "qad.public.example").await?;
+    server.shutdown().await?;
+
+    // 2) 主机变更后持久化 SAN 已不匹配，重启必须重签，否则客户端按新主机名握手会被拒。
+    let restarted =
+        RunningServer::start_with_password_params(config("qad2.public.example"), fast_params())
+            .await?;
+    let meta2: AutoCertMetadata = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
+    assert!(meta2.sans.iter().any(|san| san == "qad2.public.example"));
+    assert!(!meta2.sans.iter().any(|san| san == "qad.public.example"));
+    let health2: Value = client
+        .get(format!("{}/api/v1/health", restarted.http_base_url()))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let cert_pem2 = health2["relay_quic_cert_pem"]
+        .as_str()
+        .ok_or("重启后缺少 relay_quic_cert_pem")?;
+    assert_ne!(cert_pem, cert_pem2, "QAD 主机变更后必须重签证书");
+    let second_addr = restarted.relay_quic_addr().ok_or("缺少 QAD UDP 监听地址")?;
+    assert_qad_handshake(cert_pem2, second_addr, "qad2.public.example").await?;
+    restarted.shutdown().await?;
+    Ok(())
+}

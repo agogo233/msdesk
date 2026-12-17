@@ -418,7 +418,7 @@ fn generate_and_persist_auto_cert(
     })
 }
 
-/// 收集并去重排序 QAD 证书所需的全部 SAN（本地回环、监听 IP、对外通告中继主机名/IP）。
+/// 收集并去重排序 QAD 证书所需的全部 SAN（本地回环、监听 IP、对外通告 QAD 主机与中继 URL 主机）。
 pub(crate) fn collect_qad_sans(
     config: &ServerConfig,
     normalized_public_url: Option<&str>,
@@ -431,17 +431,28 @@ pub(crate) fn collect_qad_sans(
     insert_bind_ip(&mut sans, config.relay_quic_bind.ip());
     insert_bind_ip(&mut sans, config.relay_bind.ip());
 
+    // 反向代理或多出口部署会把 QAD 主机与中继 URL 主机分开，自签证书必须同时覆盖两者，
+    // 否则客户端按 `nat_discovery.qad.host` 建连时 TLS 校验必然失败。
+    if let Some(host) = config.public_relay_quic_host.as_deref() {
+        insert_advertised_host(&mut sans, host);
+    }
+
     if let Some(raw_url) = normalized_public_url
         && let Ok(parsed) = Url::parse(raw_url)
         && let Some(host) = parsed.host_str()
     {
-        let stripped = host.trim_start_matches('[').trim_end_matches(']');
-        if !stripped.is_empty() {
-            sans.insert(stripped.to_owned());
-        }
+        insert_advertised_host(&mut sans, host);
     }
 
     sans.into_iter().collect()
+}
+
+/// 并入已校验的对外主机；URL 的 IPv6 主机带方括号，配置字段也可能保留方括号书写形式。
+fn insert_advertised_host(sans: &mut BTreeSet<String>, host: &str) {
+    let stripped = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if !stripped.is_empty() {
+        sans.insert(stripped.to_owned());
+    }
 }
 
 /// 当监听地址为具体单播/环回 IP（非 `0.0.0.0` / `::`）时将其纳入 SAN 集合。
