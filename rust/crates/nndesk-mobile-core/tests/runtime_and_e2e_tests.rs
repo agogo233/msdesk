@@ -259,11 +259,9 @@ fn pollster_block_on<F: std::future::Future>(fut: F) -> F::Output {
 #[test]
 fn effective_relay_policy_only_attaches_hint_when_custom_urls_match_advertised_relay() {
     let adv_url = "https://relay.example.internal:3340/".to_owned();
-    let adv_hint = CustomRelayHint {
-        quic_port: Some(7842),
-        extra_root_certs_der: vec![vec![0x30, 0x82, 0x01, 0x0A]],
-        ..CustomRelayHint::from_stun_ports(Some(&adv_url), Some([3478, 3479]))
-    };
+    let mut adv_hint = CustomRelayHint::from_stun_ports(Some(&adv_url), Some([3478, 3479]));
+    adv_hint.extra_root_certs_der = vec![vec![0x30, 0x82, 0x01, 0x0A]];
+    adv_hint.set_qad_configured(&adv_url, "relay.example.internal", 7842);
 
     assert!(urls_contain_relay(
         &["https://RELAY.example.internal:3340".to_owned()],

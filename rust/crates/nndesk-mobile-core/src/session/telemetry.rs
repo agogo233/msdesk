@@ -70,6 +70,7 @@ pub fn build_telemetry_snapshot(
 
 /// 构造携带完整地址、抖动与被控端硬编扩展状态的会话遥测快照。
 /// 升级阶段与脱敏诊断沿用传输层采样，因为当前路径无法区分探测、冷却及失败原因。
+/// 基础构造无帧级色深观测，`color_depth` 缺省为 `None`，由会话采样层在协商结果可用时补齐。
 pub fn build_telemetry_snapshot_with_ext(
     stats: &PeerConnectionStats,
     sample: TelemetryMediaSample,
@@ -98,6 +99,7 @@ pub fn build_telemetry_snapshot_with_ext(
         codec,
         hw_accelerated: hw_accel,
         chroma: None,
+        color_depth: None,
         remote_addr: stats.remote_addr.clone(),
         local_addr: ext.local_addr,
         tx_bitrate_kbps: stats.tx_bitrate_kbps,
@@ -141,7 +143,13 @@ pub(crate) fn refresh_session_telemetry(
             .filter(|s| !s.trim().is_empty()),
     };
 
-    let snap = build_telemetry_snapshot_with_ext(&stats, sample, ext);
+    let negotiated_color_depth = session
+        .orchestrator
+        .snapshot()
+        .negotiated
+        .map(|negotiated| negotiated.color_depth);
+    let mut snap = build_telemetry_snapshot_with_ext(&stats, sample, ext);
+    snap.color_depth = negotiated_color_depth;
     let _ = session.orchestrator.record_telemetry(generation, snap);
     session.emit_snapshot_changed();
 }

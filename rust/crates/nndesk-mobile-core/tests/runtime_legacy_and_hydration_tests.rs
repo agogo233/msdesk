@@ -12,7 +12,7 @@ use nndesk_mobile_core::{
     types::format_humane_display_name,
 };
 use nndesk_protocol::DisplayDescriptor;
-use nndesk_transport::CustomRelayHint;
+use nndesk_transport::{CustomRelayHint, QadState};
 use tempfile::tempdir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -276,10 +276,20 @@ fn logout_clears_advertised_custom_relay_legacy_mode_and_transport_hint() {
     assert!(rt.is_legacy_server_mode());
     let (adv_before, hint_before) = rt.advertised_custom_relay();
     assert_eq!(adv_before.as_deref(), Some("http://127.0.0.1:3340"));
-    assert_eq!(hint_before.quic_port, Some(7842));
+    let relay_url = "http://127.0.0.1:3340";
     assert_eq!(
-        rt.active_transport_custom_relay_hint().quic_port,
-        Some(7842)
+        hint_before.qad_state(relay_url),
+        QadState::Configured {
+            host: "127.0.0.1".to_owned(),
+            port: 7842,
+        }
+    );
+    assert_eq!(
+        rt.active_transport_custom_relay_hint().qad_state(relay_url),
+        QadState::Configured {
+            host: "127.0.0.1".to_owned(),
+            port: 7842,
+        }
     );
 
     pollster_block_on(Arc::clone(&rt).logout_account()).expect("logout");

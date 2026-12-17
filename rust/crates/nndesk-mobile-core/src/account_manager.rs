@@ -63,6 +63,22 @@ pub(super) struct AccountMemoryState {
     pub(super) trusted_host_endpoints: HashSet<String>,
 }
 
+/// 旧版健康接口仅通告单一 QAD 端口，迁移为绑定当前中继 URL 的逐中继状态；
+/// 端口缺失保持 `Unknown`，避免把旧服务端未声明误判为显式关闭。
+fn apply_legacy_qad(hint: &mut CustomRelayHint, relay_url: Option<&str>, port: Option<u16>) {
+    let Some(url) = relay_url.map(str::trim).filter(|url| !url.is_empty()) else {
+        return;
+    };
+    let Some(port) = port else {
+        return;
+    };
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .unwrap_or_else(|| url.to_owned());
+    hint.set_qad_configured(url, &host, port);
+}
+
 /// 移动端账号同步与云端节点寻址提示协调器。
 pub struct MobileAccountManager {
     pub(super) api: MobileServerClient,
@@ -106,11 +122,14 @@ impl MobileAccountManager {
         let Ok(stored) = serde_json::from_slice::<StoredMobileAccount>(&raw) else {
             return (None, CustomRelayHint::default());
         };
-        let hint = CustomRelayHint {
-            quic_port: stored.relay_quic_port,
-            extra_root_certs_der: parse_pem_certs_to_der(stored.relay_quic_cert_pem.as_deref()),
-            ..CustomRelayHint::from_stun_ports(stored.relay_url.as_deref(), stored.relay_stun_ports)
-        };
+        let mut hint =
+            CustomRelayHint::from_stun_ports(stored.relay_url.as_deref(), stored.relay_stun_ports);
+        hint.extra_root_certs_der = parse_pem_certs_to_der(stored.relay_quic_cert_pem.as_deref());
+        apply_legacy_qad(
+            &mut hint,
+            stored.relay_url.as_deref(),
+            stored.relay_quic_port,
+        );
         (stored.relay_url, hint)
     }
 
@@ -270,11 +289,9 @@ impl MobileAccountManager {
                 .as_ref()
                 .and_then(|s| s.relay_quic_cert_pem.as_deref())
         });
-        let hint = CustomRelayHint {
-            quic_port,
-            extra_root_certs_der: parse_pem_certs_to_der(cert_pem),
-            ..CustomRelayHint::from_stun_ports(relay_url.as_deref(), stun_ports)
-        };
+        let mut hint = CustomRelayHint::from_stun_ports(relay_url.as_deref(), stun_ports);
+        hint.extra_root_certs_der = parse_pem_certs_to_der(cert_pem);
+        apply_legacy_qad(&mut hint, relay_url.as_deref(), quic_port);
         (relay_url, hint)
     }
 
