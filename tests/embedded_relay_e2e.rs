@@ -161,6 +161,7 @@ heartbeat_ttl_secs = 45
     let merged = ServerConfig::from_cli(CliArgs {
         config: Some(cfg_path),
         bind: None,
+        healthcheck: false,
         data_dir: Some(dir.path().to_path_buf()),
         relay_bind: None,
         stun_bind: None,

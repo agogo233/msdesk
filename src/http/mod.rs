@@ -14,7 +14,8 @@ pub use client_ip::ClientIp;
 use std::{
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -26,6 +27,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde::Serialize;
+use tracing::warn;
 use url::Url;
 
 use crate::{
@@ -33,12 +35,43 @@ use crate::{
     domain::{LoginRateLimiter, RegisterRateLimiter, SessionRecord, UserRecord},
     error::ServerError,
     http::client_ip::{PeerIp, derive_same_origin_relay_url, is_loopback_url_or_authority},
+    relay_tls::QadHealthCert,
     security::{PasswordHashParams, hash_bearer_token},
     storage::SqliteStore,
 };
 
 /// 单个 JSON 请求体最大允许字节数（64 KiB），防止超大请求体耗尽内存。
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
+/// QAD 证书 SAN 未覆盖推导主机时的告警限频窗口（5 分钟），避免健康检查高频轮询或恶意 Host 刷屏。
+const QAD_SAN_WARN_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// QAD 证书 SAN 不匹配告警的低噪声限频器：同一时间窗内最多输出一次可操作配置提示。
+#[derive(Debug, Default)]
+pub struct QadSanWarningGate {
+    last_warned: Mutex<Option<Instant>>,
+}
+
+impl QadSanWarningGate {
+    /// 判断当前时刻是否允许输出告警；首次调用或超过限频窗口时返回 `true` 并记录时间。
+    pub fn should_warn(&self) -> bool {
+        self.should_warn_at(Instant::now())
+    }
+
+    /// 以显式时间点判断是否告警，便于单元测试验证限频边界。
+    fn should_warn_at(&self, now: Instant) -> bool {
+        let mut guard = self
+            .last_warned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match *guard {
+            Some(last) if now.saturating_duration_since(last) < QAD_SAN_WARN_INTERVAL => false,
+            _ => {
+                *guard = Some(now);
+                true
+            }
+        }
+    }
+}
 
 /// 跨 HTTP 处理函数共享的服务上下文。
 #[derive(Clone)]
@@ -55,7 +88,8 @@ pub struct AppState {
     pub embedded_relay_proxy_addr: Option<SocketAddr>,
     pub relay_quic_port: Option<u16>,
     pub relay_stun_ports: Option<[u16; 2]>,
-    pub relay_quic_cert_pem: Arc<RwLock<Option<String>>>,
+    pub qad_cert_health: Arc<RwLock<QadHealthCert>>,
+    pub qad_san_warning_gate: Arc<QadSanWarningGate>,
     pub web_dir: Option<Arc<PathBuf>>,
 }
 
@@ -160,35 +194,94 @@ async fn health_handler(
     headers: HeaderMap,
 ) -> Json<HealthResponse> {
     let mode: RegistrationMode = state.config.registration_mode;
-    let relay_quic_cert_pem = state
-        .relay_quic_cert_pem
+    let cert_state = state
+        .qad_cert_health
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     let relay_url = resolve_health_relay_url(&state, peer_ip, &headers);
-    let nat_discovery = build_nat_discovery(&state, relay_url.as_deref(), peer_ip, &headers);
+    let qad = resolve_qad_advertisement(&state, relay_url.as_deref(), &cert_state);
+    let nat_discovery = build_nat_discovery(
+        &state,
+        relay_url.as_deref(),
+        peer_ip,
+        &headers,
+        qad.as_ref(),
+    );
     Json(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
         relay_url,
         embedded_relay_enabled: state.embedded_relay_enabled,
-        relay_quic_port: state.relay_quic_port,
+        relay_quic_port: qad.as_ref().map(|advert| advert.bound_port),
         relay_stun_ports: state.relay_stun_ports,
-        relay_quic_cert_pem,
+        relay_quic_cert_pem: qad.as_ref().map(|advert| advert.cert_pem.clone()),
         registration_mode: mode.as_str(),
         nat_discovery,
+    })
+}
+
+/// 一次健康检查中最终可对外下发的 QAD 通告材料；旧字段与 `nat_discovery.qad` 共用同一把关结果。
+struct QadAdvertisement {
+    bound_port: u16,
+    endpoint: QadEndpoint,
+    cert_pem: String,
+}
+
+/// 解析并校验最终推导出的 QAD 主机是否被当前生效证书 SAN 覆盖。
+///
+/// 未覆盖时绝不返回必然 TLS 校验失败的通告（同时省略旧版 `relay_quic_port` / `relay_quic_cert_pem`），
+/// 并以限频告警提示运维显式配置 `--public-relay-url` 或 `--public-relay-quic-host`，
+/// 避免根据外部请求 `Host` 动态重签证书造成证书抖动或被恶意 Host 触发重签。
+fn resolve_qad_advertisement(
+    state: &AppState,
+    relay_url: Option<&str>,
+    cert_state: &QadHealthCert,
+) -> Option<QadAdvertisement> {
+    let bound_port = state.relay_quic_port?;
+    let url = relay_url?;
+    let cert_pem = cert_state.cert_pem.as_ref()?;
+    let relay_host = url_host(url);
+    let host = state
+        .config
+        .public_relay_quic_host
+        .clone()
+        .or_else(|| relay_host.or_else(|| url_host(url)))?;
+
+    if !cert_state.covers_host(&host) {
+        if state.qad_san_warning_gate.should_warn() {
+            warn!(
+                advertised_host = %host,
+                public_relay_url = ?state.config.public_relay_url,
+                public_relay_quic_host = ?state.config.public_relay_quic_host,
+                "当前 QAD 证书 SAN 未覆盖健康检查推导出的对外主机，已省略不可用的 QAD 通告；\
+                 请显式配置 --public-relay-url 或 --public-relay-quic-host 使其与证书 SAN 一致"
+            );
+        }
+        return None;
+    }
+
+    Some(QadAdvertisement {
+        bound_port,
+        endpoint: QadEndpoint {
+            relay_url: url.to_owned(),
+            host,
+            port: state.config.public_relay_quic_port.unwrap_or(bound_port),
+        },
+        cert_pem: cert_pem.clone(),
     })
 }
 
 /// 构建 NAT 发现 v2 扩展：旧字段始终按实际绑定值保留，本结构仅承载外部可达地址与能力声明。
 ///
 /// 回退规则：未显式配置对外主机时优先取本次解析出的中继 URL 主机，再退到请求 Host 推导的同源主机名；
-/// 未显式配置对外端口时回退为实际绑定端口。只有存在可用 STUN 站点或 QAD 端点时才输出对象。
+/// 未显式配置对外端口时回退为实际绑定端口。只有存在可用 STUN 站点或已通过 SAN 校验的 QAD 端点时才输出对象。
 fn build_nat_discovery(
     state: &AppState,
     relay_url: Option<&str>,
     peer_ip: Option<std::net::IpAddr>,
     headers: &HeaderMap,
+    qad_advertisement: Option<&QadAdvertisement>,
 ) -> Option<NatDiscovery> {
     let relay_host = relay_url.and_then(url_host);
     let fallback_host = relay_host.clone().or_else(|| {
@@ -223,21 +316,9 @@ fn build_nat_discovery(
         });
     }
 
-    let mut qad = Vec::new();
-    if let (Some(bound_port), Some(url)) = (state.relay_quic_port, relay_url) {
-        let host = state
-            .config
-            .public_relay_quic_host
-            .clone()
-            .or_else(|| relay_host.or_else(|| url_host(url)));
-        if let Some(host) = host {
-            qad.push(QadEndpoint {
-                relay_url: url.to_owned(),
-                host,
-                port: state.config.public_relay_quic_port.unwrap_or(bound_port),
-            });
-        }
-    }
+    let qad: Vec<QadEndpoint> = qad_advertisement
+        .map(|advert| vec![advert.endpoint.clone()])
+        .unwrap_or_default();
 
     (!stun_sites.is_empty() || !qad.is_empty()).then_some(NatDiscovery {
         version: 2,
@@ -310,6 +391,7 @@ pub fn build_router(state: AppState) -> Router {
             get(web_static::serve_web_asset).head(web_static::serve_web_asset),
         )
         .route("/relay", any(relay_proxy::proxy_relay_request))
+        .route("/relay/", any(relay_proxy::proxy_relay_request))
         .route("/relay/{*rest}", any(relay_proxy::proxy_relay_request))
         .route("/ping", get(relay_proxy::proxy_relay_request))
         .route("/generate_204", get(relay_proxy::proxy_relay_request))
@@ -319,4 +401,21 @@ pub fn build_router(state: AppState) -> Router {
         ))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// QAD SAN 告警限频器必须在窗口内只放行一次，避免高频健康检查或恶意 Host 刷屏。
+    #[test]
+    fn qad_san_warning_gate_rate_limits_repeated_warnings() {
+        let gate = QadSanWarningGate::default();
+        let start = Instant::now();
+        assert!(gate.should_warn_at(start));
+        assert!(!gate.should_warn_at(start + Duration::from_secs(1)));
+        assert!(!gate.should_warn_at(start + QAD_SAN_WARN_INTERVAL - Duration::from_millis(1)));
+        assert!(gate.should_warn_at(start + QAD_SAN_WARN_INTERVAL));
+        assert!(!gate.should_warn_at(start + QAD_SAN_WARN_INTERVAL + Duration::from_secs(1)));
+    }
 }

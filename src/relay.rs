@@ -7,6 +7,7 @@
 //! @author kongweiguang
 
 use std::{
+    collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, RwLock},
     time::Duration,
@@ -22,7 +23,7 @@ use tracing::{info, warn};
 use crate::{
     config::{ServerConfig, validate_relay_url_str},
     error::ServerError,
-    relay_tls::{QadCertRotator, load_or_generate_qad_tls},
+    relay_tls::{QadCertRotator, QadHealthCert, load_or_generate_qad_tls},
 };
 
 const RELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,21 +34,21 @@ pub struct EmbeddedRelay {
     bound_addr: Option<SocketAddr>,
     quic_bound_addr: Option<SocketAddr>,
     qad_cert_rotator: Option<QadCertRotator>,
-    health_cert_pem: Arc<RwLock<Option<String>>>,
+    health_cert: Arc<RwLock<QadHealthCert>>,
     advertised_url: Option<String>,
 }
 
 impl EmbeddedRelay {
     /// 根据服务端配置启动内置 `iroh-relay`（及可选 QUIC QAD）服务，或在禁用模式下仅保留外部通告地址。
     pub async fn start(config: &ServerConfig) -> Result<Self, ServerError> {
-        let health_cert_pem = Arc::new(RwLock::new(None));
-        Self::start_with_shared_cert_pem(config, health_cert_pem).await
+        let health_cert = Arc::new(RwLock::new(QadHealthCert::default()));
+        Self::start_with_shared_cert_state(config, health_cert).await
     }
 
-    /// 使用与 `AppState` 共享的 `Arc<RwLock<Option<String>>>` 启动内置中继，使证书热轮换实时同步至健康检查。
-    pub async fn start_with_shared_cert_pem(
+    /// 使用与 `AppState` 共享的证书状态启动内置中继，使 PEM 与 SAN 覆盖集合热轮换时原子同步至健康检查。
+    pub async fn start_with_shared_cert_state(
         config: &ServerConfig,
-        health_cert_pem: Arc<RwLock<Option<String>>>,
+        health_cert: Arc<RwLock<QadHealthCert>>,
     ) -> Result<Self, ServerError> {
         let normalized_public_url = config
             .public_relay_url
@@ -65,7 +66,7 @@ impl EmbeddedRelay {
                 bound_addr: None,
                 quic_bound_addr: None,
                 qad_cert_rotator: None,
-                health_cert_pem,
+                health_cert,
                 advertised_url: normalized_public_url,
             });
         }
@@ -79,7 +80,7 @@ impl EmbeddedRelay {
             let tls_material = load_or_generate_qad_tls(
                 config,
                 normalized_public_url.as_deref(),
-                Arc::clone(&health_cert_pem),
+                Arc::clone(&health_cert),
             )?;
             let mut quic_cfg = IrohQuicConfig::new(config.relay_quic_bind);
             quic_cfg.server_config = Some(tls_material.server_config);
@@ -123,7 +124,7 @@ impl EmbeddedRelay {
             bound_addr: Some(bound_addr),
             quic_bound_addr,
             qad_cert_rotator,
-            health_cert_pem,
+            health_cert,
             advertised_url,
         })
     }
@@ -155,9 +156,16 @@ impl EmbeddedRelay {
             .map(QadCertRotator::current_cert_pem)
     }
 
-    /// 返回与 `/api/v1/health` 共享的证书 PEM 读写锁引用。
-    pub fn shared_quic_cert_pem(&self) -> Arc<RwLock<Option<String>>> {
-        Arc::clone(&self.health_cert_pem)
+    /// 显式暴露当前自动签发 QAD 证书覆盖的规范化 SAN 主机集合；外部自管证书返回 `None`。
+    pub fn quic_cert_covered_san_hosts(&self) -> Option<BTreeSet<String>> {
+        self.qad_cert_rotator
+            .as_ref()
+            .and_then(QadCertRotator::current_covered_san_hosts)
+    }
+
+    /// 返回与 `/api/v1/health` 共享的 QAD 证书状态（PEM 与 SAN 覆盖集合原子成对）。
+    pub fn shared_qad_cert_state(&self) -> Arc<RwLock<QadHealthCert>> {
+        Arc::clone(&self.health_cert)
     }
 
     /// 返回当前自动签发 QAD 证书的到期 Unix 时间戳（未启用 QAD 或外部自定义证书返回 `None`）。

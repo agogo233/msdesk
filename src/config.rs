@@ -75,6 +75,10 @@ pub struct CliArgs {
     #[arg(long, env = "NNDESK_SERVER_BIND")]
     pub bind: Option<SocketAddr>,
 
+    /// 执行一次本地 `/api/v1/health` 健康探针后退出（仅命令行标志，用于容器 HEALTHCHECK）。
+    #[arg(long, default_value_t = false)]
+    pub healthcheck: bool,
+
     /// 数据目录路径，存放 SQLite 数据库（默认 ./data）。
     #[arg(long, env = "NNDESK_SERVER_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
@@ -157,7 +161,7 @@ pub struct CliArgs {
     pub registration_mode: Option<RegistrationMode>,
 
     /// 邀请注册模式（`invite`）下校验的邀请码。
-    #[arg(long, env = "NNDESK_SERVER_INVITE_CODE")]
+    #[arg(long, env = "NNDESK_SERVER_INVITE_CODE", hide_env_values = true)]
     pub invite_code: Option<String>,
 
     /// 设备在线判定心跳超时（秒，默认 90）。

@@ -220,6 +220,14 @@ async fn same_port_relay_proxy_forwards_http_and_real_iroh_websocket_traffic()
             .status(),
         StatusCode::OK
     );
+    // 尾斜杠 `/relay/` 必须命中代理并到达内置上游，而不是被 Axum 路由层直接返回 404。
+    let trailing_slash = client.get(format!("{base}/relay/")).send().await?;
+    assert_eq!(trailing_slash.status(), StatusCode::BAD_REQUEST);
+    let trailing_body = trailing_slash.text().await?;
+    assert!(
+        trailing_body.to_ascii_lowercase().contains("upgrade"),
+        "`/relay/` 应命中上游 iroh-relay 的升级校验响应，实际响应体：{trailing_body}"
+    );
     assert_eq!(
         client
             .get(format!("{base}/relay/generate_204"))
@@ -330,6 +338,7 @@ cors_allow_origins = ["https://web.nndesk.example/"]
     let merged = ServerConfig::from_cli(CliArgs {
         config: Some(cfg_path),
         bind: None,
+        healthcheck: false,
         data_dir: Some(dir.path().join("data")),
         relay_bind: None,
         stun_bind: None,

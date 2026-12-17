@@ -8,6 +8,7 @@ use clap::Parser;
 use nndesk_server::{
     RunningServer,
     config::{CliArgs, ServerConfig},
+    healthcheck::run_healthcheck,
 };
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
@@ -17,6 +18,7 @@ use tracing_subscriber::EnvFilter;
 async fn main() -> ExitCode {
     init_tracing();
     let cli = CliArgs::parse();
+    let healthcheck = cli.healthcheck;
     let config = match ServerConfig::from_cli(cli) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -24,6 +26,18 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // 健康探针必须在打开数据库、签发证书与绑定任何监听端口之前分流，
+    // 避免容器探针自身触发启动副作用或占用生产端口。
+    if healthcheck {
+        return match run_healthcheck(config.bind).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                error!(error = %err, "健康检查失败");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     let server = match RunningServer::start(config).await {
         Ok(srv) => srv,

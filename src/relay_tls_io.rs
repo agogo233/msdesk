@@ -1,5 +1,10 @@
 //! QAD TLS 证书有界 PEM 文件读取与 `0600` 权限临时文件原子重命名落盘辅助模块。
 //!
+//! 临时文件安全设计：
+//! - 使用随机 UUID 生成同目录唯一临时文件名，避免容器内 PID 恒为 1 时复用上次崩溃遗留文件；
+//! - 通过 `create_new(true)` 独占创建，Unix 私钥在创建瞬间即以 `0600` 打开，杜绝覆盖旧文件权限竞态；
+//! - 写入、同步或重命名任一环节失败都清理本次临时文件，避免半写残留。
+//!
 //! @author kongweiguang
 
 use std::{
@@ -11,6 +16,7 @@ use std::{
 
 use rustls::{ServerConfig as RustlsServerConfig, server::ResolvesServerCert, sign::CertifiedKey};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use uuid::Uuid;
 
 use crate::error::ServerError;
 
@@ -84,10 +90,10 @@ pub(super) fn write_file_checked(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("qad-file");
-    let tmp_path = target.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let tmp_path = unique_temp_path(&target, file_name);
 
     let mut open_opts = fs::OpenOptions::new();
-    open_opts.write(true).create(true).truncate(true);
+    open_opts.write(true).create_new(true);
     #[cfg(unix)]
     if restricted_key {
         use std::os::unix::fs::OpenOptionsExt;
@@ -137,4 +143,65 @@ pub(super) fn write_file_checked(
         )));
     }
     Ok(())
+}
+
+/// 为同目录原子写入生成带随机 UUID 的独占临时路径，彻底隔离 PID 复用与历史崩溃残留文件。
+fn unique_temp_path(target: &Path, file_name: &str) -> PathBuf {
+    target.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    /// 每次生成的临时路径必须互不相同，且不再使用容器内易冲突的 PID 命名。
+    #[test]
+    fn temp_paths_are_unique_and_randomized() {
+        let target = PathBuf::from("relay-qad-key.pem");
+        let first = unique_temp_path(&target, "relay-qad-key.pem");
+        let second = unique_temp_path(&target, "relay-qad-key.pem");
+        assert_ne!(first, second);
+        let legacy = format!(".relay-qad-key.pem.{}.tmp", std::process::id());
+        assert_ne!(first.file_name().unwrap().to_str().unwrap(), legacy);
+    }
+
+    /// 历史 PID 临时文件即使存在也不能被复用、截断或影响目标文件原子写入。
+    #[test]
+    fn legacy_pid_temp_file_does_not_affect_write_and_key_stays_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("relay-qad-key.pem");
+        let legacy_tmp = dir
+            .path()
+            .join(format!(".relay-qad-key.pem.{}.tmp", std::process::id()));
+        fs::write(&legacy_tmp, b"stale-legacy-temp").unwrap();
+
+        write_file_checked(&target, b"fresh-key-material", true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"fresh-key-material");
+        assert_eq!(fs::read(&legacy_tmp).unwrap(), b"stale-legacy-temp");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert_eq!(
+            leftovers,
+            vec![
+                legacy_tmp
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            ],
+            "本次写入不得遗留新临时文件"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "Unix 下 QAD 私钥必须严格保持 0600 权限");
+        }
+    }
 }

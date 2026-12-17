@@ -239,6 +239,163 @@ async fn disable_embedded_relay_keeps_stun_active_and_advertised()
     Ok(())
 }
 
+/// 容器通配监听（`0.0.0.0`）+ 未配置公网 URL 时，非回环 Host 会推导出未被自签证书 SAN 覆盖的
+/// QAD 主机，健康接口必须降级省略错配 QAD 材料，同时不影响回环 Host 的正常下发。
+#[tokio::test]
+async fn wildcard_bind_degrades_qad_for_undercovered_host_but_keeps_loopback()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let mut config = base_config(&dir);
+    let wildcard = SocketAddr::from(([0, 0, 0, 0], 0));
+    config.bind = SocketAddr::from(([127, 0, 0, 1], 0));
+    config.relay_bind = wildcard;
+    config.relay_quic_bind = wildcard;
+    config.public_relay_url = None;
+    config.public_relay_quic_host = None;
+    let server = RunningServer::start_with_password_params(config, fast_params()).await?;
+    let bound_quic_port = server
+        .relay_quic_addr()
+        .ok_or("启用 QAD 时应绑定 UDP")?
+        .port();
+    let client = http_client();
+
+    // 非回环 Host 推导出的 QAD 主机不在自签 SAN 中：绝不返回必然校验失败的通告。
+    for host in ["192.168.1.100:21116", "nndesk.lan:21116"] {
+        let health: Value = client
+            .get(format!("{}/api/v1/health", server.http_base_url()))
+            .header("host", host)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["relay_url"], format!("http://{host}/relay"));
+        assert!(
+            health["relay_quic_port"].is_null(),
+            "SAN 未覆盖时必须省略旧版 relay_quic_port"
+        );
+        assert!(
+            health["relay_quic_cert_pem"].is_null(),
+            "SAN 未覆盖时必须省略旧版 relay_quic_cert_pem"
+        );
+        assert_eq!(
+            health["nat_discovery"]["qad"],
+            json!([]),
+            "SAN 未覆盖时必须省略 nat_discovery.qad 条目"
+        );
+    }
+
+    // 回环 Host 映射到证书既有回环 SAN，继续完整下发 QAD 与旧字段。
+    let loopback_host = format!("127.0.0.1:{}", server.http_addr().port());
+    let healthy: Value = client
+        .get(format!("{}/api/v1/health", server.http_base_url()))
+        .header("host", &loopback_host)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        healthy["relay_url"],
+        format!("http://{loopback_host}/relay")
+    );
+    assert_eq!(healthy["relay_quic_port"], u64::from(bound_quic_port));
+    assert!(
+        healthy["relay_quic_cert_pem"]
+            .as_str()
+            .is_some_and(|pem| pem.contains("BEGIN CERTIFICATE"))
+    );
+    assert_eq!(
+        healthy["nat_discovery"]["qad"],
+        json!([{
+            "relay_url": format!("http://{loopback_host}/relay"),
+            "host": "127.0.0.1",
+            "port": bound_quic_port
+        }])
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// 显式配置 `--public-relay-url` 或 `--public-relay-quic-host` 后，自签证书 SAN 覆盖对外主机，
+/// 即使通配监听且通过非回环 Host 访问也应完整下发 QAD。
+#[tokio::test]
+async fn explicit_public_relay_anchor_restores_full_qad_advertisement()
+-> Result<(), Box<dyn std::error::Error>> {
+    let client = http_client();
+    let wildcard = SocketAddr::from(([0, 0, 0, 0], 0));
+
+    // 场景 A：仅显式配置 `--public-relay-url`，证书 SAN 覆盖中继 URL 主机。
+    let dir_url = TempDir::new()?;
+    let mut url_config = base_config(&dir_url);
+    url_config.bind = SocketAddr::from(([127, 0, 0, 1], 0));
+    url_config.relay_bind = wildcard;
+    url_config.relay_quic_bind = wildcard;
+    url_config.public_relay_url = Some("https://relay.example.com".to_owned());
+    url_config.public_relay_quic_host = None;
+    let server_url = RunningServer::start_with_password_params(url_config, fast_params()).await?;
+    let url_quic_port = server_url
+        .relay_quic_addr()
+        .ok_or("启用 QAD 时应绑定 UDP")?
+        .port();
+    let health_url: Value = client
+        .get(format!("{}/api/v1/health", server_url.http_base_url()))
+        .header("host", "192.168.1.100:21116")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(health_url["relay_url"], "https://relay.example.com");
+    assert_eq!(health_url["relay_quic_port"], u64::from(url_quic_port));
+    assert!(health_url["relay_quic_cert_pem"].is_string());
+    assert_eq!(
+        health_url["nat_discovery"]["qad"],
+        json!([{
+            "relay_url": "https://relay.example.com",
+            "host": "relay.example.com",
+            "port": url_quic_port
+        }])
+    );
+    server_url.shutdown().await?;
+
+    // 场景 B：仅显式配置 `--public-relay-quic-host`，证书 SAN 覆盖独立 QAD 主机。
+    let dir_qad = TempDir::new()?;
+    let mut qad_config = base_config(&dir_qad);
+    qad_config.bind = SocketAddr::from(([127, 0, 0, 1], 0));
+    qad_config.relay_bind = wildcard;
+    qad_config.relay_quic_bind = wildcard;
+    qad_config.public_relay_url = None;
+    qad_config.public_relay_quic_host = Some("qad.public.example".to_owned());
+    let server_qad = RunningServer::start_with_password_params(qad_config, fast_params()).await?;
+    let qad_port = server_qad
+        .relay_quic_addr()
+        .ok_or("启用 QAD 时应绑定 UDP")?
+        .port();
+    let health_qad: Value = client
+        .get(format!("{}/api/v1/health", server_qad.http_base_url()))
+        .header("host", "192.168.1.100:21116")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(health_qad["relay_url"], "http://192.168.1.100:21116/relay");
+    assert_eq!(health_qad["relay_quic_port"], u64::from(qad_port));
+    assert!(health_qad["relay_quic_cert_pem"].is_string());
+    assert_eq!(
+        health_qad["nat_discovery"]["qad"],
+        json!([{
+            "relay_url": "http://192.168.1.100:21116/relay",
+            "host": "qad.public.example",
+            "port": qad_port
+        }])
+    );
+    server_qad.shutdown().await?;
+    Ok(())
+}
+
 /// 校验 TOML/CLI 对外通告字段合并优先级、额外站点解析及非法值提供配置期拒绝。
 #[test]
 fn config_merges_public_advertisement_and_extra_sites() -> Result<(), Box<dyn std::error::Error>> {

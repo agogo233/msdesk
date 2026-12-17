@@ -5,6 +5,7 @@
 pub mod config;
 pub mod domain;
 pub mod error;
+pub mod healthcheck;
 pub mod http;
 pub mod relay;
 pub mod relay_tls;
@@ -27,9 +28,9 @@ use crate::{
     config::ServerConfig,
     domain::{LoginRateLimiter, RegisterRateLimiter},
     error::ServerError,
-    http::{AppState, build_router, web_static::resolve_effective_web_dir},
+    http::{AppState, QadSanWarningGate, build_router, web_static::resolve_effective_web_dir},
     relay::EmbeddedRelay,
-    relay_tls::QadCertRotator,
+    relay_tls::{QadCertRotator, QadHealthCert},
     security::{PasswordHashParams, build_dummy_password_hash},
     storage::SqliteStore,
     stun::EmbeddedStun,
@@ -84,10 +85,12 @@ impl RunningServer {
             );
         }
 
-        let shared_quic_cert_pem = Arc::new(RwLock::new(None));
-        let relay =
-            EmbeddedRelay::start_with_shared_cert_pem(&config, Arc::clone(&shared_quic_cert_pem))
-                .await?;
+        let shared_qad_cert_state = Arc::new(RwLock::new(QadHealthCert::default()));
+        let relay = EmbeddedRelay::start_with_shared_cert_state(
+            &config,
+            Arc::clone(&shared_qad_cert_state),
+        )
+        .await?;
         let relay_addr = relay.bound_addr();
         let relay_proxy_addr = relay.local_proxy_target();
         let relay_quic_addr = relay.quic_bound_addr();
@@ -131,7 +134,8 @@ impl RunningServer {
             embedded_relay_proxy_addr: relay_proxy_addr,
             relay_quic_port,
             relay_stun_ports: stun.ports(),
-            relay_quic_cert_pem: shared_quic_cert_pem,
+            qad_cert_health: shared_qad_cert_state,
+            qad_san_warning_gate: Arc::new(QadSanWarningGate::default()),
             web_dir: effective_web_dir.clone().map(Arc::new),
         });
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -219,6 +223,11 @@ impl RunningServer {
     /// 返回当前自动签发 QAD 证书的到期 Unix 时间戳（未启用 QAD 或外部自定义证书返回 `None`）。
     pub fn relay_quic_cert_not_after_unix(&self) -> Option<i64> {
         self.relay.quic_cert_not_after_unix()
+    }
+
+    /// 返回当前自动签发 QAD 证书覆盖的规范化 SAN 主机集合；外部自管证书返回 `None`。
+    pub fn relay_quic_cert_covered_san_hosts(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.relay.quic_cert_covered_san_hosts()
     }
 
     /// 在指定时刻触发一次 QAD 证书有效期检查与必要的原子热轮换，返回是否发生重签切换。

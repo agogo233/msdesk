@@ -14,9 +14,10 @@ use nndesk_server::{
     config::ServerConfig,
     domain::{IpCidr, LoginRateLimiter, RegisterRateLimiter},
     http::{
-        AppState, build_router, client_ip::derive_same_origin_relay_url,
+        AppState, QadSanWarningGate, build_router, client_ip::derive_same_origin_relay_url,
         relay_proxy::sanitize_relay_proxy_headers, web_static::WEB_HTML_CSP,
     },
+    relay_tls::QadHealthCert,
     security::{PasswordHashParams, build_dummy_password_hash},
     storage::SqliteStore,
 };
@@ -123,7 +124,8 @@ async fn relay_proxy_strips_forged_forwarded_headers_and_sets_verified_client_ip
         embedded_relay_proxy_addr: Some(mock_upstream_addr),
         relay_quic_port: None,
         relay_stun_ports: None,
-        relay_quic_cert_pem: Arc::new(RwLock::new(None)),
+        qad_cert_health: Arc::new(RwLock::new(QadHealthCert::default())),
+        qad_san_warning_gate: Arc::new(QadSanWarningGate::default()),
         web_dir: None,
     };
     let listener_a = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
@@ -153,7 +155,8 @@ async fn relay_proxy_strips_forged_forwarded_headers_and_sets_verified_client_ip
         embedded_relay_proxy_addr: Some(mock_upstream_addr),
         relay_quic_port: None,
         relay_stun_ports: None,
-        relay_quic_cert_pem: Arc::new(RwLock::new(None)),
+        qad_cert_health: Arc::new(RwLock::new(QadHealthCert::default())),
+        qad_san_warning_gate: Arc::new(QadSanWarningGate::default()),
         web_dir: None,
     };
     let listener_b = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
