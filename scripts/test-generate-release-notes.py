@@ -90,6 +90,10 @@ def main() -> None:
         assert "首个服务端版本" not in markdown
         assert "升级版本号" not in markdown
         assert "nndesk-server-v0.1.1-linux-x86_64.tar.gz" in markdown
+        assert "nndesk-server-v0.1.1-linux-aarch64.tar.gz" in markdown
+        assert "docker pull ghcr.io/kongweiguang/nndesk-server:v0.1.1" in markdown
+        assert "linux/amd64" in markdown
+        assert "linux/arm64" in markdown
         assert "compare/v0.1.0...v0.1.1" in markdown
 
     print("nndesk-server generate-release-notes.py self-tests passed.")

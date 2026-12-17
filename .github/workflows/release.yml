@@ -17,24 +17,330 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  IMAGE_NAME: kongweiguang/nndesk-server
 
 jobs:
-  build:
-    name: Build (${{ matrix.platform }} / ${{ matrix.target }})
+  resolve-release:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      commit: ${{ steps.release.outputs.commit }}
+      created: ${{ steps.release.outputs.created }}
+      is_prerelease: ${{ steps.release.outputs.is_prerelease }}
+      publish_latest: ${{ steps.release.outputs.publish_latest }}
+      publish_minor: ${{ steps.release.outputs.publish_minor }}
+      minor_tag: ${{ steps.release.outputs.minor_tag }}
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$REF_NAME"
+          fi
+          if [[ -z "$tag" ]]; then
+            echo "Release tag is empty" >&2
+            exit 1
+          fi
+          semver_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          if [[ ! "$tag" =~ $semver_re ]]; then
+            echo "Invalid release tag '$tag': expected SemVer such as v0.1.6 or v0.1.7-rc.1" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Validate manifest and compute release metadata
+        id: release
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          tag = os.environ["TAG"].strip()
+          tag_match = re.fullmatch(r"v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?", tag)
+          if tag_match is None:
+              raise SystemExit(f"invalid release tag: {tag!r}")
+
+          version = tag[1:]
+          manifest = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          manifest_version = str(manifest["package"]["version"])
+          if manifest_version != version:
+              raise SystemExit(
+                  f"Cargo.toml version {manifest_version!r} does not match tag version {version!r}"
+              )
+
+          major, minor, patch = (int(tag_match.group(index)) for index in (1, 2, 3))
+          current = (major, minor, patch)
+          is_prerelease = tag_match.group(4) is not None
+
+          tags = subprocess.check_output(
+              ["git", "tag", "--list", "v*"],
+              text=True,
+              encoding="utf-8",
+          ).splitlines()
+          stable_pattern = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$")
+          stable_versions = []
+          for candidate in tags:
+              stable_match = stable_pattern.match(candidate.strip())
+              if stable_match is not None:
+                  stable_versions.append(
+                      tuple(int(stable_match.group(index)) for index in (1, 2, 3))
+                  )
+
+          publish_latest = False
+          publish_minor = False
+          if not is_prerelease:
+              candidates = stable_versions + [current]
+              publish_latest = current == max(candidates)
+              same_minor = [candidate for candidate in candidates if candidate[:2] == current[:2]]
+              publish_minor = current == max(same_minor)
+
+          commit = subprocess.check_output(
+              ["git", "rev-parse", f"{tag}^{{commit}}"],
+              text=True,
+              encoding="utf-8",
+          ).strip()
+          created = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          minor_tag = f"{major}.{minor}"
+
+          outputs = {
+              "tag": tag,
+              "version": version,
+              "commit": commit,
+              "created": created,
+              "is_prerelease": str(is_prerelease).lower(),
+              "publish_latest": str(publish_latest).lower(),
+              "publish_minor": str(publish_minor).lower(),
+              "minor_tag": minor_tag,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output_handle:
+              for key, value in outputs.items():
+                  output_handle.write(f"{key}={value}\n")
+          PY
+
+  build-linux:
+    name: Build Linux (${{ matrix.platform }})
+    needs: resolve-release
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04
             platform: linux-x86_64
-            archive: tar.gz
+            docker_platform: linux/amd64
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            platform: linux-aarch64
+            docker_platform: linux/arm64
+            arch: arm64
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-release.outputs.tag }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build release binary export stage
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          target: artifact
+          platforms: ${{ matrix.docker_platform }}
+          outputs: type=local,dest=out-bin
+          cache-from: type=gha,scope=nndesk-server-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=nndesk-server-${{ matrix.arch }}
+
+      - name: Package Linux release archive
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f out-bin/nndesk-server ]]; then
+            echo "artifact stage did not export out-bin/nndesk-server" >&2
+            exit 1
+          fi
+          BUNDLE_NAME="nndesk-server-${TAG}-${PLATFORM}"
+          STAGE="staging/${BUNDLE_NAME}"
+          mkdir -p "$STAGE/docs" dist
+          cp out-bin/nndesk-server "$STAGE/nndesk-server"
+          chmod +x "$STAGE/nndesk-server"
+          cp LICENSE "$STAGE/LICENSE"
+          cp README.md "$STAGE/README.md"
+          cp docs/api.md "$STAGE/docs/api.md"
+          tar -czf "dist/${BUNDLE_NAME}.tar.gz" -C staging "${BUNDLE_NAME}"
+
+      - name: Upload Linux release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+      - name: Build runtime image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          target: runtime
+          platforms: ${{ matrix.docker_platform }}
+          load: true
+          tags: nndesk-server:smoke-${{ matrix.arch }}
+          build-args: |
+            IMAGE_VERSION=${{ needs.resolve-release.outputs.version }}
+            IMAGE_REVISION=${{ needs.resolve-release.outputs.commit }}
+            IMAGE_CREATED=${{ needs.resolve-release.outputs.created }}
+          cache-from: type=gha,scope=nndesk-server-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=nndesk-server-${{ matrix.arch }}
+          provenance: false
+          sbom: false
+
+      - name: Smoke test runtime image
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="nndesk-server:smoke-${{ matrix.arch }}"
+          container="nndesk-smoke-${{ matrix.arch }}"
+          cleanup() {
+            status=$?
+            docker rm -f "$container" >/dev/null 2>&1 || true
+            trap - EXIT
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          image_user="$(docker inspect --format '{{.Config.User}}' "$image")"
+          if [[ "$image_user" != "10001:10001" ]]; then
+            echo "unexpected image user: $image_user" >&2
+            exit 1
+          fi
+          ids="$(docker run --rm --entrypoint sh "$image" -c 'id -u; id -g')"
+          if [[ "$ids" != $'10001\n10001' ]]; then
+            echo "unexpected container uid/gid: $ids" >&2
+            exit 1
+          fi
+
+          docker run -d --name "$container" -p 127.0.0.1::21116 "$image" >/dev/null
+          health=""
+          for _ in $(seq 1 60); do
+            health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}missing{{end}}' "$container")"
+            if [[ "$health" == "healthy" ]]; then
+              break
+            fi
+            if [[ "$health" == "unhealthy" ]]; then
+              echo "container became unhealthy during smoke test" >&2
+              docker logs "$container" >&2 || true
+              exit 1
+            fi
+            sleep 2
+          done
+          if [[ "$health" != "healthy" ]]; then
+            echo "container did not become healthy (last status: $health)" >&2
+            docker logs "$container" >&2 || true
+            exit 1
+          fi
+
+          host_port="$(docker port "$container" 21116/tcp | head -n1 | sed 's/.*://')"
+          health_json="$(curl -fsS "http://127.0.0.1:${host_port}/api/v1/health")"
+          python3 - "$health_json" <<'PY'
+          import json, sys
+          payload = json.loads(sys.argv[1])
+          assert payload.get("status") == "ok", payload
+          PY
+
+      - name: Push runtime image by digest
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          target: runtime
+          platforms: ${{ matrix.docker_platform }}
+          outputs: "type=image,name=ghcr.io/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true"
+          build-args: |
+            IMAGE_VERSION=${{ needs.resolve-release.outputs.version }}
+            IMAGE_REVISION=${{ needs.resolve-release.outputs.commit }}
+            IMAGE_CREATED=${{ needs.resolve-release.outputs.created }}
+          cache-from: type=gha,scope=nndesk-server-${{ matrix.arch }}
+          provenance: false
+          sbom: false
+
+      - name: Save image digest
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "unexpected image digest: $DIGEST" >&2
+            exit 1
+          fi
+          mkdir -p dist/digest
+          printf '%s\n' "$DIGEST" > "dist/digest/${ARCH}.digest"
+
+      - name: Upload image digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-digest-${{ matrix.arch }}
+          path: dist/digest/${{ matrix.arch }}.digest
+          if-no-files-found: error
+
+  build-other:
+    name: Build Other (${{ matrix.platform }})
+    needs: resolve-release
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - os: macos-latest
             target: aarch64-apple-darwin
             platform: macos-aarch64
@@ -43,33 +349,19 @@ jobs:
             target: x86_64-pc-windows-msvc
             platform: windows-x86_64
             archive: zip
-
     steps:
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${{ github.ref_name }}"
-          fi
-          if [[ -z "$TAG" ]]; then
-            echo "Release tag is empty" >&2
-            exit 1
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout repository
+      - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.meta.outputs.tag }}
+          ref: ${{ needs.resolve-release.outputs.tag }}
 
       - name: Install Rust toolchain from rust-toolchain.toml
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           rustup toolchain install --no-self-update
-          rustup target add "${{ matrix.target }}"
+          rustup target add "$TARGET"
           rustc -Vv
           cargo -V
 
@@ -80,18 +372,24 @@ jobs:
 
       - name: Build release binary
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          cargo build --locked --release --target "${{ matrix.target }}"
+          cargo build --locked --release --target "$TARGET"
 
       - name: Package Windows release archive
         if: matrix.archive == 'zip'
         shell: pwsh
+        env:
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          PLATFORM: ${{ matrix.platform }}
+          TARGET: ${{ matrix.target }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $bundleName = "nndesk-server-$tag-${{ matrix.platform }}"
+          $tag = $env:TAG
+          $bundleName = "nndesk-server-$tag-$env:PLATFORM"
           $stage = Join-Path "staging" $bundleName
           New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage "docs"), "dist" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/nndesk-server.exe" (Join-Path $stage "nndesk-server.exe")
+          Copy-Item "target/$env:TARGET/release/nndesk-server.exe" (Join-Path $stage "nndesk-server.exe")
           Copy-Item "LICENSE" (Join-Path $stage "LICENSE.txt")
           Copy-Item "README.md" (Join-Path $stage "README.md")
           Copy-Item "docs/api.md" (Join-Path $stage "docs/api.md")
@@ -101,12 +399,16 @@ jobs:
       - name: Package Unix release archive
         if: matrix.archive == 'tar.gz'
         shell: bash
+        env:
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          PLATFORM: ${{ matrix.platform }}
+          TARGET: ${{ matrix.target }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          BUNDLE_NAME="nndesk-server-${TAG}-${{ matrix.platform }}"
+          set -euo pipefail
+          BUNDLE_NAME="nndesk-server-${TAG}-${PLATFORM}"
           STAGE="staging/${BUNDLE_NAME}"
           mkdir -p "$STAGE/docs" dist
-          cp "target/${{ matrix.target }}/release/nndesk-server" "$STAGE/nndesk-server"
+          cp "target/${TARGET}/release/nndesk-server" "$STAGE/nndesk-server"
           chmod +x "$STAGE/nndesk-server"
           cp LICENSE "$STAGE/LICENSE"
           cp README.md "$STAGE/README.md"
@@ -120,27 +422,93 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  merge-manifest:
+    name: Merge Multi-Arch Image Manifest
+    needs: [resolve-release, build-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download image digests
+        uses: actions/download-artifact@v4
+        with:
+          path: digests
+          pattern: image-digest-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve-release.outputs.tag }}
+          VERSION: ${{ needs.resolve-release.outputs.version }}
+          IS_PRERELEASE: ${{ needs.resolve-release.outputs.is_prerelease }}
+          PUBLISH_LATEST: ${{ needs.resolve-release.outputs.publish_latest }}
+          PUBLISH_MINOR: ${{ needs.resolve-release.outputs.publish_minor }}
+          MINOR_TAG: ${{ needs.resolve-release.outputs.minor_tag }}
+          COMMIT: ${{ needs.resolve-release.outputs.commit }}
+          CREATED: ${{ needs.resolve-release.outputs.created }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${IMAGE_NAME}"
+          sources=()
+          for arch in amd64 arm64; do
+            digest_file="digests/${arch}.digest"
+            if [[ ! -f "$digest_file" ]]; then
+              echo "Missing image digest for $arch: $digest_file" >&2
+              exit 1
+            fi
+            digest="$(tr -d '[:space:]' < "$digest_file")"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Invalid image digest for $arch: $digest" >&2
+              exit 1
+            fi
+            sources+=("${image}@${digest}")
+          done
+
+          tags=(-t "${image}:${TAG}" -t "${image}:${VERSION}")
+          if [[ "$IS_PRERELEASE" == "false" ]]; then
+            if [[ "$PUBLISH_MINOR" == "true" ]]; then
+              tags+=(-t "${image}:${MINOR_TAG}")
+            fi
+            if [[ "$PUBLISH_LATEST" == "true" ]]; then
+              tags+=(-t "${image}:latest")
+            fi
+          fi
+
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.title=nnDesk Server" \
+            --annotation "index:org.opencontainers.image.description=Self-hosted account, device directory, and embedded Iroh Relay server for NNDesk." \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${IMAGE_NAME}" \
+            --annotation "index:org.opencontainers.image.authors=kongweiguang" \
+            --annotation "index:org.opencontainers.image.licenses=GPL-3.0-or-later" \
+            --annotation "index:org.opencontainers.image.version=${VERSION}" \
+            --annotation "index:org.opencontainers.image.revision=${COMMIT}" \
+            --annotation "index:org.opencontainers.image.created=${CREATED}" \
+            "${tags[@]}" \
+            "${sources[@]}"
+
   publish:
     name: Publish GitHub Release
-    needs: build
-    runs-on: ubuntu-latest
-
+    needs: [resolve-release, build-linux, build-other, merge-manifest]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${{ github.ref_name }}"
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.meta.outputs.tag }}
+          ref: ${{ needs.resolve-release.outputs.tag }}
           # 发布说明需要按上一个发布 tag 计算提交区间，必须拉取完整历史与 tags。
           fetch-depth: 0
           fetch-tags: true
@@ -148,7 +516,7 @@ jobs:
       - name: Verify and generate release notes
         shell: bash
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.resolve-release.outputs.tag }}
           EXTRA_NOTES: ${{ inputs.release_notes }}
         run: |
           set -euo pipefail
@@ -159,10 +527,11 @@ jobs:
             --out release-notes.md
           cat release-notes.md
 
-      - name: Download all build artifacts
+      - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
+          pattern: release-*
           merge-multiple: true
 
       - name: Generate SHA256SUMS.txt
@@ -178,23 +547,25 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve-release.outputs.tag }}
           EXTRA_NOTES: ${{ inputs.release_notes }}
+          IS_PRERELEASE: ${{ needs.resolve-release.outputs.is_prerelease }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber --repo "${{ github.repository }}"
-            EXISTING_BODY="$(gh release view "$TAG" --repo "${{ github.repository }}" --json body --jq '.body')"
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "$GH_REPO"
+            EXISTING_BODY="$(gh release view "$TAG" --repo "$GH_REPO" --json body --jq '.body')"
             if [[ -n "${EXTRA_NOTES// /}" || -z "${EXISTING_BODY//[[:space:]]/}" || "$EXISTING_BODY" =~ ^\*\*Full\ Changelog\*\*: ]]; then
-              gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file release-notes.md
+              gh release edit "$TAG" --repo "$GH_REPO" --notes-file release-notes.md
             fi
           else
             RELEASE_ARGS=(
-              --repo "${{ github.repository }}"
+              --repo "$GH_REPO"
               --title "nnDesk Server ${TAG}"
               --notes-file release-notes.md
             )
-            if [[ "$TAG" == *-* ]]; then
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
               RELEASE_ARGS+=(--prerelease)
             fi
             gh release create "$TAG" release-assets/* "${RELEASE_ARGS[@]}"

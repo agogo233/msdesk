@@ -62,3 +62,271 @@ jobs:
       - name: Run tests
         shell: bash
         run: cargo test --locked
+
+  docker:
+    name: Docker (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-24.04","platform":"linux/amd64","arch":"amd64"}]' || '[{"os":"ubuntu-24.04","platform":"linux/amd64","arch":"amd64"},{"os":"ubuntu-24.04-arm","platform":"linux/arm64","arch":"arm64"}]') }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Dockerfile Rust version matches rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          rust_channel="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          expected="FROM rust:${rust_channel}-bookworm AS builder"
+          if ! grep -Fxq "$expected" Dockerfile; then
+            echo "Dockerfile builder stage must match rust-toolchain.toml: expected '$expected'" >&2
+            exit 1
+          fi
+
+      - name: Validate Compose configs and Caddyfile
+        shell: bash
+        env:
+          NNDESK_DOMAIN: nndesk.example.com
+        run: |
+          set -euo pipefail
+          docker compose -f compose.yaml config -q
+          docker compose -f compose.yaml -f compose.caddy.yaml config -q
+          docker compose -f compose.yaml -f compose.caddy.yaml config --format json > merged-compose.json
+          python3 - <<'PY'
+          import json
+          with open("merged-compose.json", encoding="utf-8") as handle:
+              config = json.load(handle)
+          services = config["services"]
+          assert "caddy" in services, "merged compose must define caddy service"
+          server = services["nndesk-server"]
+          ports = server.get("ports", [])
+          tcp_ports = set()
+          udp_ports = set()
+          for port in ports:
+              protocol = str(port.get("protocol", "tcp")).lower()
+              target = str(port.get("target", ""))
+              published = port.get("published")
+              values = {target}
+              if published is not None:
+                  values.add(str(published))
+              if protocol == "tcp":
+                  tcp_ports.update(values)
+              elif protocol == "udp":
+                  udp_ports.update(values)
+          assert "21116" not in tcp_ports, f"21116/tcp must not be published: {ports}"
+          assert "3340" not in tcp_ports, f"3340/tcp must not be published: {ports}"
+          for required in ("7842", "3478", "3479"):
+              assert required in udp_ports, f"missing UDP mapping for {required}: {ports}"
+          assert "proxy" in config.get("networks", {}), "merged compose must define proxy network"
+          PY
+          docker run --rm \
+            -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -e NNDESK_DOMAIN=nndesk.example.com \
+            caddy:2-alpine \
+            caddy validate --config /etc/caddy/Caddyfile
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Verify Docker build context excludes .git and .env
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d .git
+          cleanup() {
+            status=$?
+            rm -f .env
+            docker image rm nndesk-context-check:ci >/dev/null 2>&1 || true
+            trap - EXIT
+            exit "$status"
+          }
+          trap cleanup EXIT
+          printf 'INVITE_CODE=context-probe-must-not-leak\n' > .env
+          printf '%s\n' \
+            'FROM debian:bookworm-slim' \
+            'COPY . /context' \
+            'RUN test ! -e /context/.git && test ! -e /context/.env && test -f /context/Cargo.toml && test -f /context/src/main.rs && test -f /context/Dockerfile' \
+            | docker buildx build --load -f - -t nndesk-context-check:ci .
+
+      - name: Build runtime image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --load \
+            --target runtime \
+            --platform "${{ matrix.platform }}" \
+            --build-arg IMAGE_VERSION=ci \
+            --build-arg IMAGE_REVISION="${GITHUB_SHA}" \
+            --build-arg IMAGE_CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -t nndesk-server:ci \
+            .
+
+      - name: Run container end-to-end verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          CONTAINER="nndesk-ci"
+          VOLUME="nndesk-ci-data"
+          IMAGE="nndesk-server:ci"
+          WORKDIR="$(mktemp -d)"
+          cleanup() {
+            status=$?
+            if [ "$status" -ne 0 ]; then
+              docker logs "$CONTAINER" >&2 || true
+            fi
+            docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+            docker volume rm "$VOLUME" >/dev/null 2>&1 || true
+            rm -rf "$WORKDIR"
+            trap - EXIT
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          docker volume create "$VOLUME" >/dev/null
+          docker run -d --name "$CONTAINER" \
+            -v "${VOLUME}:/data" \
+            -p 127.0.0.1::21116 \
+            -e NNDESK_SERVER_REGISTRATION_MODE=open \
+            "$IMAGE" >/dev/null
+
+          image_user="$(docker inspect --format '{{.Config.User}}' "$IMAGE")"
+          if [ "$image_user" != "10001:10001" ]; then
+            echo "unexpected image user: $image_user" >&2
+            exit 1
+          fi
+          ids="$(docker exec "$CONTAINER" sh -c 'id -u; id -g')"
+          if [ "$ids" != $'10001\n10001' ]; then
+            echo "container exec user is not 10001:10001: $ids" >&2
+            exit 1
+          fi
+          pid1_owner="$(docker exec "$CONTAINER" stat -c '%u:%g' /proc/1)"
+          if [ "$pid1_owner" != "10001:10001" ]; then
+            echo "container PID 1 is not running as 10001:10001: $pid1_owner" >&2
+            exit 1
+          fi
+
+          health=""
+          for _ in $(seq 1 90); do
+            health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}missing{{end}}' "$CONTAINER")"
+            if [ "$health" = "healthy" ]; then
+              break
+            fi
+            if [ "$health" = "unhealthy" ]; then
+              echo "container became unhealthy before passing checks" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$health" != "healthy" ]; then
+            echo "container did not become healthy (last status: $health)" >&2
+            exit 1
+          fi
+
+          host_port="$(docker port "$CONTAINER" 21116/tcp | head -n1 | sed 's/.*://')"
+          base="http://127.0.0.1:${host_port}"
+
+          curl -fsS "${base}/api/v1/health" > "${WORKDIR}/health.json"
+          python3 - "${WORKDIR}/health.json" <<'PY'
+          import json, sys
+          payload = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert payload.get("status") == "ok", payload
+          assert payload.get("registration_mode") == "open", payload
+          PY
+
+          ping_status="$(curl -sS -o /dev/null -w '%{http_code}' "${base}/ping")"
+          if [ "$ping_status" != "200" ]; then
+            echo "GET /ping returned HTTP $ping_status" >&2
+            exit 1
+          fi
+
+          headers="${WORKDIR}/generate-204.headers"
+          status="$(curl -sS -o /dev/null -D "$headers" -w '%{http_code}' \
+            -H 'X-Iroh-Challenge: ts_ci_probe' \
+            "${base}/generate_204")"
+          if [ "$status" != "204" ]; then
+            echo "GET /generate_204 returned HTTP $status" >&2
+            exit 1
+          fi
+          if ! tr -d '\r' < "$headers" | grep -iqE '^x-iroh-response:[[:space:]]*response ts_ci_probe$'; then
+            echo "missing or invalid X-Iroh-Response header" >&2
+            cat "$headers" >&2
+            exit 1
+          fi
+
+          key_mode="$(docker exec "$CONTAINER" stat -c '%a' /data/relay-qad-key.pem)"
+          key_owner="$(docker exec "$CONTAINER" stat -c '%u:%g' /data/relay-qad-key.pem)"
+          if [ "$key_mode" != "600" ] || [ "$key_owner" != "10001:10001" ]; then
+            echo "unexpected /data/relay-qad-key.pem mode/owner: $key_mode $key_owner" >&2
+            exit 1
+          fi
+
+          register_status="$(curl -sS -o "${WORKDIR}/register.json" -w '%{http_code}' \
+            -X POST "${base}/api/v1/auth/register" \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"ci_persist_user","password":"CiPassword!123"}')"
+          if [ "$register_status" != "201" ]; then
+            echo "registration failed with HTTP $register_status" >&2
+            cat "${WORKDIR}/register.json" >&2
+            exit 1
+          fi
+          python3 - "${WORKDIR}/register.json" <<'PY'
+          import json, sys
+          payload = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert payload["token"].startswith("nnds_"), payload
+          assert "expires_at" in payload and "user" in payload, payload
+          PY
+
+          docker stop -t 20 "$CONTAINER" >/dev/null
+          exit_code="$(docker inspect --format '{{.State.ExitCode}}' "$CONTAINER")"
+          if [ "$exit_code" != "0" ]; then
+            echo "expected graceful SIGTERM exit code 0, got $exit_code" >&2
+            exit 1
+          fi
+
+          docker rm "$CONTAINER" >/dev/null
+          docker run -d --name "$CONTAINER" \
+            -v "${VOLUME}:/data" \
+            -p 127.0.0.1::21116 \
+            -e NNDESK_SERVER_REGISTRATION_MODE=closed \
+            "$IMAGE" >/dev/null
+          host_port="$(docker port "$CONTAINER" 21116/tcp | head -n1 | sed 's/.*://')"
+          base="http://127.0.0.1:${host_port}"
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS "${base}/api/v1/health" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "recreated container did not become ready" >&2
+            exit 1
+          fi
+          curl -fsS "${base}/api/v1/health" > "${WORKDIR}/health-after.json"
+          python3 - "${WORKDIR}/health-after.json" <<'PY'
+          import json, sys
+          payload = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert payload.get("status") == "ok", payload
+          assert payload.get("registration_mode") == "closed", payload
+          PY
+
+          login_status="$(curl -sS -o "${WORKDIR}/login.json" -w '%{http_code}' \
+            -X POST "${base}/api/v1/auth/login" \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"ci_persist_user","password":"CiPassword!123"}')"
+          if [ "$login_status" != "200" ]; then
+            echo "login after container recreation failed with HTTP $login_status" >&2
+            cat "${WORKDIR}/login.json" >&2
+            exit 1
+          fi
+          python3 - "${WORKDIR}/login.json" <<'PY'
+          import json, sys
+          payload = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert payload["token"].startswith("nnds_"), payload
+          assert payload["user"]["username"] == "ci_persist_user", payload
+          PY

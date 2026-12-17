@@ -76,13 +76,15 @@ def collect_sections(subjects: list[str]) -> dict[str, list[str]]:
 
 
 def render_download_section(tag: str) -> list[str]:
-    """生成对应版本标签的三平台单二进制产物与校验清单。"""
+    """生成对应版本标签的多平台单二进制产物、Docker 多架构镜像与校验清单。"""
     return [
         "### 下载与校验",
         "",
         f"- **Linux x64**：`nndesk-server-{tag}-linux-x86_64.tar.gz`",
+        f"- **Linux ARM64**：`nndesk-server-{tag}-linux-aarch64.tar.gz`",
         f"- **macOS Apple Silicon**：`nndesk-server-{tag}-macos-aarch64.tar.gz`",
         f"- **Windows x64**：`nndesk-server-{tag}-windows-x86_64.zip`",
+        f"- **Docker 多架构镜像（`linux/amd64`、`linux/arm64`）**：`docker pull ghcr.io/kongweiguang/nndesk-server:{tag}`",
         "- **校验清单**：`SHA256SUMS.txt`",
     ]
 

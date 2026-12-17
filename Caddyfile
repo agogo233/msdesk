@@ -1,0 +1,17 @@
+# @author kongweiguang
+
+http://{$NNDESK_DOMAIN} {
+    # Iroh 1.5 的 captive portal 探测禁用重定向并校验 HTTP 204 与 X-Iroh-Response，
+    # 必须直通上游 nndesk-server 同源网关，不可由 Caddy 308 重定向或静态 respond 204 拦截。
+    handle /generate_204 {
+        reverse_proxy nndesk-server:21116
+    }
+
+    handle {
+        redir https://{$NNDESK_DOMAIN}{uri} 308
+    }
+}
+
+https://{$NNDESK_DOMAIN} {
+    reverse_proxy nndesk-server:21116
+}
