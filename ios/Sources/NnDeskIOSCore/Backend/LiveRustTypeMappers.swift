@@ -191,6 +191,15 @@ enum LiveRustTypeMappers {
         }
     }
 
+    /// 反向保留内核确认的获胜模式，避免快照回写时再次按位数推断。
+    static func toAuthKind(_ k: MobileAuthKind) -> ConnectionAuthKind {
+        switch k {
+        case .temporaryPin: .temporaryPin
+        case .unattendedPassword: .unattendedPassword
+        case .trustedPeer: .trustedPeer
+        }
+    }
+
     static func toAppPreferences(_ s: MobileSettings, reduceMotion: Bool) -> AppPreferences {
         let theme: NnDeskThemeMode = switch s.themeMode {
         case .light: .light
@@ -244,6 +253,7 @@ enum LiveRustTypeMappers {
         )
     }
 
+    /// 保留显式鉴权模式与协商标志，避免 FFI 边界再次按凭据位数推断。
     static func fromConnectRequest(_ r: SessionConnectRequest) -> MobileConnectRequest {
         MobileConnectRequest(
             ticketOrEndpoint: r.ticketOrEndpoint,
@@ -256,7 +266,8 @@ enum LiveRustTypeMappers {
             qualityPreset: fromQualityPreset(r.qualityPreset),
             targetFps: r.targetFps,
             audioEnabled: r.audioEnabled,
-            maxScreenFps: r.maxScreenFps
+            maxScreenFps: r.maxScreenFps,
+            allowUnattendedFallback: r.allowUnattendedFallback
         )
     }
 
@@ -272,6 +283,7 @@ enum LiveRustTypeMappers {
         )
     }
 
+    /// 将内核确认的获胜鉴权方法一并映射，供 Store 写回重连请求。
     static func toSessionSnapshot(_ s: MobileSessionSnapshot) -> SessionSnapshot {
         let phase: SessionPhaseKind = switch s.phase {
         case .idle: .idle
@@ -370,7 +382,8 @@ enum LiveRustTypeMappers {
             remoteFontZoomSteps: s.remoteFontZoomSteps,
             videoRecoveryStage: s.videoRecoveryStage,
             activeDecoderName: s.activeDecoderName,
-            videoStallWarning: s.videoStallWarning
+            videoStallWarning: s.videoStallWarning,
+            authKind: toAuthKind(s.authKind)
         )
     }
 

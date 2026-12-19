@@ -3,6 +3,7 @@ package com.nndesk.mobile.bridge
 
 import android.net.Uri
 import android.view.Surface
+import com.nndesk.mobile.core.MobileAuthKind
 import com.nndesk.mobile.theme.NnDeskThemeMode
 import kotlinx.coroutines.flow.StateFlow
 
@@ -353,6 +354,8 @@ data class ConnectSessionParams(
     val displayNameHint: String? = null,
     val initialMode: SessionInteractionMode? = null,
     val initialLaunchApp: RemoteAppItemUi? = null,
+    /** 已确认或用户显式选择的鉴权模式；null 表示允许按凭据格式智能推断。 */
+    val authKind: MobileAuthKind? = null,
 )
 
 /**

@@ -446,6 +446,7 @@ fn trigger_network_reconnect_cancels_previous_pump_token_under_concurrent_reentr
         target_fps: 60,
         audio_enabled: true,
         max_screen_fps: 60,
+        allow_unattended_fallback: false,
     };
 
     block_on_current_thread(async {

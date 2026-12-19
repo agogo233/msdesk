@@ -227,4 +227,18 @@ final class GeometryInputAndValidatorsTests: XCTestCase {
         XCTAssertFalse(conflictCheck.isValid)
         XCTAssertEqual(conflictCheck.suggestedLocalPort, 5174)
     }
+
+    /// 验证分享票据自带的 PIN 即使经历归一化也不允许回退到无人值守密码。
+    @MainActor
+    func testShareTicketPinDisablesUnattendedFallback() throws {
+        let store = ConsoleStore(backend: nil)
+        let rawShare = "【nnDesk 远程协助】连接票据：nnd1:eyJhbGciOiJFZERTQSJ9abcdef 验证码：847 291"
+        XCTAssertTrue(store.applyPastedAssistText(rawShare))
+
+        let request = try XCTUnwrap(store.buildAssistConnectRequest(maxScreenFps: 60))
+
+        XCTAssertEqual(request.authKind, .temporaryPin)
+        XCTAssertEqual(request.credential, "847291")
+        XCTAssertFalse(request.allowUnattendedFallback)
+    }
 }

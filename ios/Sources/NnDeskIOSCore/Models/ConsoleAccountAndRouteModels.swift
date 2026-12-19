@@ -253,15 +253,17 @@ public struct ToolLaunchTarget: Equatable, Hashable, Sendable {
         return "\(handleKey)::\(endpointKey)"
     }
 
-    /// 从设备卡片构造工具连接目标（统一经 `ConnectionAuthKind.resolve` 清洗凭据并识别 PIN/固定密码/受信任节点）。
+    /// 从设备卡片构造工具目标；显式已确认模式优先，其余凭据仍统一清洗并识别 PIN/固定密码/受信任节点。
     public static func fromDevice(
         _ device: DeviceItem,
         activeSessionHandle: Int64? = nil,
-        credential: String = ""
+        credential: String = "",
+        authKind: ConnectionAuthKind? = nil
     ) -> ToolLaunchTarget {
         let resolvedAuth = ConnectionAuthKind.resolve(
             sameAccountTrusted: device.sameAccountTrusted,
-            rawCredential: credential
+            rawCredential: credential,
+            explicitKind: authKind
         )
         return ToolLaunchTarget(
             activeSessionHandle: activeSessionHandle,

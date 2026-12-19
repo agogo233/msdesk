@@ -61,7 +61,11 @@ class RustSessionTerminalReconnectTest {
         val detachedHandles = CopyOnWriteArrayList<Long>()
         val fgStates = CopyOnWriteArrayList<Boolean>()
 
-        val request = sampleConnectRequest()
+        val request = sampleConnectRequest().copy(
+            authKind = MobileAuthKind.TEMPORARY_PIN,
+            credential = "123456",
+            allowUnattendedFallback = true,
+        )
         val adapter = RustSessionControllerAdapter(
             runtime = null,
             connectRequest = request,
@@ -74,7 +78,10 @@ class RustSessionTerminalReconnectTest {
             connectSessionFn = { req, listener ->
                 connectRequests += req
                 listeners += listener
-                FakeCoreSession(handle = 100L + sessions.size + 1).also { sessions += it }
+                FakeCoreSession(
+                    handle = 100L + sessions.size + 1,
+                    authKind = MobileAuthKind.UNATTENDED_PASSWORD,
+                ).also { sessions += it }
             },
             attachVideoSurfaceFn = { _, _, _, _ -> 1L },
             detachVideoSurfaceFn = { handle, _ -> detachedHandles += handle },
@@ -93,7 +100,9 @@ class RustSessionTerminalReconnectTest {
             assertEquals(101L, adapter.activeNativeHandleOrNull())
 
             // 1. 推送 FAILED 终态快照 -> 立即销毁死句柄，activeNativeHandle 归零，前台服务下线
-            firstListener.onSessionSnapshotChanged(sampleSnapshot(MobileSessionPhase.FAILED))
+            firstListener.onSessionSnapshotChanged(
+                sampleSnapshot(MobileSessionPhase.FAILED).copy(authKind = MobileAuthKind.UNATTENDED_PASSWORD),
+            )
             waitUntil { firstSession.closedCount.get() == 1 && firstSession.disconnectReasons.contains("terminal_failed") }
             assertEquals(SessionLifecyclePhase.FAILED, adapter.state.value.phase)
             assertNull(adapter.activeNativeHandleOrNull())
@@ -105,7 +114,13 @@ class RustSessionTerminalReconnectTest {
             waitUntil { sessions.size == 2 && adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
             assertEquals("死句柄绝不可被空调 reconnect()", 0, firstSession.reconnectCalls.get())
             assertEquals(2, connectRequests.size)
-            assertEquals(request, connectRequests[1])
+            assertEquals(
+                request.copy(
+                    authKind = MobileAuthKind.UNATTENDED_PASSWORD,
+                    allowUnattendedFallback = false,
+                ),
+                connectRequests[1],
+            )
             assertEquals(102L, adapter.activeNativeHandleOrNull())
 
             // 3. 旧代次监听器的迟到 FAILED 回调必须被 connectGeneration 守卫丢弃
@@ -465,6 +480,7 @@ class RustSessionTerminalReconnectTest {
         ),
         adjustmentReasons = emptyList(),
         lastError = null,
+        authKind = MobileAuthKind.TRUSTED_PEER,
     )
 
     private object NoOpHardware : AudioHardware {
@@ -472,7 +488,10 @@ class RustSessionTerminalReconnectTest {
         override fun openRecord(sampleRate: Int, framesPer10ms: Int): CaptureSource? = null
     }
 
-    private inner class FakeCoreSession(private val handle: Long) : MobileRemoteSessionInterface, AutoCloseable {
+    private inner class FakeCoreSession(
+        private val handle: Long,
+        private val authKind: MobileAuthKind = MobileAuthKind.TRUSTED_PEER,
+    ) : MobileRemoteSessionInterface, AutoCloseable {
         val reconnectCalls = AtomicInteger(0)
         val elevationCalls = AtomicInteger(0)
         val closedCount = AtomicInteger(0)
@@ -490,11 +509,12 @@ class RustSessionTerminalReconnectTest {
 
         override fun nativeHandle(): Long = handle
         override fun sessionMediaHandle(): ULong = handle.toULong()
-        override fun snapshot(): MobileSessionSnapshot = sampleSnapshot(MobileSessionPhase.STREAMING)
+        override fun snapshot(): MobileSessionSnapshot =
+            sampleSnapshot(MobileSessionPhase.STREAMING).copy(authKind = authKind)
         override suspend fun reconnect(): MobileSessionSnapshot {
             reconnectCalls.incrementAndGet()
             if (failReconnect) throw IllegalStateException("cancelled")
-            return sampleSnapshot(MobileSessionPhase.STREAMING)
+            return sampleSnapshot(MobileSessionPhase.STREAMING).copy(authKind = authKind)
         }
         override suspend fun disconnect(reason: String) { disconnectReasons += reason }
         override fun close() { closedCount.incrementAndGet() }

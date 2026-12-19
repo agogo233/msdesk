@@ -5443,6 +5443,10 @@ public struct MobileConnectRequest: Equatable, Hashable {
      * 本机屏幕最高支持的刷新率（供握手 `CodecCapabilities.max_fps` 如实上报）。
      */
     public var maxScreenFps: Int32
+    /**
+     * 仅当 6 位数字凭据由平台推断而非显式指定时允许挑战探测与单次密码回退。
+     */
+    public var allowUnattendedFallback: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -5479,7 +5483,10 @@ public struct MobileConnectRequest: Equatable, Hashable {
          */audioEnabled: Bool, 
         /**
          * 本机屏幕最高支持的刷新率（供握手 `CodecCapabilities.max_fps` 如实上报）。
-         */maxScreenFps: Int32) {
+         */maxScreenFps: Int32,
+        /**
+         * 仅当 6 位数字凭据由平台推断而非显式指定时允许挑战探测与单次密码回退。
+         */allowUnattendedFallback: Bool = false) {
         self.ticketOrEndpoint = ticketOrEndpoint
         self.deviceId = deviceId
         self.directAddrs = directAddrs
@@ -5491,6 +5498,7 @@ public struct MobileConnectRequest: Equatable, Hashable {
         self.targetFps = targetFps
         self.audioEnabled = audioEnabled
         self.maxScreenFps = maxScreenFps
+        self.allowUnattendedFallback = allowUnattendedFallback
     }
 
     
@@ -5519,7 +5527,8 @@ public struct FfiConverterTypeMobileConnectRequest: FfiConverterRustBuffer {
                 qualityPreset: FfiConverterTypeMobileQualityPreset.read(from: &buf), 
                 targetFps: FfiConverterInt32.read(from: &buf), 
                 audioEnabled: FfiConverterBool.read(from: &buf), 
-                maxScreenFps: FfiConverterInt32.read(from: &buf)
+                maxScreenFps: FfiConverterInt32.read(from: &buf),
+                allowUnattendedFallback: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -5535,6 +5544,7 @@ public struct FfiConverterTypeMobileConnectRequest: FfiConverterRustBuffer {
         FfiConverterInt32.write(value.targetFps, into: &buf)
         FfiConverterBool.write(value.audioEnabled, into: &buf)
         FfiConverterInt32.write(value.maxScreenFps, into: &buf)
+        FfiConverterBool.write(value.allowUnattendedFallback, into: &buf)
     }
 }
 
@@ -7198,6 +7208,10 @@ public struct MobileSessionSnapshot: Equatable, Hashable {
      * 持续无画面时暴露给 UI 的可操作恢复告警文案（正常出帧时为 `None`）。
      */
     public var videoStallWarning: String?
+    /**
+     * 当前活跃会话实际认证成功的方法，供平台保存重连请求时防止重新错误推断。
+     */
+    public var authKind: MobileAuthKind
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -7225,7 +7239,10 @@ public struct MobileSessionSnapshot: Equatable, Hashable {
          */activeDecoderName: String? = nil, 
         /**
          * 持续无画面时暴露给 UI 的可操作恢复告警文案（正常出帧时为 `None`）。
-         */videoStallWarning: String? = nil) {
+         */videoStallWarning: String? = nil,
+        /**
+         * 当前活跃会话实际认证成功的方法，供平台保存重连请求时防止重新错误推断。
+         */authKind: MobileAuthKind) {
         self.sessionId = sessionId
         self.phase = phase
         self.reconnectAttempt = reconnectAttempt
@@ -7260,6 +7277,7 @@ public struct MobileSessionSnapshot: Equatable, Hashable {
         self.videoRecoveryStage = videoRecoveryStage
         self.activeDecoderName = activeDecoderName
         self.videoStallWarning = videoStallWarning
+        self.authKind = authKind
     }
 
     
@@ -7311,7 +7329,8 @@ public struct FfiConverterTypeMobileSessionSnapshot: FfiConverterRustBuffer {
                 remoteFontZoomSteps: FfiConverterInt32.read(from: &buf), 
                 videoRecoveryStage: FfiConverterInt32.read(from: &buf), 
                 activeDecoderName: FfiConverterOptionString.read(from: &buf), 
-                videoStallWarning: FfiConverterOptionString.read(from: &buf)
+                videoStallWarning: FfiConverterOptionString.read(from: &buf),
+                authKind: FfiConverterTypeMobileAuthKind.read(from: &buf)
         )
     }
 
@@ -7350,6 +7369,7 @@ public struct FfiConverterTypeMobileSessionSnapshot: FfiConverterRustBuffer {
         FfiConverterInt32.write(value.videoRecoveryStage, into: &buf)
         FfiConverterOptionString.write(value.activeDecoderName, into: &buf)
         FfiConverterOptionString.write(value.videoStallWarning, into: &buf)
+        FfiConverterTypeMobileAuthKind.write(value.authKind, into: &buf)
     }
 }
 

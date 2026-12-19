@@ -119,24 +119,35 @@ public enum ConnectionAuthKind: String, Codable, Sendable {
 
     /// 统一清洗用户输入凭据并判定鉴权类型：
     /// - 同账号受信任电脑直接走 `.trustedPeer` 免密直连；
-    /// - 非同账号场景下剔除空白与 `-`，若还原后恰为 6 位纯数字（如 `"847 291"` -> `"847291"`）则识别为 `.temporaryPin`；
-    /// - 其余非空凭据识别为 `.unattendedPassword`（保留密码内部合法连字符，仅去除首尾空白）。
+    /// - 显式保存的模式优先，防止 6 位无人值守密码被重新推断成 PIN；
+    /// - 仅推断出的 6 位数字凭据允许挑战协商与单次回退，明确 PIN-only 不允许。
     public static func resolve(
         sameAccountTrusted: Bool,
-        rawCredential: String
-    ) -> (kind: ConnectionAuthKind, normalizedCredential: String) {
+        rawCredential: String,
+        explicitKind: ConnectionAuthKind? = nil
+    ) -> (kind: ConnectionAuthKind, normalizedCredential: String, allowUnattendedFallback: Bool) {
         if sameAccountTrusted {
-            return (.trustedPeer, "")
+            return (.trustedPeer, "", false)
         }
         let trimmed = rawCredential.trimmingCharacters(in: .whitespacesAndNewlines)
         let compactPin = trimmed.filter { !$0.isWhitespace && $0 != "-" }
+        if let explicitKind {
+            switch explicitKind {
+            case .temporaryPin:
+                return (.temporaryPin, compactPin, false)
+            case .unattendedPassword:
+                return (.unattendedPassword, trimmed, false)
+            case .trustedPeer:
+                return (.trustedPeer, "", false)
+            }
+        }
         if compactPin.count == 6 && compactPin.allSatisfy(\.isNumber) {
-            return (.temporaryPin, compactPin)
+            return (.temporaryPin, compactPin, true)
         }
         if !trimmed.isEmpty {
-            return (.unattendedPassword, trimmed)
+            return (.unattendedPassword, trimmed, false)
         }
-        return (.temporaryPin, "")
+        return (.temporaryPin, "", false)
     }
 }
 

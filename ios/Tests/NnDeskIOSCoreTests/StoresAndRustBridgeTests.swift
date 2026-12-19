@@ -308,6 +308,28 @@ final class StoresAndRustBridgeTests: XCTestCase {
         XCTAssertEqual(fixedPwd.kind, .unattendedPassword)
         XCTAssertEqual(fixedPwd.normalizedCredential, "My-Fixed#2026")
 
+        let inferredSixDigit = ConnectionAuthKind.resolve(sameAccountTrusted: false, rawCredential: "123456")
+        XCTAssertEqual(inferredSixDigit.kind, .temporaryPin)
+        XCTAssertTrue(inferredSixDigit.allowUnattendedFallback)
+        let savedSixDigit = ConnectionAuthKind.resolve(
+            sameAccountTrusted: false,
+            rawCredential: "123456",
+            explicitKind: .unattendedPassword
+        )
+        XCTAssertEqual(savedSixDigit.kind, .unattendedPassword)
+        XCTAssertEqual(savedSixDigit.normalizedCredential, "123456")
+        XCTAssertFalse(savedSixDigit.allowUnattendedFallback)
+        let mappedRequest = LiveRustTypeMappers.fromConnectRequest(
+            SessionConnectRequest(
+                ticketOrEndpoint: "ep-six-digit",
+                authKind: savedSixDigit.kind,
+                credential: savedSixDigit.normalizedCredential,
+                allowUnattendedFallback: savedSixDigit.allowUnattendedFallback
+            )
+        )
+        XCTAssertEqual(mappedRequest.authKind, .unattendedPassword)
+        XCTAssertFalse(mappedRequest.allowUnattendedFallback)
+
         let untrustedDev = DeviceItem(
             deviceId: "dev-guest-1",
             name: "设计工作站",

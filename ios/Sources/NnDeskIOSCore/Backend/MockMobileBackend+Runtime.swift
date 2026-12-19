@@ -390,7 +390,8 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
             qualityPreset: request.qualityPreset,
             targetFps: request.targetFps,
             displays: [RemoteDisplayItem(id: 0, name: "显示屏 1", width: 1920, height: 1080)],
-            telemetry: SessionTelemetrySnapshot(pathKind: .directLan, rttMs: 9, fps: 60, codecName: "HEVC", hwAccelerated: true)
+            telemetry: SessionTelemetrySnapshot(pathKind: .directLan, rttMs: 9, fps: 60, codecName: "HEVC", hwAccelerated: true),
+            authKind: request.authKind
         )
         let client = MockRemoteSessionClient(initialSnapshot: snap, callbacks: callbacks)
         lock.withLock { lastSessionClient = client }

@@ -65,6 +65,7 @@ import com.nndesk.mobile.bridge.ConnectSessionParams
 import com.nndesk.mobile.bridge.ConsoleBridge
 import com.nndesk.mobile.bridge.DiscoverySourceUi
 import com.nndesk.mobile.bridge.DeviceAppsSectionUi
+import com.nndesk.mobile.bridge.resolveAssistAuthKind
 import com.nndesk.mobile.theme.NnDeskTheme
 import com.nndesk.mobile.ui.components.NnDeskBrandMark
 import com.nndesk.mobile.ui.components.StableTopBanner
@@ -85,7 +86,8 @@ enum class ConsoleTab(
 /**
  * 竖屏底部三栏主控台与独立设备详情页编排宿主：
  * 1. 设备列表点击任意电脑平滑切入全屏 [DeviceDetailScreen]，保留 `rememberSaveable` 使从文件传输/终端/端口映射返回后原地停留在该设备详情页；
- * 2. 在「设备列表页」与「远程协助页」前台可见时按需启用 mDNS 局域网扫描，切入详情页或退后台立即释放组播锁。
+ * 2. 在「设备列表页」与「远程协助页」前台可见时按需启用 mDNS 局域网扫描，切入详情页或退后台立即释放组播锁；
+ * 3. 远程协助区分票据自动填充与手工 PIN 编辑，避免手工密码继承票据的 PIN-only 约束。
  */
 @Composable
 fun ConsoleRootScreen(
@@ -106,6 +108,8 @@ fun ConsoleRootScreen(
     var selectedDetailDeviceId by rememberSaveable { mutableStateOf<String?>(null) }
     var assistTargetDraft by rememberSaveable { mutableStateOf("") }
     var assistPinDraft by rememberSaveable { mutableStateOf("") }
+    var assistTicketPin by rememberSaveable { mutableStateOf("") }
+    var assistPinEditedManually by rememberSaveable { mutableStateOf(false) }
     var assistHintNameDraft by rememberSaveable { mutableStateOf<String?>(null) }
     // 当前账号内存凭据缓存（设备和规范化端点共同索引），避免同会话反复弹窗且不落盘明文密码。
     val cachedDeviceCredentials by bridge.deviceCredentials.credentials.collectAsStateWithLifecycle()
@@ -246,15 +250,32 @@ fun ConsoleRootScreen(
                                     state = state,
                                     bridge = bridge,
                                     targetText = assistTargetDraft,
-                                    onTargetTextChange = { assistTargetDraft = it },
+                                    onTargetTextChange = {
+                                        assistTargetDraft = it
+                                        assistTicketPin = ""
+                                    },
                                     pinText = assistPinDraft,
                                     onPinTextChange = { assistPinDraft = it },
+                                    onTicketPinChange = {
+                                        assistTicketPin = it
+                                        assistPinEditedManually = false
+                                    },
+                                    onManualPinTextChange = {
+                                        assistPinEditedManually = true
+                                        assistTicketPin = ""
+                                    },
                                     parsedHintName = assistHintNameDraft,
                                     onParsedHintNameChange = { assistHintNameDraft = it },
                                     onConnectTarget = { target, pin, hintName ->
                                         val cleanedPin = pin.trim()
+                                        val parsed = bridge.parseAssistInput(target)
+                                        val explicitAuthKind = resolveAssistAuthKind(
+                                            credential = cleanedPin,
+                                            parsedTicketPin = parsed.pin,
+                                            manuallyEdited = assistPinEditedManually,
+                                            autoFilledTicketPin = assistTicketPin,
+                                        )
                                         if (cleanedPin.isNotEmpty()) {
-                                            val parsed = bridge.parseAssistInput(target)
                                             val epKey = (parsed.endpointId ?: target).trim().lowercase()
                                             val peer = (state.devices + state.lanPeers).firstOrNull {
                                                 epKey.isNotEmpty() && it.endpointId.equals(epKey, ignoreCase = true)
@@ -268,6 +289,7 @@ fun ConsoleRootScreen(
                                                 targetTicketOrEndpoint = target,
                                                 pinOrPassword = pin,
                                                 displayNameHint = hintName,
+                                                authKind = explicitAuthKind,
                                             ),
                                         )
                                     },

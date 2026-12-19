@@ -66,9 +66,11 @@ internal object RustCoreMappers {
         }
 
     /**
-     * 根据用户输入凭据推导握手鉴权类型：空凭据走同账号/已配对公钥免密，6 位纯数字走临时 PIN，其余走无人值守密码。
+     * 根据用户输入凭据推导握手鉴权类型；显式保存的模式优先，避免 6 位密码被重新误判为 PIN。
+     * 空凭据走同账号/已配对公钥免密，6 位纯数字默认走临时 PIN，其余走无人值守密码。
      */
-    fun resolveAuthKind(credential: String): MobileAuthKind {
+    fun resolveAuthKind(credential: String, savedKind: MobileAuthKind? = null): MobileAuthKind {
+        savedKind?.let { return it }
         val trimmed = credential.trim()
         return when {
             trimmed.isEmpty() -> MobileAuthKind.TRUSTED_PEER

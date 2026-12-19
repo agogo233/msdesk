@@ -31,6 +31,18 @@ class RustCoreMappersTest {
     }
 
     @Test
+    fun `preserves explicit auth kind for six digit credentials`() {
+        assertEquals(
+            MobileAuthKind.UNATTENDED_PASSWORD,
+            RustCoreMappers.resolveAuthKind("123456", MobileAuthKind.UNATTENDED_PASSWORD),
+        )
+        assertEquals(
+            MobileAuthKind.TEMPORARY_PIN,
+            RustCoreMappers.resolveAuthKind("123456", MobileAuthKind.TEMPORARY_PIN),
+        )
+    }
+
+    @Test
     fun `unwraps clean Chinese reason from MobileException without reason prefix`() {
         val authErr = MobileException.AuthFailed("临时验证码已过期")
         assertEquals("临时验证码已过期", RustCoreMappers.readableError(authErr))

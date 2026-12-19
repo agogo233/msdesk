@@ -284,7 +284,8 @@ public final class ConsoleStore {
         guard let backend else { return false }
         let resolvedAuth = ConnectionAuthKind.resolve(
             sameAccountTrusted: device.sameAccountTrusted,
-            rawCredential: credential
+            rawCredential: credential,
+            explicitKind: deviceAuthorization.authKind(for: device)
         )
         let req = SessionConnectRequest(
             ticketOrEndpoint: device.endpointId,
@@ -298,12 +299,14 @@ public final class ConsoleStore {
             initialInteractionMode: .mousePointer,
             qualityPreset: .smooth,
             targetFps: 30,
-            audioEnabled: false
+            audioEnabled: false,
+            allowUnattendedFallback: resolvedAuth.allowUnattendedFallback
         )
         var tempSession: (any RemoteSessionClientProtocol)?
         do {
             let opened = try await backend.connectSession(request: req, callbacks: RemoteSessionCallbacks())
             tempSession = opened
+            deviceAuthorization.confirm(opened.snapshot().authKind, submitted: credential, for: device)
             try await opened.sendPowerAction(action)
             try? await opened.disconnect(reason: "power_action_done")
             tempSession = nil
@@ -343,7 +346,8 @@ public final class ConsoleStore {
         let target = ToolLaunchTarget.fromDevice(
             device,
             activeSessionHandle: activeSessionHandle,
-            credential: credential
+            credential: credential,
+            authKind: deviceAuthorization.authKind(for: device)
         )
         do {
             let apps = try await backend.listRemoteAppsV2(target: target)
@@ -395,7 +399,8 @@ public final class ConsoleStore {
         let target = ToolLaunchTarget.fromDevice(
             device,
             activeSessionHandle: activeSessionHandle,
-            credential: credential
+            credential: credential,
+            authKind: deviceAuthorization.authKind(for: device)
         )
         do {
             try await backend.launchRemoteApp(target: target, app: app)

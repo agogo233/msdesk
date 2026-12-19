@@ -9183,6 +9183,11 @@ data class MobileConnectRequest (
      * 本机屏幕最高支持的刷新率（供握手 `CodecCapabilities.max_fps` 如实上报）。
      */
     var `maxScreenFps`: kotlin.Int
+    ,
+    /**
+     * 仅当 6 位数字凭据由平台推断而非显式指定时允许挑战探测与单次密码回退。
+     */
+    var `allowUnattendedFallback`: kotlin.Boolean = false
     
 ){
     
@@ -9210,6 +9215,7 @@ public object FfiConverterTypeMobileConnectRequest: FfiConverterRustBuffer<Mobil
             FfiConverterInt.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterInt.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -9224,7 +9230,8 @@ public object FfiConverterTypeMobileConnectRequest: FfiConverterRustBuffer<Mobil
             FfiConverterTypeMobileQualityPreset.allocationSize(value.`qualityPreset`) +
             FfiConverterInt.allocationSize(value.`targetFps`) +
             FfiConverterBoolean.allocationSize(value.`audioEnabled`) +
-            FfiConverterInt.allocationSize(value.`maxScreenFps`)
+            FfiConverterInt.allocationSize(value.`maxScreenFps`) +
+            FfiConverterBoolean.allocationSize(value.`allowUnattendedFallback`)
     )
 
     override fun write(value: MobileConnectRequest, buf: ByteBuffer) {
@@ -9239,6 +9246,7 @@ public object FfiConverterTypeMobileConnectRequest: FfiConverterRustBuffer<Mobil
             FfiConverterInt.write(value.`targetFps`, buf)
             FfiConverterBoolean.write(value.`audioEnabled`, buf)
             FfiConverterInt.write(value.`maxScreenFps`, buf)
+            FfiConverterBoolean.write(value.`allowUnattendedFallback`, buf)
     }
 }
 
@@ -10666,6 +10674,11 @@ data class MobileSessionSnapshot (
      * 持续无画面时暴露给 UI 的可操作恢复告警文案（正常出帧时为 `None`）。
      */
     var `videoStallWarning`: kotlin.String? = null 
+    ,
+    /**
+     * 当前活跃会话实际认证成功的方法，供平台保存重连请求时防止重新错误推断。
+     */
+    var `authKind`: MobileAuthKind
     
 ){
     
@@ -10716,6 +10729,7 @@ public object FfiConverterTypeMobileSessionSnapshot: FfiConverterRustBuffer<Mobi
             FfiConverterInt.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterTypeMobileAuthKind.read(buf),
         )
     }
 
@@ -10753,7 +10767,8 @@ public object FfiConverterTypeMobileSessionSnapshot: FfiConverterRustBuffer<Mobi
             FfiConverterInt.allocationSize(value.`remoteFontZoomSteps`) +
             FfiConverterInt.allocationSize(value.`videoRecoveryStage`) +
             FfiConverterOptionalString.allocationSize(value.`activeDecoderName`) +
-            FfiConverterOptionalString.allocationSize(value.`videoStallWarning`)
+            FfiConverterOptionalString.allocationSize(value.`videoStallWarning`) +
+            FfiConverterTypeMobileAuthKind.allocationSize(value.`authKind`)
     )
 
     override fun write(value: MobileSessionSnapshot, buf: ByteBuffer) {
@@ -10791,6 +10806,7 @@ public object FfiConverterTypeMobileSessionSnapshot: FfiConverterRustBuffer<Mobi
             FfiConverterInt.write(value.`videoRecoveryStage`, buf)
             FfiConverterOptionalString.write(value.`activeDecoderName`, buf)
             FfiConverterOptionalString.write(value.`videoStallWarning`, buf)
+            FfiConverterTypeMobileAuthKind.write(value.`authKind`, buf)
     }
 }
 

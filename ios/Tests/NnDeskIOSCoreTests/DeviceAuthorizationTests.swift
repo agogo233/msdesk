@@ -49,6 +49,18 @@ final class DeviceAuthorizationTests: XCTestCase {
         XCTAssertNil(cache.credential(for: first, activeSession: false))
     }
 
+    /// 已确认的 6 位密码模式随凭据保留，只有新输入或明确拒绝才清除。
+    func testConfirmedSixDigitPasswordKindSurvivesUntilCredentialChanges() {
+        var cache = DeviceAuthorization()
+        let peer = device("desk", "abc")
+        cache.remember("123456", for: peer, authKind: .unattendedPassword)
+        XCTAssertEqual(cache.authKind(for: peer), .unattendedPassword)
+        cache.confirm(.unattendedPassword, submitted: "123456", for: peer)
+        XCTAssertEqual(cache.authKind(for: peer), .unattendedPassword)
+        cache.remember("654321", for: peer)
+        XCTAssertNil(cache.authKind(for: peer))
+    }
+
     /// 与 Android 一致，匹配会话或同账号授权均不传送缓存中的密码。
     func testTrustedAndActiveSessionsBypassThePrompt() {
         var cache = DeviceAuthorization()

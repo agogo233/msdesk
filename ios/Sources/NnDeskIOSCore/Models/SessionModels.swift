@@ -276,6 +276,8 @@ public struct SessionSnapshot: Equatable, Sendable {
     public var activeDecoderName: String?
     /// 持续零输出时的可操作恢复告警。
     public var videoStallWarning: String?
+    /// 内核实际确认的鉴权方法，用于写回保存的重连请求。
+    public var authKind: ConnectionAuthKind
 
     public init(
         sessionId: String = "",
@@ -311,7 +313,8 @@ public struct SessionSnapshot: Equatable, Sendable {
         remoteFontZoomSteps: Int32 = 0,
         videoRecoveryStage: Int32 = 0,
         activeDecoderName: String? = nil,
-        videoStallWarning: String? = nil
+        videoStallWarning: String? = nil,
+        authKind: ConnectionAuthKind = .trustedPeer
     ) {
         self.sessionId = sessionId
         self.phase = phase
@@ -347,6 +350,7 @@ public struct SessionSnapshot: Equatable, Sendable {
         self.videoRecoveryStage = videoRecoveryStage
         self.activeDecoderName = activeDecoderName
         self.videoStallWarning = videoStallWarning
+        self.authKind = authKind
     }
 
     /// 与 Android `canMutateRemote` 同口径：完整授权且非本地观看模式才允许远端变更。

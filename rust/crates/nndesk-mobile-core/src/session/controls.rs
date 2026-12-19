@@ -30,6 +30,7 @@ use crate::{
     session::{
         MobileRemoteSession, PendingVideoRecovery,
         adaptive::AdaptiveDisplayState,
+        auth::connect_with_auth_strategy,
         lifecycle::{
             HostAudioMuteTracker, NonBlockingInputCmd, SessionUiMirrorState,
             register_session_media_engine, spawn_input_pump,
@@ -146,6 +147,7 @@ impl MobileRemoteSession {
     }
 
     /// 执行完整建链握手、注册媒体句柄并拉起三平面并发泵。
+    /// 推断的 6 位数字凭据先只读挑战方法，普通认证拒绝最多回退一次密码；明确模式不探测。
     pub(crate) async fn connect_new(
         runtime: Arc<MobileCoreRuntime>,
         req: MobileConnectRequest,
@@ -207,7 +209,15 @@ impl MobileRemoteSession {
         )?);
 
         let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(15));
-        let snap = orchestrator.connect(viewer_req.clone(), deadline).await?;
+        let (snap, viewer_req) = connect_with_auth_strategy(
+            runtime.transport_hub.as_ref(),
+            orchestrator.as_ref(),
+            viewer_req,
+            &req.credential,
+            req.allow_unattended_fallback,
+            deadline,
+        )
+        .await?;
         // 远控视频会话建立后立即驱逐同 endpoint 的旧轻量连接，防止后续退出桌面时复用陈旧路径
         runtime.lightweight_pool.evict(&target.endpoint_id).await;
         let media_engine = Arc::new(SessionMediaEngine::new());

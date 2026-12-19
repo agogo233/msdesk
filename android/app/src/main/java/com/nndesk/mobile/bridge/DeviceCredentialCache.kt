@@ -1,6 +1,7 @@
 // @author kongweiguang
 package com.nndesk.mobile.bridge
 
+import com.nndesk.mobile.core.MobileAuthKind
 import com.nndesk.mobile.core.MobileException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -9,26 +10,51 @@ import kotlinx.coroutines.flow.update
 /** 控制器与界面共享内存缓存，让导航离开详情页后的认证错误仍能撤销凭据。 */
 class DeviceCredentialCache {
     private val entries = MutableStateFlow<Map<Pair<String, String>, String>>(emptyMap())
+    private val authKinds = MutableStateFlow<Map<Pair<String, String>, MobileAuthKind>>(emptyMap())
     val credentials = entries.asStateFlow()
 
-    /** 空输入保留菜单主动清除语义，设备标识与端点始终共同参与索引。 */
-    fun remember(device: DeviceCardUi, credential: String) {
+    /** 空输入清除凭据及旧模式；新手工输入不传模式，允许重新智能推断。 */
+    @Synchronized
+    fun remember(device: DeviceCardUi, credential: String, authKind: MobileAuthKind? = null) {
         val key = device.deviceId to device.endpointId.trim().lowercase()
         val value = credential.trim()
         entries.update { if (value.isEmpty()) it - key else it + (key to value) }
+        authKinds.update { current ->
+            if (value.isEmpty() || authKind == null) current - key else current + (key to authKind)
+        }
+    }
+
+    /** 按设备和端点共同读取已确认模式，null 表示本次应重新协商。 */
+    @Synchronized
+    fun authKind(deviceId: String?, endpoint: String): MobileAuthKind? {
+        if (deviceId == null) return null
+        return authKinds.value[deviceId to endpoint.trim().lowercase()]
+    }
+
+    /** 仅在提交值仍未变化时记录获胜模式，迟到的旧会话不能污染新凭据。 */
+    @Synchronized
+    fun confirmed(device: DeviceCardUi, submitted: String, authKind: MobileAuthKind) {
+        val key = device.deviceId to device.endpointId.trim().lowercase()
+        if (entries.value[key] != submitted.trim()) return
+        authKinds.update { it + (key to authKind) }
     }
 
     /** 设备簿和 LAN 发现共同决定有效键，删除或端点替换会回收旧条目。 */
+    @Synchronized
     fun retain(devices: List<DeviceCardUi>) {
         val valid = devices.mapTo(HashSet()) { it.deviceId to it.endpointId.trim().lowercase() }
         entries.update { map -> map.filterKeys(valid::contains) }
+        authKinds.update { map -> map.filterKeys(valid::contains) }
     }
 
-    /** 只移除本次实际提交的凭据，迟到的旧错误不会覆盖用户刚输入的新密码。 */
+    /** 只移除本次实际提交的凭据及模式，迟到的旧错误不会覆盖用户刚输入的新密码。 */
+    @Synchronized
     fun rejected(deviceId: String?, endpoint: String, submitted: String, error: Throwable) {
         if (deviceId == null || submitted.isBlank() || !isDeviceAuthenticationError(error)) return
         val key = deviceId to endpoint.trim().lowercase()
-        entries.update { if (it[key] == submitted.trim()) it - key else it }
+        val matches = entries.value[key] == submitted.trim()
+        entries.update { if (matches) it - key else it }
+        if (matches) authKinds.update { it - key }
     }
 }
 

@@ -55,6 +55,17 @@ impl From<MobileAuthKind> for AuthMethod {
     }
 }
 
+impl From<AuthMethod> for MobileAuthKind {
+    /// 将实际握手获胜方法回传给平台层，避免把已确认密码模式重新推断成 PIN。
+    fn from(value: AuthMethod) -> Self {
+        match value {
+            AuthMethod::TemporaryPin => Self::TemporaryPin,
+            AuthMethod::UnattendedPassword => Self::UnattendedPassword,
+            AuthMethod::TrustedPeerKey => Self::TrustedPeer,
+        }
+    }
+}
+
 /// 将移动端鉴权类型与用户输入凭据规范化为与被控端 `DefaultHostAuthVerifier` 100% 对齐的线缆证明密钥字节：
 /// - `TrustedPeer`：固定返回 `b"trusted-peer"`（严格对齐 `nndesk_application::host::auth` 挑战响应固定上下文）；
 /// - `TemporaryPin`：自动剔除用户粘贴或手输时混入的空格与连字符（如 `"847 291"` / `"847-291"` -> `"847291"`）；
@@ -97,6 +108,9 @@ pub struct MobileConnectRequest {
     pub audio_enabled: bool,
     /// 本机屏幕最高支持的刷新率（供握手 `CodecCapabilities.max_fps` 如实上报）。
     pub max_screen_fps: i32,
+    /// 仅当 6 位数字凭据由平台推断而非显式指定时允许挑战探测与单次密码回退。
+    #[uniffi(default = false)]
+    pub allow_unattended_fallback: bool,
 }
 
 /// 打开远程终端或双向文件传输的目标寻址描述（自动优先复用同节点活跃远控会话连接）。
@@ -371,6 +385,8 @@ pub struct MobileSessionSnapshot {
     /// 持续无画面时暴露给 UI 的可操作恢复告警文案（正常出帧时为 `None`）。
     #[uniffi(default = None)]
     pub video_stall_warning: Option<String>,
+    /// 当前活跃会话实际认证成功的方法，供平台保存重连请求时防止重新错误推断。
+    pub auth_kind: MobileAuthKind,
 }
 
 /// 远端硬件光标位图快照（RGBA8888 字节数组，供 Compose 0ms 绘制）。

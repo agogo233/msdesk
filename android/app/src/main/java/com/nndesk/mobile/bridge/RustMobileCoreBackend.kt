@@ -14,6 +14,7 @@ import com.nndesk.mobile.bridge.RustCoreMappers.toUiParsed
 import com.nndesk.mobile.bridge.RustCoreMappers.toUiRecent
 import com.nndesk.mobile.bridge.RustSystemHelpers.executeOneShotPower
 import com.nndesk.mobile.bridge.RustSystemHelpers.queryScreenMaxRefreshRate
+import com.nndesk.mobile.core.MobileAuthKind
 import com.nndesk.mobile.core.MobileCoreRuntime
 import com.nndesk.mobile.core.MobileMasterKeyProvider
 import com.nndesk.mobile.core.MobileRuntimeConfig
@@ -193,7 +194,10 @@ class RustMobileCoreBackend(
         }
         scope.launch {
             runCatching {
-                executeOneShotPower(runtime, device, command, pinOrPassword)
+                executeOneShotPower(
+                    runtime, device, command, pinOrPassword,
+                    deviceCredentials,
+                )
                 emitBanner("已向「${device.name}」发送电源指令", isError = false)
             }.onFailure {
                 deviceCredentials.rejected(device.deviceId, device.endpointId, pinOrPassword, it)
@@ -297,6 +301,7 @@ class RustMobileCoreBackend(
             matchedCard = savedCard,
             preferences = preferences,
             maxScreenFps = maxHz,
+            savedAuthKind = savedCard?.let { cachedAuthKind(it.deviceId, it.endpointId) },
         )
 
         val controller = RustSessionControllerAdapter(
@@ -316,6 +321,9 @@ class RustMobileCoreBackend(
                     _state.update { it.copy(activeSessionPeerName = null, activeSessionEndpointId = null) }
                     reloadSnapshotFromCore(autoSelectFirstOnline = false)
                 }
+            },
+            onAuthKindConfirmed = { authKind ->
+                savedCard?.let { deviceCredentials.confirmed(it, params.pinOrPassword, authKind) }
             },
         )
         ownershipJob?.cancel()
@@ -340,7 +348,7 @@ class RustMobileCoreBackend(
     ): TerminalController =
         RustTerminalControllerAdapter(
             runtime = runtime,
-            target = createMobileToolTarget(endpointOrTicket, pinOrPassword, activeSession, knownDevices(), deviceId),
+            target = createMobileToolTarget(endpointOrTicket, pinOrPassword, activeSession, knownDevices(), deviceId, cachedAuthKind(deviceId, endpointOrTicket)),
             peerName = peerName,
             onConnectionFailure = { deviceCredentials.rejected(deviceId, endpointOrTicket, pinOrPassword, it) },
             clipboardBridge = clipboardBridge,
@@ -354,7 +362,7 @@ class RustMobileCoreBackend(
     ): FileTransferController =
         RustFileTransferControllerAdapter(
             runtime = runtime,
-            target = createMobileToolTarget(endpointOrTicket, pinOrPassword, activeSession, knownDevices(), deviceId),
+            target = createMobileToolTarget(endpointOrTicket, pinOrPassword, activeSession, knownDevices(), deviceId, cachedAuthKind(deviceId, endpointOrTicket)),
             peerName = peerName,
             onConnectionFailure = { deviceCredentials.rejected(deviceId, endpointOrTicket, pinOrPassword, it) },
             safUriBridge = safUriBridge,
@@ -369,7 +377,7 @@ class RustMobileCoreBackend(
         RustPortForwardControllerAdapter(
             appContext = appContext,
             runtime = runtime,
-            target = createMobileToolTarget(endpointOrTicket, pinOrPassword, activeSession, knownDevices(), deviceId),
+            target = createMobileToolTarget(endpointOrTicket, pinOrPassword, activeSession, knownDevices(), deviceId, cachedAuthKind(deviceId, endpointOrTicket)),
             peerName = peerName,
             onConnectionFailure = { deviceCredentials.rejected(deviceId, endpointOrTicket, pinOrPassword, it) },
             clipboardBridge = clipboardBridge,
@@ -379,7 +387,7 @@ class RustMobileCoreBackend(
     override fun refreshRemoteApps(device: DeviceCardUi, pinOrPassword: String) = refreshDeviceCatalog(
         scope, _state, device,
         fetch = {
-            val target = createMobileToolTarget(device.endpointId, pinOrPassword, activeSession, knownDevices(), device.deviceId)
+            val target = createMobileToolTarget(device.endpointId, pinOrPassword, activeSession, knownDevices(), device.deviceId, cachedAuthKind(device.deviceId, device.endpointId))
             runtime.listRemoteAppsV2(target).map { it.toUiApp() }
         },
         onFailure = { deviceCredentials.rejected(device.deviceId, device.endpointId, pinOrPassword, it) },
@@ -413,6 +421,10 @@ class RustMobileCoreBackend(
             reloadSnapshotFromCore(autoSelectFirstOnline = false)
         }
     }
+
+    /** 统一读取设备+端点作用域的已确认模式，避免各入口分别拼接缓存键。 */
+    private fun cachedAuthKind(deviceId: String?, endpoint: String): MobileAuthKind? =
+        deviceCredentials.authKind(deviceId, endpoint)
 
     private fun knownDevices(): List<DeviceCardUi> = _state.value.devices + _state.value.lanPeers
 

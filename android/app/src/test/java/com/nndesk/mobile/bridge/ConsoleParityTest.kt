@@ -150,10 +150,25 @@ class ConsoleParityTest {
         assertEquals(expectedAddrs, connectReq.directAddrs)
         assertEquals("https://relay.company.internal/", connectReq.relayUrl)
         assertEquals(MobileAuthKind.TEMPORARY_PIN, connectReq.authKind)
+        assertTrue(connectReq.allowUnattendedFallback)
         assertEquals("847291", connectReq.credential)
         assertEquals(MobileInteractionMode.TOUCH_SCROLL, connectReq.initialInteractionMode)
         assertEquals(60, connectReq.targetFps)
         assertEquals(120, connectReq.maxScreenFps)
+
+        val savedPasswordReq = buildMobileConnectRequest(
+            params = ConnectSessionParams(
+                targetTicketOrEndpoint = card.endpointId,
+                pinOrPassword = "123456",
+                deviceId = card.deviceId,
+            ),
+            matchedCard = card,
+            preferences = MobilePreferencesUi(),
+            maxScreenFps = 120,
+            savedAuthKind = MobileAuthKind.UNATTENDED_PASSWORD,
+        )
+        assertEquals(MobileAuthKind.UNATTENDED_PASSWORD, savedPasswordReq.authKind)
+        assertFalse(savedPasswordReq.allowUnattendedFallback)
 
         val toolTarget = createMobileToolTarget(
             endpointOrTicket = card.endpointId,
@@ -168,6 +183,53 @@ class ConsoleParityTest {
         // 空白 relayUrl 归一为 null
         val blankRelayCard = coreItem.copy(relayUrl = "   ").toUiCard(activeEndpointId = null)
         assertNull(blankRelayCard.relayUrl)
+    }
+
+    /** 验证票据 PIN 禁用回退，手工编辑或凭据不匹配后恢复智能协商。 */
+    @Test
+    fun `share ticket pin disables fallback until manually edited`() {
+        val parsed = AssistTicketParser.parse(
+            "【nnDesk 远程协助】连接票据：nnd1:eyJhbGciOiJFZERTQSJ9abcdef 验证码：847 291",
+        )
+        assertEquals("847291", parsed.pin)
+        val normalizedTarget = AssistTicketParser.parse(parsed.targetTicketOrEndpoint)
+        assertEquals("", normalizedTarget.pin)
+        val ticketKind = resolveAssistAuthKind(
+            credential = parsed.pin,
+            parsedTicketPin = normalizedTarget.pin,
+            manuallyEdited = false,
+            autoFilledTicketPin = parsed.pin,
+        )
+        assertEquals(MobileAuthKind.TEMPORARY_PIN, ticketKind)
+        val ticketReq = buildMobileConnectRequest(
+            params = ConnectSessionParams(
+                targetTicketOrEndpoint = parsed.targetTicketOrEndpoint,
+                pinOrPassword = parsed.pin,
+                authKind = ticketKind,
+            ),
+            matchedCard = null,
+            preferences = MobilePreferencesUi(),
+            maxScreenFps = 60,
+        )
+        assertEquals(MobileAuthKind.TEMPORARY_PIN, ticketReq.authKind)
+        assertFalse(ticketReq.allowUnattendedFallback)
+
+        assertNull(
+            resolveAssistAuthKind("123456", normalizedTarget.pin, false, parsed.pin),
+        )
+        val manualKind = resolveAssistAuthKind(parsed.pin, normalizedTarget.pin, true, parsed.pin)
+        assertNull(manualKind)
+        val manualReq = buildMobileConnectRequest(
+            params = ConnectSessionParams(
+                targetTicketOrEndpoint = parsed.targetTicketOrEndpoint,
+                pinOrPassword = parsed.pin,
+                authKind = manualKind,
+            ),
+            matchedCard = null,
+            preferences = MobilePreferencesUi(),
+            maxScreenFps = 60,
+        )
+        assertTrue(manualReq.allowUnattendedFallback)
     }
 
     /**

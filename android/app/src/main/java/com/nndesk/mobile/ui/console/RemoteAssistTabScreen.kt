@@ -51,6 +51,7 @@ import com.nndesk.mobile.ui.components.PrimaryActionButton
 /**
  * Tab 2「远程协助」页：单框智能拆填 `nnd1:` 票据与 6 位 PIN、最近连接胶囊与局域网 mDNS 附近电脑。
  * 严格遵循纯主控端设计，不放置任何虚假“允许控制本手机”卡片。
+ * 手工 PIN 编辑与票据自动填充分开上报，避免把用户新输入的密码误标为票据 PIN。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -63,6 +64,8 @@ fun RemoteAssistTabScreen(
     onTargetTextChange: (String) -> Unit = {},
     pinText: String = "",
     onPinTextChange: (String) -> Unit = {},
+    onTicketPinChange: (String) -> Unit = {},
+    onManualPinTextChange: (String) -> Unit = {},
     parsedHintName: String? = null,
     onParsedHintNameChange: (String?) -> Unit = {},
 ) {
@@ -75,12 +78,14 @@ fun RemoteAssistTabScreen(
     var autoCheckedOnce by rememberSaveable { mutableStateOf(false) }
     var confirmClearRecents by remember { mutableStateOf(false) }
 
+    /** 规范化目标会剥离 PIN，因此自动填充时必须单独保留原始票据 PIN 的来源。 */
     fun applySmartParse(raw: String, fromClipboardButton: Boolean): Boolean {
         val parsed = bridge.parseAssistInput(raw)
         if (parsed.validTarget) {
             onTargetTextChange(parsed.targetTicketOrEndpoint)
             if (parsed.pin.isNotEmpty()) {
                 onPinTextChange(parsed.pin)
+                onTicketPinChange(parsed.pin)
                 parseFeedback = "已自动识别连接票据与 6 位验证码"
             } else if (fromClipboardButton) {
                 parseFeedback = "已识别连接目标，请补充验证码或直接发起连接"
@@ -130,6 +135,7 @@ fun RemoteAssistTabScreen(
                                 }
                                 if (clip.pin.isNotEmpty()) {
                                     onPinTextChange(clip.pin)
+                                    onTicketPinChange(clip.pin)
                                 }
                                 onParsedHintNameChange(clip.deviceHint)
                                 parseFeedback = "已从剪贴板拆填连接口令"
@@ -222,7 +228,10 @@ fun RemoteAssistTabScreen(
                             val candidate = bridge.readClipboardAssistCandidate()
                             if (candidate != null && candidate.validTarget) {
                                 onTargetTextChange(candidate.targetTicketOrEndpoint)
-                                if (candidate.pin.isNotEmpty()) onPinTextChange(candidate.pin)
+                                if (candidate.pin.isNotEmpty()) {
+                                    onPinTextChange(candidate.pin)
+                                    onTicketPinChange(candidate.pin)
+                                }
                                 onParsedHintNameChange(candidate.deviceHint)
                                 parseFeedback = "已识别剪贴板口令并自动填入"
                             }
@@ -232,7 +241,10 @@ fun RemoteAssistTabScreen(
 
             OutlinedTextField(
                 value = pinText,
-                onValueChange = onPinTextChange,
+                onValueChange = { next ->
+                    onPinTextChange(next)
+                    onManualPinTextChange(next)
+                },
                 singleLine = true,
                 label = {
                     Text(

@@ -10,6 +10,7 @@ import com.nndesk.mobile.bridge.RustCoreMappers.toCoreButton
 import com.nndesk.mobile.bridge.RustCoreMappers.toCoreMode
 import com.nndesk.mobile.bridge.RustCoreMappers.toCorePower
 import com.nndesk.mobile.bridge.RustCoreMappers.toCorePreset
+import com.nndesk.mobile.core.MobileAuthKind
 import com.nndesk.mobile.core.MobileConnectRequest
 import com.nndesk.mobile.core.MobileCoreRuntime
 import com.nndesk.mobile.core.MobileCursorSnapshot
@@ -59,6 +60,7 @@ internal class RustSessionControllerAdapter(
     private val onForegroundStateChanged: (active: Boolean, peerName: String?, micActive: Boolean) -> Unit,
     private val onConnectionFailure: (Throwable) -> Unit = {},
     private val onSessionClosed: (RustSessionControllerAdapter) -> Unit,
+    private val onAuthKindConfirmed: (MobileAuthKind) -> Unit = {},
     private val connectSessionFn: suspend (MobileConnectRequest, MobileSessionListener) -> MobileRemoteSessionInterface =
         { req, listener -> requireNotNull(runtime).connectSession(req, listener) },
     private val attachVideoSurfaceFn: (Long, Surface, Int, Int) -> Long = NnDeskNativeBridge::nativeAttachVideoSurface,
@@ -170,6 +172,7 @@ internal class RustSessionControllerAdapter(
                 }
                 surfaceSlot.setSession(session)
                 val snap = session.snapshot()
+                rememberConfirmedAuth(snap)
                 _state.update { snap.mergeIntoUiState(it) }
                 if (_state.value.phase == SessionLifecyclePhase.FAILED) {
                     onTerminalFailure(gen)
@@ -419,6 +422,16 @@ internal class RustSessionControllerAdapter(
         _state.update { it.copy(bannerMessage = null, errorMessage = null) }
     }
 
+    /** 将内核确认的获胜模式写回重连请求；仅在变化时通知缓存，避免重复副作用。 */
+    private fun rememberConfirmedAuth(snapshot: MobileSessionSnapshot) {
+        if (lastConnectRequest.authKind == snapshot.authKind && !lastConnectRequest.allowUnattendedFallback) return
+        lastConnectRequest = lastConnectRequest.copy(
+            authKind = snapshot.authKind,
+            allowUnattendedFallback = false,
+        )
+        onAuthKindConfirmed(snapshot.authKind)
+    }
+
     /**
      * 手动重连：FAILED 终态或句柄已回收时用上次参数全新建连；活跃句柄则走内核快速重连，
      * 快速重连失败（句柄已 `cancelled`）同样降级为全新建连，避免对死句柄空转。
@@ -437,6 +450,7 @@ internal class RustSessionControllerAdapter(
             runCatching { existing.reconnect() }
                 .onSuccess { snap ->
                     if (gen != connectGeneration.get()) return@onSuccess
+                    rememberConfirmedAuth(snap)
                     _state.update { snap.mergeIntoUiState(it) }
                     if (_state.value.phase == SessionLifecyclePhase.FAILED) startConnection(lastConnectRequest)
                 }
@@ -493,6 +507,7 @@ internal class RustSessionControllerAdapter(
 
         override fun onSessionSnapshotChanged(snapshot: MobileSessionSnapshot) {
             if (!live()) return
+            rememberConfirmedAuth(snapshot)
             _state.update { snapshot.mergeIntoUiState(it) }
             if (_state.value.phase == SessionLifecyclePhase.FAILED) {
                 onTerminalFailure(gen)

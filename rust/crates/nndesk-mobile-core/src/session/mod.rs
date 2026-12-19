@@ -4,6 +4,7 @@
 //! @author kongweiguang
 
 pub mod adaptive;
+pub mod auth;
 pub mod controls;
 pub mod hid_keymap;
 pub mod lifecycle;

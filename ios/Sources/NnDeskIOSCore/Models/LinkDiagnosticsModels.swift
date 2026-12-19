@@ -312,6 +312,8 @@ public struct SessionConnectRequest: Equatable, Sendable {
     public var targetFps: Int32
     public var audioEnabled: Bool
     public var maxScreenFps: Int32
+    /// 仅推断凭据允许协商；确认获胜方法后必须清零，避免重连再次尝试旧 PIN。
+    public var allowUnattendedFallback: Bool
 
     public init(
         ticketOrEndpoint: String,
@@ -325,7 +327,8 @@ public struct SessionConnectRequest: Equatable, Sendable {
         qualityPreset: StreamQualityPreset = .auto,
         targetFps: Int32 = 60,
         audioEnabled: Bool = true,
-        maxScreenFps: Int32 = 120
+        maxScreenFps: Int32 = 120,
+        allowUnattendedFallback: Bool = false
     ) {
         self.ticketOrEndpoint = ticketOrEndpoint
         self.deviceId = deviceId
@@ -339,5 +342,6 @@ public struct SessionConnectRequest: Equatable, Sendable {
         self.targetFps = targetFps
         self.audioEnabled = audioEnabled
         self.maxScreenFps = maxScreenFps
+        self.allowUnattendedFallback = allowUnattendedFallback
     }
 }

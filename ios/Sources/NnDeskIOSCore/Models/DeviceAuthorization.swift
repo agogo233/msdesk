@@ -17,6 +17,7 @@ public struct DeviceCredentialKey: Hashable, Sendable {
 /// 只驻留当前主控台内存。nil 表示需要人工输入，空字符串表示使用会话或同账号授权。
 public struct DeviceAuthorization: Sendable {
     private var credentials: [DeviceCredentialKey: String] = [:]
+    private var authKinds: [DeviceCredentialKey: ConnectionAuthKind] = [:]
 
     /// 空缓存不会将未信任主机视为已授权。
     public init() {}
@@ -27,20 +28,47 @@ public struct DeviceAuthorization: Sendable {
         return credentials[DeviceCredentialKey(device)]
     }
 
-    /// 空白输入同时撤销旧缓存，保留密码内部空白与连字符。
-    public mutating func remember(_ value: String, for device: DeviceItem) {
+    /// 读取已确认模式；nil 表示应按本次输入重新协商，而不是沿用其他凭据的模式。
+    public func authKind(for device: DeviceItem) -> ConnectionAuthKind? {
+        authKinds[DeviceCredentialKey(device)]
+    }
+
+    /// 空白输入同时撤销旧缓存；新手工输入不携带模式，允许重新智能推断。
+    public mutating func remember(
+        _ value: String,
+        for device: DeviceItem,
+        authKind: ConnectionAuthKind? = nil
+    ) {
         let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
         let key = DeviceCredentialKey(device)
         guard !key.endpoint.isEmpty && !key.deviceId.isEmpty else { return }
-        credentials[key] = cleaned.isEmpty ? nil : cleaned
+        guard !cleaned.isEmpty else {
+            credentials[key] = nil
+            authKinds[key] = nil
+            return
+        }
+        credentials[key] = cleaned
+        authKinds[key] = authKind
     }
 
-    /// 只撤销该次请求提交的值，避免迟到的认证失败删除已更换的凭据。
+    /// 仅在提交值仍匹配时保存获胜模式，迟到的旧会话不会污染新凭据。
+    public mutating func confirm(
+        _ authKind: ConnectionAuthKind,
+        submitted: String,
+        for device: DeviceItem
+    ) {
+        let key = DeviceCredentialKey(device)
+        guard credentials[key] == submitted.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        authKinds[key] = authKind
+    }
+
+    /// 只撤销该次请求提交的值及模式，避免迟到的认证失败删除已更换的凭据。
     public mutating func reject(_ error: any Error, submitted: String, for device: DeviceItem) {
         let key = DeviceCredentialKey(device)
         guard credentials[key] == submitted.trimmingCharacters(in: .whitespacesAndNewlines),
               Self.isAuthenticationFailure(error) else { return }
         credentials[key] = nil
+        authKinds[key] = nil
     }
 
     /// UniFFI 握手抛出结构化错误，异步快照和旧服务仅返回拒绝原因文本。

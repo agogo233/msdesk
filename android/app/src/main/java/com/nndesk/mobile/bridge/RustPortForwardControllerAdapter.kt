@@ -8,6 +8,7 @@ import com.nndesk.mobile.bridge.RustCoreMappers.readableError
 import com.nndesk.mobile.bridge.RustCoreMappers.resolveAuthKind
 import com.nndesk.mobile.bridge.RustCoreMappers.toUiCheck
 import com.nndesk.mobile.bridge.RustCoreMappers.toUiTunnel
+import com.nndesk.mobile.core.MobileAuthKind
 import com.nndesk.mobile.core.MobileCoreRuntime
 import com.nndesk.mobile.core.MobilePortForwardClient
 import com.nndesk.mobile.core.MobilePortForwardListener
@@ -277,7 +278,7 @@ internal class RustPortForwardControllerAdapter(
 
 /**
  * 构造供终端、文件传输、端口映射与快速启动共用的 [MobileToolTarget]，优先复用已建立的远控会话连接，
- * 并完整透传已匹配设备的全部直连地址与单设备 `relayUrl`。
+ * 并完整透传已匹配设备的全部直连地址与单设备 `relayUrl`；已确认鉴权模式优先于凭据位数推断。
  */
 internal fun createMobileToolTarget(
     endpointOrTicket: String,
@@ -285,6 +286,7 @@ internal fun createMobileToolTarget(
     activeSession: RustSessionControllerAdapter?,
     devices: List<DeviceCardUi>,
     deviceId: String? = null,
+    savedAuthKind: MobileAuthKind? = null,
 ): MobileToolTarget {
     val reuseHandle = if (
         activeSession != null && activeSession.state.value.hasLiveOwnership &&
@@ -303,7 +305,7 @@ internal fun createMobileToolTarget(
         deviceId = savedCard?.deviceId,
         directAddrs = savedCard?.lanAddresses.orEmpty(),
         relayUrl = savedCard?.relayUrl?.trim()?.ifEmpty { null },
-        authKind = resolveAuthKind(pinOrPassword),
+        authKind = resolveAuthKind(pinOrPassword, savedAuthKind),
         credential = pinOrPassword.trim(),
     )
 }

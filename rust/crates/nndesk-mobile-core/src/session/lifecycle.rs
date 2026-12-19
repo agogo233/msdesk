@@ -520,6 +520,7 @@ impl MobileRemoteSession {
             video_recovery_stage,
             active_decoder_name,
             video_stall_warning,
+            auth_kind: mirror.connect_request.auth_method.into(),
         }
     }
 

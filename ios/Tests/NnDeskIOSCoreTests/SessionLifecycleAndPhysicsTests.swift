@@ -85,6 +85,24 @@ final class SessionLifecycleAndPhysicsTests: XCTestCase {
         XCTAssertNotNil(store.activeSessionHandle)
     }
 
+    /// 验证密码获胜后，保存的全新重连请求直接使用密码且不再允许 PIN 回退。
+    @MainActor
+    func testConfirmedUnattendedKindUpdatesSavedReconnectRequest() {
+        let store = RemoteSessionStore(backend: nil)
+        store.lastConnectRequest = SessionConnectRequest(
+            ticketOrEndpoint: "ep-six-digit",
+            authKind: .temporaryPin,
+            credential: "123456",
+            allowUnattendedFallback: true
+        )
+
+        store.applyIncomingSnapshot(SessionSnapshot(phase: .streaming, authKind: .unattendedPassword))
+
+        XCTAssertEqual(store.lastConnectRequest?.authKind, .unattendedPassword)
+        XCTAssertEqual(store.lastConnectRequest?.credential, "123456")
+        XCTAssertFalse(store.lastConnectRequest?.allowUnattendedFallback ?? true)
+    }
+
     /// 验证 `reconnect()` 挂起期间用户调用 `disconnect()` 退出后，迟到返回绝不会复活幽灵会话；提权请求超时自动复位。
     @MainActor
     func testDisconnectDuringInFlightReconnectPreventsZombieSessionAndElevationAutoResets() async throws {

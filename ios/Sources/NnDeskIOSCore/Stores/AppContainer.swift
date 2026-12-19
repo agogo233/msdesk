@@ -266,7 +266,13 @@ public final class AppContainer {
         let req = makeDeviceConnectRequest(for: device, viewOnly: viewOnly, credential: credential)
         activeRoute = .remoteSession
         let ok = await sessionStore.connect(req, onConnectionFailure: credentialFailure(for: device, submitted: credential))
-        if !ok {
+        if ok {
+            consoleStore.deviceAuthorization.confirm(
+                sessionStore.snapshot.authKind,
+                submitted: credential,
+                for: device
+            )
+        } else {
             showToast(sessionStore.snapshot.lastError ?? "建立远程连接失败", style: .error)
         }
     }
@@ -295,6 +301,11 @@ public final class AppContainer {
                 showToast(sessionStore.snapshot.lastError ?? "建立远程连接失败", style: .error)
                 return
             }
+            consoleStore.deviceAuthorization.confirm(
+                sessionStore.snapshot.authKind,
+                submitted: credential,
+                for: device
+            )
             activeRoute = .remoteSession
         }
 
@@ -372,7 +383,12 @@ public final class AppContainer {
     /// 从设备详情页免视频秒开独立全屏工具（若该设备已有活跃远控会话则自动复用连接句柄）。
     public func openStandaloneTool(_ kind: StandaloneToolKind, for device: DeviceItem, credential: String = "") async {
         let reuseHandle = reusableSessionHandle(for: device)
-        let target = ToolLaunchTarget.fromDevice(device, activeSessionHandle: reuseHandle, credential: credential)
+        let target = ToolLaunchTarget.fromDevice(
+            device,
+            activeSessionHandle: reuseHandle,
+            credential: credential,
+            authKind: consoleStore.deviceAuthorization.authKind(for: device)
+        )
         let failed = credentialFailure(for: device, submitted: credential)
         activeRoute = .standaloneTool(kind: kind, target: target)
         switch kind {
@@ -458,7 +474,8 @@ public final class AppContainer {
         let prefs = consoleStore.settings
         let resolvedAuth = ConnectionAuthKind.resolve(
             sameAccountTrusted: device.sameAccountTrusted,
-            rawCredential: credential
+            rawCredential: credential,
+            explicitKind: consoleStore.deviceAuthorization.authKind(for: device)
         )
         return SessionConnectRequest(
             ticketOrEndpoint: device.endpointId,
@@ -472,7 +489,8 @@ public final class AppContainer {
             qualityPreset: prefs.defaultQualityPreset,
             targetFps: Int32(prefs.defaultTargetFps),
             audioEnabled: prefs.audioEnabled,
-            maxScreenFps: sessionStore.maxScreenFps
+            maxScreenFps: sessionStore.maxScreenFps,
+            allowUnattendedFallback: resolvedAuth.allowUnattendedFallback
         )
     }
 

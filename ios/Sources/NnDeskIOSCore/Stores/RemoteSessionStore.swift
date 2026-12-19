@@ -167,7 +167,8 @@ public final class RemoteSessionStore {
             interactionMode: req.initialInteractionMode,
             qualityPreset: req.qualityPreset,
             targetFps: req.targetFps,
-            localAudioMuted: !req.audioEnabled
+            localAudioMuted: !req.audioEnabled,
+            authKind: req.authKind
         )
 
         let rendererRef = videoRenderer
@@ -388,12 +389,18 @@ public final class RemoteSessionStore {
         )
     }
 
+    /// 同步内核确认的鉴权方法，确保全新重连不会重新推断或再次尝试已失败的 PIN。
     func applyIncomingSnapshot(_ next: SessionSnapshot) {
         let previousPhase = snapshot.phase
         let sizeChanged = next.videoWidth != snapshot.videoWidth || next.videoHeight != snapshot.videoHeight
         var sanitized = next
         if !sanitized.grantedFullControl && sanitized.interactionMode != .viewOnly {
             sanitized.interactionMode = .viewOnly
+        }
+        if var request = lastConnectRequest {
+            request.authKind = sanitized.authKind
+            request.allowUnattendedFallback = false
+            lastConnectRequest = request
         }
         snapshot = sanitized
         if sanitized.phase == .closed || sanitized.phase == .failed {

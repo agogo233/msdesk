@@ -75,21 +75,28 @@ extension ConsoleStore {
         recentPeers = []
     }
 
+    /// 归一化票据会剥离 PIN；仅复用身份匹配的已保存解析结果，避免旧票据污染新连接。
     func buildAssistConnectRequest(maxScreenFps: Int32) -> SessionConnectRequest? {
         let ticket = assistTicketDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ticket.isEmpty else {
             assistError = "请输入伙伴电脑的 nnd1: 票据或节点 ID"
             return nil
         }
+        var parsed = backend?.parseAssistInput(ticket) ?? AssistTicketParser.parse(ticket)
+        if parsed.extractedPin == nil &&
+            (assistParsed.normalizedTicket == ticket || assistParsed.endpointId == ticket) {
+            parsed = assistParsed
+        }
+        let explicitKind: ConnectionAuthKind? = parsed.extractedPin == nil ? nil : .temporaryPin
         let resolvedAuth = ConnectionAuthKind.resolve(
             sameAccountTrusted: false,
-            rawCredential: assistCredentialDraft
+            rawCredential: assistCredentialDraft,
+            explicitKind: explicitKind
         )
         guard !resolvedAuth.normalizedCredential.isEmpty else {
             assistError = "请输入 6 位临时验证码或无人值守密码"
             return nil
         }
-        let parsed = backend?.parseAssistInput(ticket) ?? AssistTicketParser.parse(ticket)
         return SessionConnectRequest(
             ticketOrEndpoint: parsed.normalizedTicket ?? ticket,
             deviceName: parsed.deviceName ?? "伙伴电脑",
@@ -101,7 +108,8 @@ extension ConsoleStore {
             qualityPreset: settings.defaultQualityPreset,
             targetFps: Int32(settings.defaultTargetFps),
             audioEnabled: settings.audioEnabled,
-            maxScreenFps: maxScreenFps
+            maxScreenFps: maxScreenFps,
+            allowUnattendedFallback: resolvedAuth.allowUnattendedFallback
         )
     }
 
