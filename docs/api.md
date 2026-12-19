@@ -45,7 +45,7 @@
 }
 ```
 
-当触发登录防爆破限流（HTTP `429`）时，响应头附带 `Retry-After: <seconds>`，响应体额外包含 `retry_after_secs`：
+当触发登录/注册防爆破或单 IP 限流（HTTP `429`）时，响应头附带 `Retry-After: <seconds>`，响应体额外包含 `retry_after_secs`（跨域场景已通过 CORS 暴露 `Retry-After`）：
 
 ```json
 {
@@ -57,14 +57,35 @@
 }
 ```
 
+注册策略拒绝统一保持 HTTP `403` 与既有中文 `message`（兼容旧客户端展示），并按具体原因返回可机读的 `error.code`，客户端无需解析中文文案即可区分「邀请码错误」与「关闭注册」：
+
+```json
+{
+  "error": {
+    "code": "invite_code_invalid",
+    "message": "禁止操作：邀请码无效或缺失"
+  }
+}
+```
+
+```json
+{
+  "error": {
+    "code": "registration_closed",
+    "message": "禁止操作：当前服务器已关闭新账号注册"
+  }
+}
+```
+
 | HTTP 状态码 | `error.code` | 业务语义 |
 | --- | --- | --- |
 | `400` | `invalid_input` | 字段缺失、格式非法（用户名/密码/MAC/URL/SocketAddr/OS/Role/查询布尔参数）或移动端伪报 `role = "host"` |
 | `401` | `unauthorized` | 未带 Bearer 令牌、令牌无效/过期/已注销、用户名或密码错误、账号已禁用 |
-| `403` | `forbidden` | 注册已关闭（`closed`）或邀请码错误/缺失（`invite`） |
+| `403` | `invite_code_invalid` | `invite` 模式下 `invite_code` 缺失或与服务端不匹配（提交值首尾空白自动去除） |
+| `403` | `registration_closed` | `closed` 模式禁止新账号注册；已有账号仍可通过 `POST /api/v1/auth/login` 正常登录 |
 | `404` | `not_found` | 设备不存在或**不属于当前登录账号**（跨账号统一 404 防存在性泄露） |
 | `409` | `conflict` | 用户名已被占用（不区分大小写） |
-| `429` | `too_many_requests` | 触发 `(username, client_ip)` 登录防爆破退避锁定 |
+| `429` | `too_many_requests` | 触发登录/邀请码防爆破退避锁定或单 IP 注册速率限制（附 `Retry-After` 头与 `retry_after_secs`） |
 | `500` | `storage_error` / `internal_error` | 服务端内部故障 |
 
 ## 4. 接口明细
@@ -177,7 +198,9 @@
 
 - `username`：3–32 字符，必须以 ASCII 字母或数字开头，仅允许字母、数字、`_`、`-`、`.`；服务端规范化为小写并强制唯一。
 - `password`：至少 8 个字符，不超过 128 字节。
-- `invite_code`：仅在 `registration_mode == "invite"` 时必填。
+- `invite_code`：仅在 `registration_mode == "invite"` 时必填；服务端比对前会去除首尾空白，缺失或不匹配返回 `403 invite_code_invalid` 并计入邀请码防爆破限流。
+
+**错误响应**：`closed` 模式返回 `403 registration_closed`；`invite` 模式邀请码错误/缺失返回 `403 invite_code_invalid`；触发限流返回 `429 too_many_requests` 与 `Retry-After` 头。
 
 **响应（`201 Created`）**：
 
@@ -207,7 +230,7 @@
 }
 ```
 
-**响应（`200 OK`）**：与 `register` 响应结构完全一致。
+**响应（`200 OK`）**：与 `register` 响应结构完全一致。注册模式为 `closed` 时已有账号仍可正常登录（新账号注册返回 `403 registration_closed`）。
 
 ---
 

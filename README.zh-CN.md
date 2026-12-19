@@ -221,6 +221,14 @@ session_ttl_secs = 2592000
 
 ## 注册模式与安全边界
 
+### 账号同步与内置中继（同一实例）
+
+自建 `nndesk-server` 同一实例同时提供两类服务：**多端账号/设备簿同步**（用户名 + 密码登录，Desktop / Web / Mobile 共享同一账号与设备目录）与**内置 Iroh 1.5 加密中继**（协助 P2P 打洞并在直连失败时转发端到端加密流量）。客户端只需填写服务端地址，`GET /api/v1/health` 会自动下发中继与注册模式配置。
+
+- `REGISTRATION_MODE`（`NNDESK_SERVER_REGISTRATION_MODE` / TOML `registration_mode` / `--registration-mode`）：控制**新账号注册**，不影响已有账号登录或中继转发。
+- `INVITE_CODE`（`NNDESK_SERVER_INVITE_CODE` / TOML `invite_code` / `--invite-code`）：仅在 `invite` 模式下作为注册邀请码。首次部署后可在服务端执行 `grep '^INVITE_CODE=' .env` 查看；在 Desktop / Web / Mobile 客户端注册界面填入该邀请码即可创建账号，已登录设备无需重复填写。
+- 修改或轮换邀请码：在服务端 `umask 077` 下编辑 `.env` 的 `INVITE_CODE`，然后使用部署时完全相同的 Compose 文件**仅重建 `nndesk-server`**：独立部署执行 `docker compose up -d --force-recreate --wait nndesk-server`，Caddy 部署执行 `docker compose -f compose.yaml -f compose.caddy.yaml up -d --force-recreate --wait nndesk-server`。Caddy 部署绝不能省略 `compose.caddy.yaml`，否则服务会在缺少 `proxy` 网络的情况下被重建而离线。已有账号与会话保留在 `/data`。注册被拒时 HTTP 状态码为 `403`，`error.code` 为 `registration_closed`（关闭注册）或 `invite_code_invalid`（邀请码缺失/错误）。
+
 | 模式 | 行为 | 默认值 |
 | --- | --- | --- |
 | `closed` | 仅已有账号可登录；`POST /api/v1/auth/register` 返回 `403`。 | **Docker Compose 默认**（`REGISTRATION_MODE=closed`）；裸二进制默认 `open`。 |
@@ -368,12 +376,12 @@ NNDESK_CADDY_IP=172.31.250.2
 
 - **提示 `请先在 .env 中设置 NNDESK_DOMAIN`**：`.env` 中 `NNDESK_DOMAIN` 为空，使用 `compose.caddy.yaml` 前请先填写。
 - **Caddy 无法签发证书**：确认 `NNDESK_DOMAIN` 的 DNS `A`/`AAAA` 指向本机，TCP `80`/`443` 可达且未被其他 Web 服务占用，并查看 `docker compose -f compose.yaml -f compose.caddy.yaml logs caddy`。
-- **注册返回 `403`**：Compose 默认 `REGISTRATION_MODE=closed`。请在 `.env` 中改为 `invite` 并填入非空 `INVITE_CODE`（推荐）或改为 `open`，然后重建服务。
+- **注册返回 `403`**：查看响应体 `error.code`：`registration_closed` 表示当前关闭新账号注册（Compose 默认 `REGISTRATION_MODE=closed`），请在 `.env` 中改为 `invite` 并填入非空 `INVITE_CODE`（推荐）或改为 `open`，然后重建服务；`invite_code_invalid` 表示未填写或填错邀请码，可在服务端执行 `grep '^INVITE_CODE=' .env` 获取当前邀请码。已有账号登录不受影响。
 - **客户端退化到纯中继 / 没有 QAD 或 STUN**：检查云安全组与宿主机防火墙的 UDP `7842`/`3478`/`3479`；确认 `curl https://<domain>/api/v1/health` 返回 `relay_url`、`relay_quic_port` 与 `nat_discovery`。将 `PUBLIC_RELAY_URL` 设为公网主机名，使自动签发的 QAD 证书 SAN 覆盖对外主机；如外部 UDP 端口有转换，配置 `NNDESK_SERVER_PUBLIC_RELAY_QUIC_PORT` 与 `NNDESK_SERVER_PUBLIC_STUN_PORTS`，并检查服务端日志中的 SAN 告警。
 - **容器一直处于 `unhealthy`**：执行 `docker compose logs nndesk-server` 查看启动日志；健康检查通过 `/usr/local/bin/nndesk-server --healthcheck` 探测本地配置的 bind/端口，请检查端口占用与配置校验错误。
 - **`/data` 权限错误**：容器固定以 `10001:10001` 运行，`/data` 权限为 `0700`。如使用 bind mount，请执行 `sudo chown -R 10001:10001 ./data && sudo chmod 0700 ./data`；命名卷会自动初始化。
 - **`/web/` 返回 `404`**：确认已按 [按需挂载 nnDesk Web](#按需挂载-nndesk-web) 挂载 `/app/web:ro`，且 `./web` 中存在 `index.html`。
-- **轮换邀请码**：在 `umask 077` 下修改 `.env` 的 `INVITE_CODE`，执行 `docker compose up -d --force-recreate --wait`；已有账号与会话保留在 `/data` 中。
+- **轮换邀请码**：在 `umask 077` 下修改 `.env` 的 `INVITE_CODE`，然后按上文「账号同步与内置中继（同一实例）」中的部署命令仅重建 `nndesk-server`；Caddy 部署务必保留 `compose.caddy.yaml`。已有账号与会话保留在 `/data` 中。
 - **需要修改 HTTP/HTTPS 端口**：优先在现有反向代理后转发（见上文），或覆盖 Caddy 发布端口并由其他入口终止 TLS；直连模式请修改宿主机侧 `NNDESK_HTTP_BIND`，不要修改容器内端口。
 - **Windows/macOS Docker Desktop**：UDP 端口发布与宿主机防火墙行为与 Linux 不同；如 STUN/QAD 不可用，请直接运行二进制，或在生产环境使用 Linux 主机/虚拟机。
 

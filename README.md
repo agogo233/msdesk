@@ -221,6 +221,14 @@ session_ttl_secs = 2592000
 
 ## Registration Modes and Security Boundary
 
+### Account Sync and Embedded Relay (Same Instance)
+
+A self-hosted `nndesk-server` provides **both** services in one instance: **multi-device account/device-book sync** (username + password sign-in; Desktop / Web / Mobile share the same account and device directory) and an **embedded Iroh 1.5 encrypted relay** (P2P hole-punching assistance with end-to-end encrypted relay fallback). Clients only enter the server URL and `GET /api/v1/health` advertises the relay endpoints and registration policy.
+
+- `REGISTRATION_MODE` (`NNDESK_SERVER_REGISTRATION_MODE` / TOML `registration_mode` / `--registration-mode`): controls **new account registration only**; existing accounts can still sign in and relay forwarding is unaffected.
+- `INVITE_CODE` (`NNDESK_SERVER_INVITE_CODE` / TOML `invite_code` / `--invite-code`): required only in `invite` mode. On the server, view it with `grep '^INVITE_CODE=' .env`; enter that code in the Desktop / Web / Mobile registration dialog to create an account (already signed-in devices do not need to re-enter it).
+- Rotating the invite code: edit `INVITE_CODE` in `.env` on the server (with `umask 077`), then recreate **only** `nndesk-server` using the exact Compose files from your deployment: `docker compose up -d --force-recreate --wait nndesk-server` (standalone) or `docker compose -f compose.yaml -f compose.caddy.yaml up -d --force-recreate --wait nndesk-server` (Caddy). Never omit `compose.caddy.yaml` on Caddy deployments, or the server is recreated without the `proxy` network and goes offline. Existing accounts and sessions stay in `/data`. Rejected registration returns HTTP `403` with `error.code` set to `registration_closed` (new registrations disabled) or `invite_code_invalid` (missing or wrong invite code).
+
 | Mode | Behavior | Default |
 | --- | --- | --- |
 | `closed` | Existing accounts can sign in; `POST /api/v1/auth/register` returns `403`. | **Docker Compose default** (`REGISTRATION_MODE=closed`). Bare binary default is `open`. |
@@ -368,12 +376,12 @@ The trusted proxy CIDR is derived automatically as `${NNDESK_CADDY_IP}/32`. Recr
 
 - **`请先在 .env 中设置 NNDESK_DOMAIN`**: `NNDESK_DOMAIN` is empty. Set it in `.env` before using `compose.caddy.yaml`.
 - **Caddy cannot obtain a certificate**: verify DNS `A`/`AAAA` for `NNDESK_DOMAIN` points to this host, TCP `80`/`443` are reachable and not occupied by another web server, and check `docker compose -f compose.yaml -f compose.caddy.yaml logs caddy`.
-- **Registration returns `403`**: Compose defaults to `REGISTRATION_MODE=closed`. Set `REGISTRATION_MODE=invite` with a non-empty `INVITE_CODE` (recommended) or `open` in `.env` and recreate the service.
+- **Registration returns `403`**: check the response `error.code`: `registration_closed` means new registrations are disabled (Compose defaults to `REGISTRATION_MODE=closed`) — set `REGISTRATION_MODE=invite` with a non-empty `INVITE_CODE` (recommended) or `open` in `.env` and recreate the service; `invite_code_invalid` means the invite code is missing or wrong — run `grep '^INVITE_CODE=' .env` on the server to read the current code. Existing accounts can still sign in.
 - **Clients fall back to relayed traffic / no QAD or STUN**: check UDP `7842`/`3478`/`3479` in both the cloud security group and host firewall; confirm `curl https://<domain>/api/v1/health` returns `relay_url`, `relay_quic_port`, and `nat_discovery`. Set `PUBLIC_RELAY_URL` to the public host so the auto-generated QAD certificate SAN covers it; for translated UDP ports set `NNDESK_SERVER_PUBLIC_RELAY_QUIC_PORT` and `NNDESK_SERVER_PUBLIC_STUN_PORTS`, and inspect server logs for SAN warnings.
 - **Container stuck at `unhealthy`**: run `docker compose logs nndesk-server`; the healthcheck invokes `/usr/local/bin/nndesk-server --healthcheck` against the configured bind/port. Check for port conflicts and configuration validation failures.
 - **Permission errors on `/data`**: the container runs as `10001:10001` with `/data` mode `0700`. For a bind mount, run `sudo chown -R 10001:10001 ./data && sudo chmod 0700 ./data`; named volumes are initialized automatically.
 - **`/web/` returns `404`**: mount the nnDesk Web bundle at `/app/web:ro` (see [Optional: Mount nnDesk Web](#optional-mount-nndesk-web)) and confirm `index.html` exists in `./web`.
-- **Invite code rotation**: edit `INVITE_CODE` in `.env` (with `umask 077`) and run `docker compose up -d --force-recreate --wait`; existing accounts and sessions remain in `/data`.
+- **Invite code rotation**: edit `INVITE_CODE` in `.env` (with `umask 077`), then recreate only `nndesk-server` with the exact deployment commands in [Account Sync and Embedded Relay](#account-sync-and-embedded-relay-same-instance); on Caddy deployments, do not omit `compose.caddy.yaml`. Existing accounts and sessions remain in `/data`.
 - **Need a different HTTP/HTTPS port**: keep an existing reverse proxy in front (see above) or override Caddy's published ports and serve TLS elsewhere; in direct mode change `NNDESK_HTTP_BIND` (host side) rather than the container port.
 - **Windows/macOS Docker Desktop**: UDP port publishing and host firewall behavior differ from Linux; if STUN/QAD fails on Docker Desktop, run the binary directly or use a Linux host/VM for production.
 
