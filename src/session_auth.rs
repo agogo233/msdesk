@@ -29,6 +29,9 @@ pub const STREAM_TAG_CONTROL: u8 = 0x00;
 /// 同账号受信任节点直连鉴权时线缆约定的固定凭据字节（与 `DefaultHostAuthVerifier` 一致）。
 pub const TRUSTED_PEER_CREDENTIAL: &[u8] = b"trusted-peer";
 
+/// 主机明确拒绝凭据时的线缆理由；其他拒绝原因不得触发自动换方式重试。
+pub const CREDENTIAL_AUTH_FAILED_REASON: &str = "凭据错误或临时 PIN 已过期";
+
 /// 浏览器端发起连接时的配置参数（支持协助票据/PIN、无人值守密码与同账号免密直连）。
 #[derive(Clone, Debug, Deserialize)]
 pub struct WebConnectConfig {
@@ -41,7 +44,8 @@ pub struct WebConnectConfig {
     pub client_name: String,
     #[serde(default)]
     pub client_os: String,
-    /// 鉴权方式：`"pin"` / `"unattended"` / `"trusted"`（缺省时：无凭据自动走 `trusted`，6 位纯数字优先 `pin`）。
+    /// 鉴权方式：`"pin"` / `"unattended"` / `"trusted"`（缺省时自动推断；非空值禁止自动回退）。
+    /// 无凭据自动走 `trusted`，用户输入的 6 位纯数字优先 `pin` 并允许单次无人值守回退。
     #[serde(default)]
     pub auth_method: String,
     #[serde(default)]
@@ -56,6 +60,65 @@ pub struct WebConnectConfig {
     pub target_fps: u16,
     #[serde(default = "default_max_bitrate_kbps")]
     pub max_bitrate_kbps: u32,
+}
+
+/// 单次用户连接的鉴权状态；集中保存自动/显式凭据判定与唯一回退预算。
+#[derive(Clone, Debug)]
+pub struct WebAuthRetryState {
+    config: WebConnectConfig,
+    fallback_attempted: bool,
+}
+
+impl WebAuthRetryState {
+    /// 以原始连接配置启动状态，首次尝试尚未消耗回退预算。
+    pub fn new(config: WebConnectConfig) -> Self {
+        Self {
+            config,
+            fallback_attempted: false,
+        }
+    }
+
+    /// 返回当前尝试应使用的配置；回退后同一配置会显式钉为 `unattended`。
+    pub fn config(&self) -> &WebConnectConfig {
+        &self.config
+    }
+
+    /// 仅给自动推断的 6 位凭据安排双方法挑战下的单次无人值守回退。
+    ///
+    /// 线缆 `AuthResult` 没有结构化错误类型，因此只认主机明确的凭据错误理由；
+    /// 锁定、取消、主机用户拒绝及未知原因均失败关闭，显式 PIN 也绝不被改写。
+    pub fn fallback_auth_method_after_failure(
+        &self,
+        allowed_methods: &[AuthMethod],
+        attempted_method: AuthMethod,
+        failure_reason: Option<&str>,
+    ) -> Option<AuthMethod> {
+        if self.fallback_attempted
+            || !self.config.auth_method.trim().is_empty()
+            || attempted_method != AuthMethod::TemporaryPin
+            || !is_six_digit_numeric(self.config.credential.trim())
+            || failure_reason != Some(CREDENTIAL_AUTH_FAILED_REASON)
+            || !allowed_methods.contains(&AuthMethod::TemporaryPin)
+            || !allowed_methods.contains(&AuthMethod::UnattendedPassword)
+        {
+            return None;
+        }
+        Some(AuthMethod::UnattendedPassword)
+    }
+
+    /// 消耗唯一回退预算并显式切换方法；返回 `false` 时调用方必须终止连接尝试。
+    pub fn retry_with_fallback(&mut self, fallback_method: Option<AuthMethod>) -> bool {
+        if self.fallback_attempted
+            || fallback_method != Some(AuthMethod::UnattendedPassword)
+            || !self.config.auth_method.trim().is_empty()
+            || !is_six_digit_numeric(self.config.credential.trim())
+        {
+            return false;
+        }
+        self.fallback_attempted = true;
+        self.config.auth_method = "unattended".to_owned();
+        true
+    }
 }
 
 /// 握手与流协商完成后返回给前端 UI 的结构化会话引导摘要。
@@ -353,6 +416,11 @@ fn default_max_bitrate_kbps() -> u32 {
     20_000
 }
 
+/// 按 ASCII 字节判断 6 位数字凭据，避免 Unicode 数字或多字节字符被误判为 PIN。
+fn is_six_digit_numeric(credential: &str) -> bool {
+    credential.len() == 6 && credential.bytes().all(|b| b.is_ascii_digit())
+}
+
 impl WebConnectConfig {
     /// 解析目标鉴权方式与实际参与 BLAKE3 挑战摘要的凭据字节。
     ///
@@ -369,9 +437,7 @@ impl WebConnectConfig {
             _ => {
                 if trimmed_cred.is_empty() {
                     AuthMethod::TrustedPeerKey
-                } else if trimmed_cred.len() == 6
-                    && trimmed_cred.bytes().all(|b| b.is_ascii_digit())
-                {
+                } else if is_six_digit_numeric(trimmed_cred) {
                     AuthMethod::TemporaryPin
                 } else {
                     AuthMethod::UnattendedPassword
@@ -425,7 +491,8 @@ impl WebConnectConfig {
     /// 根据服务端挑战 `nonce` 与被控端允许的鉴权列表构造 `ControlMessage::AuthResponse`。
     ///
     /// 约束：若用户未显式指定且默认推断的方式未被对端允许，自动在可匹配集合中兜底匹配（如
-    /// 6 位无人值守密码场景下对端仅开放 `UnattendedPassword`）。
+    /// 6 位无人值守密码场景下对端仅开放 `UnattendedPassword`）；双方均开放时仍先尝试
+    /// `TemporaryPin`，认证失败后的单次换方式重试由握手调用方在全新连接上执行。
     pub fn build_auth_response(
         &self,
         server_nonce: &[u8; 32],

@@ -23,8 +23,11 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::quic_crypto;
-use crate::session_auth::{STREAM_TAG_CONTROL, WebConnectConfig, control_message_to_js};
-use crate::session_handshake::{perform_handshake, read_length_prefixed_frame};
+use crate::session_auth::{
+    STREAM_TAG_CONTROL, SessionBootstrapSummary, WebAuthRetryState, WebConnectConfig,
+    control_message_to_js,
+};
+use crate::session_handshake::{HandshakeError, perform_handshake, read_length_prefixed_frame};
 use crate::ticket::{generate_secret_key_hex, secret_key_from_hex};
 
 const IDENTITY_KEY_STORAGE: &str = "nndesk_web_ed25519_sk_v1";
@@ -139,7 +142,10 @@ pub struct NnDeskIrohSession {
 
 #[wasm_bindgen]
 impl NnDeskIrohSession {
-    /// 连接远端被控端并完成 `nndesk/1` Plane 0 握手鉴权与流协商，同时拉起四平面后台读取循环。
+    /// 连接远端被控端并完成握手与流协商，同时拉起四平面后台读取循环。
+    ///
+    /// 自动推断的 6 位凭据最多回退一次；主机失败会关闭连接，因此重试必须新建 QUIC 连接，
+    /// 且第二次尝试使用显式 `unattended`，防止显式 PIN 或错误凭据触发循环重试。
     pub async fn connect(
         config_json: String,
         on_control: Function,
@@ -214,40 +220,57 @@ impl NnDeskIrohSession {
             .collect();
         let target_addr = EndpointAddr::from_parts(target_pk, addrs);
 
-        let conn = endpoint
-            .connect(target_addr, PROTOCOL_ALPN)
-            .await
-            .map_err(|err| js_err(format!("连接远端主机失败：{err:#}")))?;
+        let mut auth_state = WebAuthRetryState::new(cfg.clone());
+        let (conn, ctrl_send, ctrl_recv, bootstrap) = loop {
+            let conn = match endpoint.connect(target_addr.clone(), PROTOCOL_ALPN).await {
+                Ok(conn) => conn,
+                Err(err) => {
+                    endpoint.close().await;
+                    return Err(js_err(format!("连接远端主机失败：{err:#}")));
+                }
+            };
 
-        emit_status(
-            &on_status,
-            "authenticating",
-            "隧道已建立，正在执行挑战响应鉴权...",
-        );
+            emit_status(
+                &on_status,
+                "authenticating",
+                "隧道已建立，正在执行挑战响应鉴权...",
+            );
 
-        let (mut ctrl_send, mut ctrl_recv) = conn
-            .open_bi()
-            .await
-            .map_err(|err| js_err(format!("打开 Plane 0 控制流失败：{err}")))?;
-        ctrl_send
-            .write_all(&[STREAM_TAG_CONTROL])
-            .await
-            .map_err(|err| js_err(format!("写入 Plane 0 路由标签失败：{err}")))?;
+            let attempt: Result<(SendStream, RecvStream, SessionBootstrapSummary), HandshakeError> =
+                async {
+                    let (mut ctrl_send, mut ctrl_recv) = conn
+                        .open_bi()
+                        .await
+                        .map_err(|err| format!("打开 Plane 0 控制流失败：{err}"))?;
+                    ctrl_send
+                        .write_all(&[STREAM_TAG_CONTROL])
+                        .await
+                        .map_err(|err| format!("写入 Plane 0 路由标签失败：{err}"))?;
+                    let bootstrap = perform_handshake(
+                        &auth_state,
+                        &mut ctrl_send,
+                        &mut ctrl_recv,
+                        &local_endpoint_id,
+                        &conn,
+                    )
+                    .await?;
+                    Ok((ctrl_send, ctrl_recv, bootstrap))
+                }
+                .await;
 
-        let bootstrap = match perform_handshake(
-            &cfg,
-            &mut ctrl_send,
-            &mut ctrl_recv,
-            &local_endpoint_id,
-            &conn,
-        )
-        .await
-        {
-            Ok(summary) => summary,
-            Err(err) => {
-                conn.close(VarInt::from_u32(1), b"handshake_failed");
-                endpoint.close().await;
-                return Err(js_err(err));
+            match attempt {
+                Ok((ctrl_send, ctrl_recv, bootstrap)) => {
+                    break (conn, ctrl_send, ctrl_recv, bootstrap);
+                }
+                Err(err) => {
+                    conn.close(VarInt::from_u32(1), b"handshake_failed");
+                    if auth_state.retry_with_fallback(err.fallback_method) {
+                        // 与 Desktop 一致：旧连接已经被主机关闭，只能携带同一凭据发起全新握手。
+                        continue;
+                    }
+                    endpoint.close().await;
+                    return Err(js_err(err.message));
+                }
             }
         };
 

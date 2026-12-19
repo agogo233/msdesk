@@ -425,15 +425,20 @@ export function formatDisplayLabel(display, index = 0) {
 }
 
 /**
- * 统一解析用户输入的协助目标（`nnd1:` 分享票据、整段分享口令或裸 `EndpointId`）并清洗可用中继列表。
+ * 统一解析协助目标并清洗中继列表，同时保留凭据来源以区分分享 PIN 与用户自动推断密码。
+ * 分享文本中的 PIN 显式钉为 `pin`；用户另行输入的不同凭据保持自动协商，避免误触发回退。
  */
-export function resolveConnectTarget({ wasm, rawTarget, credential, hostNameHint, relayUrlOverride, pageCfg }) {
+export function resolveConnectTarget({ wasm, rawTarget, credential, authMethod = "", hostNameHint, relayUrlOverride, pageCfg }) {
   let endpointId = String(rawTarget || "").trim();
   let effectiveCred = String(credential || "").trim();
+  let effectiveAuthMethod = String(authMethod || "").trim();
   let hostName = hostNameHint || "";
   const relayUrls = [];
   const parsed = wasm.wasm_parse_share_input(endpointId);
-  if (parsed?.pin && !effectiveCred) effectiveCred = parsed.pin;
+  if (parsed?.pin && (!effectiveCred || effectiveCred === parsed.pin)) {
+    if (!effectiveCred) effectiveCred = parsed.pin;
+    if (!effectiveAuthMethod) effectiveAuthMethod = "pin";
+  }
   if (endpointId.includes("nnd1:")) {
     if (!parsed?.ticket) throw new Error("无法解析 nnd1: 分享票据，请检查是否复制完整");
     endpointId = parsed.ticket.address.endpoint_id;
@@ -445,5 +450,5 @@ export function resolveConnectTarget({ wasm, rawTarget, credential, hostNameHint
   if (relayUrlOverride) relayUrls.push(relayUrlOverride);
   const safeRelayUrls = sanitizeRelayUrlsForPage(relayUrls, pageCfg);
   if (!endpointId) throw new Error("请输入对端 EndpointId 或 nnd1: 分享票据");
-  return { endpointId, effectiveCred, hostName, safeRelayUrls };
+  return { endpointId, effectiveCred, effectiveAuthMethod, hostName, safeRelayUrls };
 }

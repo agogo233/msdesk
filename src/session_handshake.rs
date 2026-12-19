@@ -11,11 +11,37 @@
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use nndesk_domain::AccessMode;
 use nndesk_protocol::{
-    ControlMessage, MAX_CONTROL_FRAME_BYTES, PeerCapabilitiesExtInfo, encode_control_frame,
-    try_decode_control_frame_tolerant,
+    AuthMethod, ControlMessage, MAX_CONTROL_FRAME_BYTES, PeerCapabilitiesExtInfo,
+    encode_control_frame, try_decode_control_frame_tolerant,
 };
 
-use crate::session_auth::{SessionBootstrapSummary, WebConnectConfig, cursor_negotiation_for_peer};
+use crate::session_auth::{
+    SessionBootstrapSummary, WebAuthRetryState, cursor_negotiation_for_peer,
+};
+
+/// 握手失败及是否允许调用方在全新 QUIC 连接上执行唯一的无人值守回退。
+#[derive(Debug)]
+pub(crate) struct HandshakeError {
+    pub message: String,
+    pub fallback_method: Option<AuthMethod>,
+}
+
+impl HandshakeError {
+    /// 普通握手错误默认不可重试，只有凭据拒绝路径可显式附带回退方式。
+    fn new(message: String) -> Self {
+        Self {
+            message,
+            fallback_method: None,
+        }
+    }
+}
+
+impl From<String> for HandshakeError {
+    fn from(message: String) -> Self {
+        // 传输、编码和协商错误不能复用凭据回退，避免断连后放大重试。
+        Self::new(message)
+    }
+}
 
 /// 从 QUIC 接收流精确读取一条 4 字节大端长度前缀帧（返回包含 4B 前缀的完整帧字节）。
 ///
@@ -60,16 +86,18 @@ pub(crate) async fn read_handshake_control(
     }
 }
 
-/// 执行与桌面/移动端 100% 一致的 `nndesk/1` Plane 0 握手与流协商序列：
-/// `Hello` → `AuthChallenge` → `AuthResponse` → `AuthResult` → `UpdateProfile` →
-/// 收齐 `HostInfo` / `DisplayTopology` / `NegotiateStream` → 发送 `PeerCapabilitiesExt`。
+/// 执行单次 `nndesk/1` Plane 0 握手与流协商，绝不在同一控制流提交第二个 `AuthProof`。
+///
+/// 主机在认证失败后会关闭传输；符合条件的回退由调用方根据返回错误在全新 QUIC 连接上执行，
+/// 成功后再按 `UpdateProfile` → 主机信息/拓扑/流协商 → `PeerCapabilitiesExt` 的顺序收尾。
 pub(crate) async fn perform_handshake(
-    cfg: &WebConnectConfig,
+    auth_state: &WebAuthRetryState,
     ctrl_send: &mut SendStream,
     ctrl_recv: &mut RecvStream,
     local_endpoint_id: &str,
     conn: &Connection,
-) -> Result<SessionBootstrapSummary, String> {
+) -> Result<SessionBootstrapSummary, HandshakeError> {
+    let cfg = auth_state.config();
     let hello_bytes = encode_control_frame(&cfg.build_hello()).map_err(|e| e.to_string())?;
     ctrl_send
         .write_all(&hello_bytes)
@@ -82,12 +110,26 @@ pub(crate) async fn perform_handshake(
             accepted: false,
             reason,
             ..
-        } => return Err(reason.unwrap_or_else(|| "对端拒绝接入".to_owned())),
-        other => return Err(format!("握手阶段收到非预期消息：{other:?}")),
+        } => {
+            return Err(HandshakeError::new(
+                reason.unwrap_or_else(|| "对端拒绝接入".to_owned()),
+            ));
+        }
+        other => {
+            return Err(HandshakeError::new(format!(
+                "握手阶段收到非预期消息：{other:?}"
+            )));
+        }
     };
 
     let client_nonce = *uuid::Uuid::new_v4().as_bytes();
     let auth_resp = cfg.build_auth_response(&nonce, &allowed_methods, client_nonce)?;
+    let attempted_method = match &auth_resp {
+        ControlMessage::AuthResponse(proof) => proof.method,
+        other => {
+            return Err(HandshakeError::new(format!("构造鉴权响应失败：{other:?}")));
+        }
+    };
     let auth_bytes = encode_control_frame(&auth_resp).map_err(|e| e.to_string())?;
     ctrl_send
         .write_all(&auth_bytes)
@@ -104,8 +146,22 @@ pub(crate) async fn perform_handshake(
             accepted: false,
             reason,
             ..
-        } => return Err(reason.unwrap_or_else(|| "验证码或密码错误，对端拒绝认证".to_owned())),
-        other => return Err(format!("鉴权阶段收到非预期消息：{other:?}")),
+        } => {
+            let fallback_method = auth_state.fallback_auth_method_after_failure(
+                &allowed_methods,
+                attempted_method,
+                reason.as_deref(),
+            );
+            return Err(HandshakeError {
+                message: reason.unwrap_or_else(|| "验证码或密码错误，对端拒绝认证".to_owned()),
+                fallback_method,
+            });
+        }
+        other => {
+            return Err(HandshakeError::new(format!(
+                "鉴权阶段收到非预期消息：{other:?}"
+            )));
+        }
     };
 
     // 关键约束：鉴权通过后首条必须发送 `UpdateProfile`，确保被控端 `incoming_handshake` 精确匹配
@@ -150,7 +206,7 @@ pub(crate) async fn perform_handshake(
             ControlMessage::DisplayTopology(list) => displays = list,
             ControlMessage::NegotiateStream(negotiation) => break negotiation,
             ControlMessage::SessionClosing { reason } => {
-                return Err(format!("对端关闭协商：{reason}"));
+                return Err(HandshakeError::new(format!("对端关闭协商：{reason}")));
             }
             _ => {}
         }

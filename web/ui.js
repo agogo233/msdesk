@@ -304,7 +304,7 @@ function handleControlEvent(msg) {
   }
 }
 
-/** 发起远程会话连接；连接失败时彻底退回控制台，避免黑屏画布卡死。 */
+/** 发起远程会话连接，保留分享 PIN 的显式来源；失败时彻底退回控制台，避免黑屏画布卡死。 */
 async function startSession({
   rawTarget, credential = "", authMethod = "", relayUrlOverride = "",
   hostNameHint = "", viewOnly = false, forceRelay = false, openFilesAfter = false,
@@ -328,8 +328,8 @@ async function startSession({
     state.localEndpointId = identity.endpoint_id;
     $("local-ep-display").value = identity.endpoint_id;
 
-    const { endpointId, effectiveCred, hostName, safeRelayUrls } = resolveConnectTarget({
-      wasm, rawTarget, credential, hostNameHint, relayUrlOverride,
+    const { endpointId, effectiveCred, effectiveAuthMethod, hostName, safeRelayUrls } = resolveConnectTarget({
+      wasm, rawTarget, credential, authMethod, hostNameHint, relayUrlOverride,
       pageCfg: {
         pageOrigin: window.location.origin, pageProtocol: window.location.protocol,
         serverUrl: state.settings.serverUrl, customRelayUrl: state.settings.relayUrl,
@@ -367,7 +367,7 @@ async function startSession({
     state.transport = transport;
 
     const { bootstrap } = await transport.connect({
-      endpointId, relayUrls: safeRelayUrls, authMethod, credential: effectiveCred,
+      endpointId, relayUrls: safeRelayUrls, authMethod: effectiveAuthMethod, credential: effectiveCred,
       viewOnly, forceRelay, supportsHevc: state.hevcCapable, audioEnabled: true,
       maxBitrateKbps: state.qualityProfile.maxBitrateKbps, targetFps: state.qualityProfile.targetFps,
       customIce: state.settings.customIceUrl

@@ -12,7 +12,7 @@ import {
   splitAnnexBNalus,
 } from "../web/media_codec.js";
 import { STREAM_CHUNK_BYTES, readFileIn64KiBChunks } from "../web/files.js";
-import { computeDiagProbeStats, sanitizeRelayUrlsForPage } from "../web/api.js";
+import { computeDiagProbeStats, resolveConnectTarget, sanitizeRelayUrlsForPage } from "../web/api.js";
 import { AccountAuthController } from "../web/auth_form.js";
 import {
   CursorOwnershipPolicy,
@@ -1298,7 +1298,6 @@ test("openBulkStream 失败时文件任务转 failed 且下载磁盘句柄被可
 
 test("OpusAudioPlayer.reset 清理旧解码器与排程且不主动创建 AudioContext，resolveConnectTarget 正确解析并校验", async () => {
   const { OpusAudioPlayer } = await import("../web/media.js");
-  const { resolveConnectTarget } = await import("../web/api.js");
   const { copyTextSafely, formatOsName, normalizeDeviceOs } = await import("../web/ui_icons.js");
 
   const player = new OpusAudioPlayer();
@@ -1328,12 +1327,62 @@ test("OpusAudioPlayer.reset 清理旧解码器与排程且不主动创建 AudioC
   });
   assert.equal(resolved.endpointId, "ep123");
   assert.equal(resolved.effectiveCred, "654321");
+  assert.equal(resolved.effectiveAuthMethod, "pin");
   assert.equal(resolved.hostName, "Studio");
   assert.equal(resolved.safeRelayUrls[0], "https://desk.example/relay");
 
   assert.equal(normalizeDeviceOs("Darwin"), "macos");
   assert.equal(formatOsName("windows"), "Windows");
   assert.equal(await copyTextSafely("abc"), false);
+});
+
+test("resolveConnectTarget 区分分享 PIN、粘贴自动拆填与用户输入的 6 位密码", () => {
+  const pageCfg = {
+    pageOrigin: "https://desk.example",
+    pageProtocol: "https:",
+    serverUrl: "https://desk.example",
+    customRelayUrl: "",
+  };
+  const wasm = {
+    wasm_parse_share_input: (raw) => raw.includes("nnd1:")
+      ? {
+          pin: "654321",
+          ticket: { address: { endpoint_id: "ep123" }, device_name: "Studio" },
+        }
+      : { pin: null, ticket: null, bare_endpoint_id: raw },
+  };
+
+  // 粘贴处理器把 PIN 拆填到独立输入框后，通过显式 authMethod 保留同一来源。
+  const pasted = resolveConnectTarget({
+    wasm, rawTarget: "ep123", credential: "654321", authMethod: "pin",
+    hostNameHint: "", relayUrlOverride: "", pageCfg,
+  });
+  assert.equal(pasted.effectiveAuthMethod, "pin");
+
+  // 完整分享文本仍在目标框时，相同 PIN 也属于分享凭据；不同值则是用户的新输入。
+  const shared = resolveConnectTarget({
+    wasm, rawTarget: "nnd1:abc 654321", credential: "654321",
+    hostNameHint: "", relayUrlOverride: "", pageCfg,
+  });
+  assert.equal(shared.effectiveAuthMethod, "pin");
+  const overridden = resolveConnectTarget({
+    wasm, rawTarget: "nnd1:abc 654321", credential: "999999",
+    hostNameHint: "", relayUrlOverride: "", pageCfg,
+  });
+  assert.equal(overridden.effectiveCred, "999999");
+  assert.equal(overridden.effectiveAuthMethod, "");
+
+  // 裸 EndpointId + 用户输入的 6 位数字保持自动推断；显式参数始终优先。
+  const manual = resolveConnectTarget({
+    wasm, rawTarget: "ep123", credential: "654321",
+    hostNameHint: "", relayUrlOverride: "", pageCfg,
+  });
+  assert.equal(manual.effectiveAuthMethod, "");
+  const explicit = resolveConnectTarget({
+    wasm, rawTarget: "ep123", credential: "654321", authMethod: "unattended",
+    hostNameHint: "", relayUrlOverride: "", pageCfg,
+  });
+  assert.equal(explicit.effectiveAuthMethod, "unattended");
 });
 
 test("Web 布局与桌面端同步契约及 Service Worker 预缓存完整性检查", async () => {
@@ -1347,6 +1396,8 @@ test("Web 布局与桌面端同步契约及 Service Worker 预缓存完整性检
   assert.equal(html.includes("全部设备"), false);
   assert.ok(html.includes('id="btn-nav-settings"'));
   assert.ok(html.includes('id="local-ep-display" class="field mono" readonly value="" placeholder="首次连接或登录时生成"'));
+  assert.ok(html.includes('placeholder="验证码 / PIN / 无人值守密码"'));
+  assert.ok(html.includes("6 位数字会自动兼容临时 PIN 与无人值守密码"));
   // 2. 控制中心为三分段（画质 / 视图 / 工具）+ 固定底栏，HUD 为双列网格
   assert.ok(html.includes('data-cc-tab="quality"'));
   assert.ok(html.includes('data-cc-tab="view"'));

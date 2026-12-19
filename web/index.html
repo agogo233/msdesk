@@ -71,10 +71,10 @@
               </div>
               <form id="assist-form" class="assist-bar" novalidate>
                 <input id="assist-target" class="field mono" placeholder="粘贴对端设备票据 (nnd1:...) / EndpointId / 完整分享口令" autocomplete="off" />
-                <input id="assist-cred" class="field mono" type="password" placeholder="验证码 / PIN" autocomplete="off" />
+                <input id="assist-cred" class="field mono" type="password" placeholder="验证码 / PIN / 无人值守密码" autocomplete="off" />
                 <button type="submit" id="btn-assist-connect" class="btn btn-primary">发起连接</button>
               </form>
-              <p class="hint">同账号已信任设备验证码留空即可免密直连；按 Enter 直接发起连接。</p>
+              <p class="hint">同账号已信任设备可留空免密直连；6 位数字会自动兼容临时 PIN 与无人值守密码。</p>
               <div id="recent-chips" class="chip-row" hidden></div>
             </div>
 

@@ -7,12 +7,12 @@ use nndesk_domain::{
     LinkPathMode, LocalEnvStatus, NatTopologyKind,
 };
 use nndesk_protocol::{
-    AuthMethod, BulkChannelKind, BulkFrame, ControlMessage, CursorBitmap, CursorPresentationUpdate,
-    CursorShapeUpdate, CursorStateUpdate, CursorStreamScope, DatagramPacket,
-    FEAT_CURSOR_PRESENTATION, FileTransferFrame, FrameFlags, KeyState, MobileViewportFitParams,
-    ModifierFlags, PeerCapabilitiesExtInfo, ReliableInputEvent, VideoFrameHeader,
-    WebRtcChannelKind, WebRtcSignalKind, WireVideoCodec, compute_auth_proof_digest,
-    decode_bulk_frame, encode_control_frame,
+    AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ControlMessage, CursorBitmap,
+    CursorPresentationUpdate, CursorShapeUpdate, CursorStateUpdate, CursorStreamScope,
+    DatagramPacket, FEAT_CURSOR_PRESENTATION, FileTransferFrame, FrameFlags, KeyState,
+    MobileViewportFitParams, ModifierFlags, PeerCapabilitiesExtInfo, ReliableInputEvent,
+    VideoFrameHeader, WebRtcChannelKind, WebRtcSignalKind, WireVideoCodec,
+    compute_auth_proof_digest, decode_bulk_frame, encode_control_frame,
 };
 use nndesk_web::codec::{
     STREAMING_FILE_CHUNK_BYTES, StreamingBlake3, WebDcReassembler, decode_control_frame_tolerant,
@@ -24,8 +24,9 @@ use nndesk_web::codec::{
 };
 use nndesk_web::keymap_hid::{build_key_event, dom_code_to_hid};
 use nndesk_web::session_auth::{
-    TRUSTED_PEER_CREDENTIAL, WebConnectConfig, WebCursorControlEvent,
-    cursor_control_message_to_json, cursor_negotiation_for_peer, normalize_cursor_control_message,
+    CREDENTIAL_AUTH_FAILED_REASON, TRUSTED_PEER_CREDENTIAL, WebAuthRetryState, WebConnectConfig,
+    WebCursorControlEvent, cursor_control_message_to_json, cursor_negotiation_for_peer,
+    normalize_cursor_control_message,
 };
 use nndesk_web::ticket::{
     WebPeerAddress, WebShareTicket, generate_secret_key_hex, parse_assist_share_input,
@@ -72,6 +73,40 @@ fn share_ticket_roundtrip_and_smart_pin_extract() {
     assert_eq!(decoded, ticket);
 }
 
+/// 构造鉴权回归配置；endpoint 在纯握手逻辑中不参与验证，仅填写稳定的占位值。
+fn web_config(credential: &str, auth_method: &str) -> WebConnectConfig {
+    serde_json::from_value(serde_json::json!({
+        "endpoint_id": "a".repeat(64),
+        "credential": credential,
+        "auth_method": auth_method,
+    }))
+    .expect("parse web config")
+}
+
+/// 提取认证证明，让测试直接断言线缆方法、摘要和主机验证结果。
+fn into_auth_proof(message: ControlMessage) -> AuthProof {
+    let ControlMessage::AuthResponse(proof) = message else {
+        panic!("expected AuthResponse");
+    };
+    proof
+}
+
+/// 按 `DefaultHostAuthVerifier` 的摘要规则模拟主机，以分离的 PIN 和固定密码验证回退。
+fn host_accepts_proof(
+    server_nonce: &[u8; 32],
+    proof: &AuthProof,
+    temporary_pin: &[u8],
+    unattended_password: &[u8],
+) -> bool {
+    let credential = match proof.method {
+        AuthMethod::TemporaryPin => temporary_pin,
+        AuthMethod::UnattendedPassword => unattended_password,
+        AuthMethod::TrustedPeerKey => return false,
+    };
+    let expected = compute_auth_proof_digest(server_nonce, &proof.client_nonce, credential);
+    expected.as_slice() == proof.proof_bytes.as_slice()
+}
+
 /// 验证 `nndesk/1` 鉴权配置自动推断（PIN / 无人值守 / 同账号免密 `TrustedPeerKey`）与挑战摘要一致。
 #[test]
 fn handshake_auth_modes_and_challenge_digest() {
@@ -110,6 +145,169 @@ fn handshake_auth_modes_and_challenge_digest() {
     assert_eq!(
         proof.proof_bytes,
         compute_auth_proof_digest(&server_nonce, &client_nonce, b"847291")
+    );
+}
+
+/// 6 位无人值守密码在双方法主机上仅回退一次，在仅密码主机上则立即使用正确方法。
+#[test]
+fn six_digit_unattended_password_succeeds_with_single_fallback() {
+    let cfg = web_config("654321", "");
+    let mut auth_state = WebAuthRetryState::new(cfg.clone());
+    let both = [AuthMethod::TemporaryPin, AuthMethod::UnattendedPassword];
+    let server_nonce = [0x42u8; 32];
+    let client_nonce = [0x24u8; 16];
+
+    let first = into_auth_proof(
+        auth_state
+            .config()
+            .build_auth_response(&server_nonce, &both, client_nonce)
+            .expect("first auth response"),
+    );
+    assert_eq!(first.method, AuthMethod::TemporaryPin);
+    assert!(!host_accepts_proof(
+        &server_nonce,
+        &first,
+        b"123456",
+        b"654321"
+    ));
+
+    let fallback = auth_state.fallback_auth_method_after_failure(
+        &both,
+        first.method,
+        Some(CREDENTIAL_AUTH_FAILED_REASON),
+    );
+    assert_eq!(fallback, Some(AuthMethod::UnattendedPassword));
+    assert!(auth_state.retry_with_fallback(fallback));
+
+    // 重试使用全新 challenge/client nonce，并把方法显式钉为 unattended，禁止继续级联。
+    let retry_server_nonce = [0x43u8; 32];
+    let retry_client_nonce = [0x25u8; 16];
+    let retry = into_auth_proof(
+        auth_state
+            .config()
+            .build_auth_response(&retry_server_nonce, &both, retry_client_nonce)
+            .expect("fallback auth response"),
+    );
+    assert_eq!(retry.method, AuthMethod::UnattendedPassword);
+    assert!(host_accepts_proof(
+        &retry_server_nonce,
+        &retry,
+        b"123456",
+        b"654321"
+    ));
+    assert_eq!(
+        auth_state.fallback_auth_method_after_failure(
+            &both,
+            retry.method,
+            Some(CREDENTIAL_AUTH_FAILED_REASON),
+        ),
+        None
+    );
+    assert!(!auth_state.retry_with_fallback(Some(AuthMethod::UnattendedPassword)));
+
+    let immediate = into_auth_proof(
+        cfg.build_auth_response(
+            &server_nonce,
+            &[AuthMethod::UnattendedPassword],
+            client_nonce,
+        )
+        .expect("unattended-only auth response"),
+    );
+    assert_eq!(immediate.method, AuthMethod::UnattendedPassword);
+    assert!(host_accepts_proof(
+        &server_nonce,
+        &immediate,
+        b"123456",
+        b"654321"
+    ));
+}
+
+/// 分享票据的显式 PIN 以及锁定、取消、主机拒绝等非凭据错误都不得触发换方式重试。
+#[test]
+fn explicit_pin_and_non_credential_failures_never_fallback() {
+    let both = [AuthMethod::TemporaryPin, AuthMethod::UnattendedPassword];
+    let server_nonce = [0x42u8; 32];
+    let client_nonce = [0x24u8; 16];
+    let explicit_pin = WebAuthRetryState::new(web_config("654321", "pin"));
+    let proof = into_auth_proof(
+        explicit_pin
+            .config()
+            .build_auth_response(&server_nonce, &both, client_nonce)
+            .expect("explicit pin response"),
+    );
+    assert_eq!(proof.method, AuthMethod::TemporaryPin);
+    assert!(!host_accepts_proof(
+        &server_nonce,
+        &proof,
+        b"123456",
+        b"654321"
+    ));
+    let explicit_fallback = explicit_pin.fallback_auth_method_after_failure(
+        &both,
+        proof.method,
+        Some(CREDENTIAL_AUTH_FAILED_REASON),
+    );
+    assert_eq!(explicit_fallback, None);
+    assert!(!explicit_pin.clone().retry_with_fallback(explicit_fallback));
+    assert!(
+        !explicit_pin
+            .clone()
+            .retry_with_fallback(Some(AuthMethod::UnattendedPassword))
+    );
+
+    let automatic = WebAuthRetryState::new(web_config("654321", ""));
+    for reason in [
+        Some("认证尝试过多，已锁定 5 秒"),
+        Some("操作已取消"),
+        Some("被控端用户拒绝接入"),
+        Some("被控端已关闭他人远程协助"),
+        Some("未知拒绝原因"),
+        None,
+    ] {
+        assert_eq!(
+            automatic.fallback_auth_method_after_failure(&both, AuthMethod::TemporaryPin, reason),
+            None,
+            "reason must not retry: {reason:?}"
+        );
+    }
+}
+
+/// 错误的 6 位凭据最多产生 TemporaryPin + UnattendedPassword 两次证明，绝不无限重试。
+#[test]
+fn wrong_six_digit_credential_stops_after_one_fallback() {
+    let both = [AuthMethod::TemporaryPin, AuthMethod::UnattendedPassword];
+    let mut auth_state = WebAuthRetryState::new(web_config("000000", ""));
+    let mut attempts = Vec::new();
+
+    loop {
+        assert!(attempts.len() < 2, "fallback exceeded one retry");
+        let attempt_index = attempts.len() as u8;
+        let server_nonce = [0x50u8 + attempt_index; 32];
+        let client_nonce = [0x60u8 + attempt_index; 16];
+        let proof = into_auth_proof(
+            auth_state
+                .config()
+                .build_auth_response(&server_nonce, &both, client_nonce)
+                .expect("auth response"),
+        );
+        attempts.push(proof.method);
+        if host_accepts_proof(&server_nonce, &proof, b"123456", b"654321") {
+            break;
+        }
+        let fallback = auth_state.fallback_auth_method_after_failure(
+            &both,
+            proof.method,
+            Some(CREDENTIAL_AUTH_FAILED_REASON),
+        );
+        if !auth_state.retry_with_fallback(fallback) {
+            break;
+        }
+        assert_eq!(attempts.len(), 1, "only the first failure may retry");
+    }
+
+    assert_eq!(
+        attempts,
+        vec![AuthMethod::TemporaryPin, AuthMethod::UnattendedPassword]
     );
 }
 

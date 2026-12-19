@@ -112,6 +112,8 @@ export function renderRecentChips() {
     pickBtn.title = item.target;
     pickBtn.onclick = () => {
       $("assist-target").value = item.target;
+      // 最近目标不携带凭据来源，清除旧分享 PIN 标记，避免污染本次用户输入。
+      delete $("assist-cred").dataset.authMethod;
       $("assist-cred").focus();
     };
     const delBtn = document.createElement("button");
@@ -293,7 +295,7 @@ export async function syncAccountAndDevices(state, showToast, quiet = false) {
 }
 
 /**
- * 绑定主控制台顶栏/侧栏导航、表单回车提交、协助口令智能拆分、设备快捷工具与设置自动保存事件。
+ * 绑定主控制台事件与协助口令智能拆分；自动拆填的分享 PIN 保留显式来源，手工编辑后立即失效。
  */
 export function wireConsoleEvents({ state, applyTheme, showToast, startSession }) {
   const toggleTopView = (target) => {
@@ -357,20 +359,31 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
       }
     });
 
+  // 手工编辑任一输入框都清除自动拆填来源，确保用户输入的 6 位密码仍可自动回退。
+  const clearAssistAuthMethod = () => { delete $("assist-cred").dataset.authMethod; };
+  $("assist-target").addEventListener("input", clearAssistAuthMethod);
+  $("assist-cred").addEventListener("input", clearAssistAuthMethod);
   $("assist-target").addEventListener("paste", () => {
     setTimeout(async () => {
       try {
         const wasm = await ensureWasmLoaded();
         const parsed = wasm.wasm_parse_share_input($("assist-target").value);
         if (parsed.target) $("assist-target").value = parsed.target;
-        if (parsed.pin && !$("assist-cred").value) $("assist-cred").value = parsed.pin;
+        if (parsed.pin && (!$("assist-cred").value || $("assist-cred").value === parsed.pin)) {
+          $("assist-cred").value = parsed.pin;
+          $("assist-cred").dataset.authMethod = "pin";
+        }
       } catch {}
     }, 0);
   });
   $("assist-form").onsubmit = (e) => {
     e.preventDefault();
     withButtonBusy($("btn-assist-connect"), "连接中...", () =>
-      startSession({ rawTarget: $("assist-target").value, credential: $("assist-cred").value })
+      startSession({
+        rawTarget: $("assist-target").value,
+        credential: $("assist-cred").value,
+        authMethod: $("assist-cred").dataset.authMethod || "",
+      })
     );
   };
   $("btn-copy-local-ep").onclick = async () => {
