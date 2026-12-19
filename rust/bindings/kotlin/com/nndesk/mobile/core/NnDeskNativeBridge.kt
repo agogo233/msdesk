@@ -41,13 +41,32 @@ object NnDeskNativeBridge {
         surface: Surface,
         widthPx: Int,
         heightPx: Int,
-    )
+    ): Long
 
     /**
      * 在 `SurfaceHolder.Callback.surfaceDestroyed` 时同步立即停机释放 `AMediaCodec` 与 `ANativeWindow`，杜绝退后台崩溃。
      */
     @JvmStatic
     external fun nativeDetachVideoSurface(sessionHandle: Long)
+
+    /**
+     * 在 Choreographer `doFrame` 内同步读取当前 Surface 的 pending release 水位；无匹配帧返回 0。
+     */
+    @JvmStatic
+    external fun nativeCaptureSurfaceReleaseWatermark(
+        sessionHandle: Long,
+        surfaceGeneration: Long,
+    ): Long
+
+    /**
+     * 只提交 `cutoffWatermark` 及之前释放的帧；返回 `false` 表示代次失效、无匹配帧或 cutoff 为 0。
+     */
+    @JvmStatic
+    external fun nativeCommitSurfacePresentation(
+        sessionHandle: Long,
+        surfaceGeneration: Long,
+        cutoffWatermark: Long,
+    ): Boolean
 
     /**
      * 从会话无锁音频缓冲拉取 48kHz 双声道交错 PCM16 播放帧（`outInterleavedPcm16.size >= framesPerChannel * 2`）。

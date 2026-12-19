@@ -4,14 +4,17 @@
 //! @author kongweiguang
 
 use std::{
-    sync::{Arc, atomic::Ordering},
+    collections::BTreeSet,
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use nndesk_domain::{SessionGeneration, compute_rtt_stats};
+use nndesk_application::ViewerCursorCoordinator;
+use nndesk_domain::{CursorCaptureMode, CursorPresentation, SessionGeneration, compute_rtt_stats};
 use nndesk_protocol::{
-    ClipboardPayload, ControlMessage, DatagramPacket, IdrReason, PeerCapabilitiesExtInfo,
-    SystemControlKind,
+    ClipboardPayload, ControlMessage, CursorBitmap, CursorPresentationUpdate, CursorShapeUpdate,
+    CursorStateUpdate, CursorStreamScope, DatagramPacket, FEAT_CURSOR_PRESENTATION, IdrReason,
+    PeerCapabilitiesExtInfo, SystemControlKind,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -19,10 +22,253 @@ pub use crate::session::telemetry::{
     TelemetryExtFields, TelemetryMediaSample, build_telemetry_snapshot,
     build_telemetry_snapshot_with_ext, is_service_takeover_ack,
 };
-use crate::session::{MobileRemoteSession, telemetry::refresh_session_telemetry};
+use crate::{
+    session::{MobileRemoteSession, telemetry::refresh_session_telemetry},
+    types::MobileCursorSnapshot,
+};
 
 /// 两次自动 `RequestIdr` 之间的最小节流窗口，避免弱网抖动时连续风暴刷爆关键帧。
 const IDR_REQUEST_THROTTLE: Duration = Duration::from_millis(350);
+
+/// 单个连接代次内共享的光标协调状态。控制泵负责协议状态，视频泵只推进帧门限，
+/// 因而旧代次取消后不会把待迁移队列或形状缓存带入重连后的新泵。
+#[derive(Debug)]
+pub struct MobileCursorPumpState {
+    coordinator: ViewerCursorCoordinator,
+    generation: SessionGeneration,
+    peer_capabilities: Option<PeerCapabilitiesExtInfo>,
+    cancellation: Option<CancellationToken>,
+    hold_overlay: bool,
+    authoritative_displays: BTreeSet<u16>,
+}
+
+impl MobileCursorPumpState {
+    /// 创建指定代次的空光标状态，并立即应用握手时已经得到的对端能力。
+    pub fn new(
+        generation: SessionGeneration,
+        peer_capabilities: Option<PeerCapabilitiesExtInfo>,
+    ) -> Self {
+        let mut state = Self {
+            coordinator: ViewerCursorCoordinator::new(),
+            generation,
+            peer_capabilities: None,
+            cancellation: None,
+            hold_overlay: false,
+            authoritative_displays: BTreeSet::new(),
+        };
+        state.reset_for_connection(generation, peer_capabilities);
+        state.hold_overlay = false;
+        state
+    }
+
+    /// 重连使用保守初始态：在新代次确认前保持隐藏，避免旧视频帧与新回退箭头短暂叠加。
+    pub fn new_for_reconnect(
+        generation: SessionGeneration,
+        peer_capabilities: Option<PeerCapabilitiesExtInfo>,
+    ) -> Self {
+        let mut state = Self::new(generation, peer_capabilities);
+        state.hold_overlay = true;
+        state
+    }
+
+    /// 清空跨连接状态；新代次必须重新确认呈现、可见性与形状，旧位图不得复用。
+    pub fn reset_for_connection(
+        &mut self,
+        generation: SessionGeneration,
+        peer_capabilities: Option<PeerCapabilitiesExtInfo>,
+    ) {
+        self.generation = generation;
+        self.peer_capabilities = peer_capabilities.clone();
+        self.hold_overlay = true;
+        self.authoritative_displays.clear();
+        self.coordinator.reset_for_connection(generation.0);
+        self.configure_peer(peer_capabilities.as_ref());
+    }
+
+    /// 同代次刷新对端能力；只作废旧 Authority，保留协调器内已呈现帧水位。
+    pub fn set_peer_capabilities(&mut self, ext: PeerCapabilitiesExtInfo) {
+        let ownership_changed = self.peer_capabilities.as_ref().is_none_or(|previous| {
+            previous.supports(FEAT_CURSOR_PRESENTATION) != ext.supports(FEAT_CURSOR_PRESENTATION)
+                || previous.capture_backend != ext.capture_backend
+        });
+        if ownership_changed {
+            self.hold_overlay = true;
+            self.authoritative_displays.clear();
+        }
+        self.peer_capabilities = Some(ext.clone());
+        // Wave 5A 的同代次刷新会清理旧 Ownership/形状，但保留 last_presented_frame_seq。
+        // 绝不能在这里 reset_for_connection，否则首帧后的 presentation 会永久变成未来待提升。
+        self.configure_peer(Some(&ext));
+    }
+
+    /// 将能力位与后端标签交给共享协调器，由它判断同代次刷新并保留帧水位。
+    fn configure_peer(&mut self, ext: Option<&PeerCapabilitiesExtInfo>) {
+        let supports_presentation = ext.is_some_and(|info| info.supports(FEAT_CURSOR_PRESENTATION));
+        self.coordinator.set_peer_capabilities(
+            supports_presentation,
+            ext.map(|info| info.capture_backend.as_str()),
+        );
+    }
+
+    /// 接受现代呈现迁移；只有协调器真正提交的 presentation epoch 才能释放重连保护。
+    pub fn on_presentation_update(&mut self, update: CursorPresentationUpdate) -> Option<u16> {
+        let display_id = cursor_stream_display_id(&update.stream);
+        let accepted = self.coordinator.on_presentation_changed(update, None);
+        if accepted {
+            self.mark_confirmed_presentation(display_id);
+        }
+        accepted.then_some(display_id)
+    }
+
+    /// 接受现代光标状态；形状 ID 与位图统一由协调器的 confirmed epoch 读取。
+    pub fn on_cursor_state(&mut self, update: CursorStateUpdate) -> Option<u16> {
+        let display_id = cursor_stream_display_id(&update.stream);
+        if self.coordinator.on_cursor_state(update) {
+            if self.coordinator.remote_visibility(display_id).is_some() {
+                self.authoritative_displays.insert(display_id);
+            }
+            Some(display_id)
+        } else {
+            None
+        }
+    }
+
+    /// 接受旧版形状消息；现代对端混入旧消息时由协调器拒绝，避免双 Ownership。
+    pub fn on_legacy_cursor_shape(&mut self, display_id: u16, shape: CursorShapeUpdate) -> bool {
+        if self.coordinator.on_legacy_cursor_shape(display_id, shape) {
+            self.authoritative_displays.insert(display_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 记录已实际呈现的帧，并由协调器在同一把锁内推进水位与到期迁移。
+    pub fn on_frame_presented(&mut self, display_id: u16, presented_frame_seq: u64) -> bool {
+        let changed = self
+            .coordinator
+            .on_frame_presented(display_id, presented_frame_seq);
+        if changed {
+            self.authoritative_displays.insert(display_id);
+        }
+        // 即使本次没有状态翻转，已提交的 modern epoch 也是独立的权威证据。
+        self.mark_confirmed_presentation(display_id);
+        changed
+    }
+
+    /// 以 Wave 4A 的确认识别替代语义 diff；默认 Excluded + NativeLocal 也能确认为权威。
+    fn mark_confirmed_presentation(&mut self, display_id: u16) {
+        if self
+            .coordinator
+            .confirmed_presentation_epoch(display_id)
+            .is_some()
+        {
+            self.authoritative_displays.insert(display_id);
+        }
+    }
+
+    /// 返回当前代次，供回调发送前拒绝迟到的旧泵状态。
+    pub fn generation(&self) -> SessionGeneration {
+        self.generation
+    }
+
+    /// 绑定当前泵的取消令牌，重连时拒绝已经失效的旧代次回调。
+    fn bind_cancellation(&mut self, cancel: CancellationToken) {
+        self.cancellation = Some(cancel);
+    }
+
+    /// 在快照锁内读取取消状态，避免跨 FFI 回调持锁或等待异步任务。
+    fn is_cancelled(&self) -> bool {
+        self.cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    /// 将协调器状态归一化为既有 UniFFI 光标回调，embedded/hidden 统一映射为不可见。
+    pub fn snapshot(&self, display_id: u16) -> MobileCursorSnapshot {
+        let presentation_confirmed = self
+            .coordinator
+            .confirmed_presentation_epoch(display_id)
+            .is_some();
+        if self.hold_overlay
+            && !presentation_confirmed
+            && !self.authoritative_displays.contains(&display_id)
+        {
+            return MobileCursorSnapshot::hidden();
+        }
+        // modern 对端在首个 presentation epoch 前使用 Excluded 默认态；
+        // 后端标签仍需传给共享协调器，用于检测同代次能力变化。
+        let capture_mode = if !presentation_confirmed
+            && self
+                .peer_capabilities
+                .as_ref()
+                .is_some_and(|info| info.supports(FEAT_CURSOR_PRESENTATION))
+        {
+            CursorCaptureMode::Excluded
+        } else {
+            self.coordinator.effective_capture_mode(display_id)
+        };
+        // 移动状态锁排除了并发写入，两次只读调用必然取自同一个 confirmed epoch。
+        let shape_id = self.coordinator.confirmed_shape_id(display_id).unwrap_or(0);
+        let shape = self.coordinator.current_shape(display_id);
+        cursor_snapshot(
+            capture_mode,
+            self.coordinator.confirmed_presentation(display_id),
+            self.coordinator.remote_visibility(display_id),
+            shape_id,
+            shape.as_deref(),
+        )
+    }
+}
+
+/// 将协议流 Scope 映射到移动端单视口使用的显示器槽位。
+fn cursor_stream_display_id(stream: &CursorStreamScope) -> u16 {
+    match stream {
+        CursorStreamScope::Display { display_id, .. } => *display_id,
+        CursorStreamScope::AppWindow { stream_slot, .. } => *stream_slot,
+    }
+}
+
+/// 在既有 FFI 字段内表达单一 Ownership，嵌入和隐藏共用不可见快照而不新增字段。
+fn cursor_snapshot(
+    capture_mode: CursorCaptureMode,
+    presentation: CursorPresentation,
+    remote_visible: Option<bool>,
+    shape_id: u64,
+    shape: Option<&CursorBitmap>,
+) -> MobileCursorSnapshot {
+    // 视频内嵌与明确 Hidden 由呈现所有权抑制叠加；只有 Separate 的远端可见性才是权威隐藏信号。
+    // Excluded + NativeLocal 表示使用本地指针，旧端或异常观察中的 visible=false 不得误藏回退箭头。
+    let embedded_ownership = capture_mode == CursorCaptureMode::Embedded
+        || presentation == CursorPresentation::EmbeddedVideo;
+    let explicitly_hidden = presentation == CursorPresentation::Hidden
+        || (capture_mode == CursorCaptureMode::Separate && remote_visible == Some(false));
+    if embedded_ownership || explicitly_hidden {
+        return MobileCursorSnapshot::hidden();
+    }
+
+    let visible = if capture_mode == CursorCaptureMode::Separate {
+        remote_visible.unwrap_or(true)
+    } else {
+        true
+    };
+    let Some(shape) = shape else {
+        return if visible {
+            MobileCursorSnapshot::fallback()
+        } else {
+            MobileCursorSnapshot::hidden()
+        };
+    };
+    MobileCursorSnapshot {
+        shape_id: shape_id as i64,
+        visible,
+        width: i32::from(shape.width),
+        height: i32::from(shape.height),
+        hotspot_x: i32::from(shape.hotspot_x),
+        hotspot_y: i32::from(shape.hotspot_y),
+        rgba_pixels: shape.rgba_pixels.clone(),
+    }
+}
 
 /// 启动指定会话代次的 Plane 0 / Plane 1 / Plane 2 并发接收与遥测心跳泵。
 pub(crate) fn spawn_session_pumps(
@@ -30,16 +276,44 @@ pub(crate) fn spawn_session_pumps(
     generation: SessionGeneration,
     cancel: CancellationToken,
 ) {
+    let peer_capabilities = session
+        .orchestrator
+        .remote_capabilities_ext()
+        .or_else(|| session.rpc_hub.remote_capabilities_ext());
+    spawn_session_pumps_with_cursor_state(
+        session,
+        generation,
+        cancel,
+        MobileCursorPumpState::new(generation, peer_capabilities),
+    );
+}
+
+/// 使用调用方显式创建的全新光标代次启动三平面泵，重连路径借此清空旧形状缓存。
+pub(crate) fn spawn_session_pumps_with_cursor_state(
+    session: &Arc<MobileRemoteSession>,
+    generation: SessionGeneration,
+    cancel: CancellationToken,
+    cursor_state: MobileCursorPumpState,
+) {
     let Some(transport) = session.orchestrator.active_transport() else {
         return;
     };
+    let cursor_state = Arc::new(Mutex::new(cursor_state));
+    cursor_state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .bind_cancellation(cancel.clone());
+    if let Some(display_id) = session.orchestrator.snapshot().active_display_id {
+        emit_cursor_snapshot(session, &cursor_state, display_id);
+    }
     let handle = session.runtime.tokio_rt.handle();
 
     let s_ctrl = Arc::clone(session);
     let t_ctrl = Arc::clone(&transport);
     let c_ctrl = cancel.child_token();
+    let cursor_ctrl = Arc::clone(&cursor_state);
     handle.spawn(async move {
-        run_control_pump(s_ctrl, t_ctrl, generation, c_ctrl).await;
+        run_control_pump(s_ctrl, t_ctrl, generation, c_ctrl, cursor_ctrl).await;
     });
 
     let s_dgram = Arc::clone(session);
@@ -53,8 +327,41 @@ pub(crate) fn spawn_session_pumps(
     let t_vid = transport;
     let c_vid = cancel;
     handle.spawn(async move {
-        run_video_pump(s_vid, t_vid, c_vid).await;
+        run_video_pump(s_vid, t_vid, c_vid, generation, cursor_state).await;
     });
+}
+
+/// 只向当前代次的活动显示器推送光标，禁止旧泵或非活动屏幕覆盖手机上的光标状态。
+fn emit_cursor_snapshot(
+    session: &Arc<MobileRemoteSession>,
+    cursor_state: &Arc<Mutex<MobileCursorPumpState>>,
+    display_id: u16,
+) {
+    let core = session.orchestrator.snapshot();
+    if core.active_display_id.unwrap_or(0) != display_id {
+        return;
+    }
+    let snapshot = {
+        let state = cursor_state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.generation() != core.generation || state.is_cancelled() {
+            return;
+        }
+        state.snapshot(display_id)
+    };
+    session.listener.on_cursor_updated(snapshot);
+}
+
+/// 拓扑与能力更新共用活动显示器入口，避免各分支分别猜测显示器 ID。
+fn emit_active_cursor_snapshot(
+    session: &Arc<MobileRemoteSession>,
+    cursor_state: &Arc<Mutex<MobileCursorPumpState>>,
+) {
+    let display_id = session
+        .orchestrator
+        .snapshot()
+        .active_display_id
+        .unwrap_or(0);
+    emit_cursor_snapshot(session, cursor_state, display_id);
 }
 
 async fn run_control_pump(
@@ -62,6 +369,7 @@ async fn run_control_pump(
     transport: Arc<dyn nndesk_application::ports::transport::PeerTransport>,
     generation: SessionGeneration,
     cancel: CancellationToken,
+    cursor_state: Arc<Mutex<MobileCursorPumpState>>,
 ) {
     loop {
         let inbound = tokio::select! {
@@ -73,7 +381,9 @@ async fn run_control_pump(
                 session.on_remote_session_closing(generation, reason).await;
                 break;
             }
-            Ok(Some(msg)) => handle_inbound_control(&session, &transport, generation, msg).await,
+            Ok(Some(msg)) => {
+                handle_inbound_control(&session, &transport, generation, msg, &cursor_state).await;
+            }
             Ok(None) => {
                 session
                     .on_transport_dropped(generation, "远端已关闭控制连接")
@@ -101,6 +411,7 @@ async fn handle_inbound_control(
     transport: &Arc<dyn nndesk_application::ports::transport::PeerTransport>,
     generation: SessionGeneration,
     msg: ControlMessage,
+    cursor_state: &Arc<Mutex<MobileCursorPumpState>>,
 ) {
     match msg {
         ControlMessage::P2pUpgradeSignal(msg) => transport.handle_p2p_upgrade_signal(msg),
@@ -115,11 +426,13 @@ async fn handle_inbound_control(
             }
             session.run_adaptive_topology_action(action).await;
             session.emit_snapshot_changed();
+            emit_active_cursor_snapshot(session, cursor_state);
         }
         ControlMessage::NegotiateStream(negotiated) => {
             let width = negotiated.width as i32;
             let height = negotiated.height as i32;
-            let display_id = i32::from(negotiated.display_id);
+            let cursor_display_id = negotiated.display_id;
+            let display_id = i32::from(cursor_display_id);
             session.media_engine.update_stream_params(
                 negotiated.selected_codec,
                 negotiated.width,
@@ -132,6 +445,7 @@ async fn handle_inbound_control(
                 .listener
                 .on_video_size_changed(display_id, width, height);
             session.emit_snapshot_changed();
+            emit_cursor_snapshot(session, cursor_state, cursor_display_id);
         }
         ControlMessage::HostInfo {
             host_os,
@@ -147,7 +461,36 @@ async fn handle_inbound_control(
             session.emit_snapshot_changed();
         }
         ControlMessage::CursorShape(cursor) => {
-            session.listener.on_cursor_updated(cursor.into());
+            let display_id = session
+                .orchestrator
+                .snapshot()
+                .active_display_id
+                .unwrap_or(0);
+            let accepted = cursor_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .on_legacy_cursor_shape(display_id, cursor);
+            if accepted {
+                emit_cursor_snapshot(session, cursor_state, display_id);
+            }
+        }
+        ControlMessage::CursorPresentationChanged(update) => {
+            let display_id = cursor_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .on_presentation_update(update);
+            if let Some(display_id) = display_id {
+                emit_cursor_snapshot(session, cursor_state, display_id);
+            }
+        }
+        ControlMessage::CursorState(update) => {
+            let display_id = cursor_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .on_cursor_state(update);
+            if let Some(display_id) = display_id {
+                emit_cursor_snapshot(session, cursor_state, display_id);
+            }
         }
         ControlMessage::ClipboardUpdate(ClipboardPayload::Text(text)) => {
             session.listener.on_remote_clipboard_text(text);
@@ -169,6 +512,10 @@ async fn handle_inbound_control(
                 hw_encode,
                 capture_backend,
             };
+            cursor_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set_peer_capabilities(ext.clone());
             session.runtime.lightweight_pool.record_peer_tier(
                 &session.target_endpoint(),
                 crate::runtime::control_rpc::PeerProtocolTier::ConfirmedV3(ext.clone()),
@@ -177,6 +524,7 @@ async fn handle_inbound_control(
             let _ = session
                 .orchestrator
                 .update_remote_capabilities_ext(generation, ext);
+            emit_active_cursor_snapshot(session, cursor_state);
             if first_time {
                 let _ = session
                     .orchestrator
@@ -351,11 +699,14 @@ async fn run_video_pump(
     session: Arc<MobileRemoteSession>,
     transport: Arc<dyn nndesk_application::ports::transport::PeerTransport>,
     cancel: CancellationToken,
+    generation: SessionGeneration,
+    cursor_state: Arc<Mutex<MobileCursorPumpState>>,
 ) {
     let mut last_idr_req_at: Option<Instant> = None;
     let mut fps_window_start = Instant::now();
     let mut frames_in_window = 0u32;
     let mut bytes_in_window = 0u64;
+    let mut rendered_frame_rx = session.media_engine.subscribe_rendered_frames();
 
     loop {
         let next_frame = tokio::select! {
@@ -379,6 +730,30 @@ async fn run_video_pump(
                 }
                 continue;
             }
+            rendered = rendered_frame_rx.recv() => {
+                match rendered {
+                    Ok(identity) => {
+                        let surface_is_current = identity.surface_generation.is_none_or(|surface| {
+                            session.media_engine.sink_generation() == surface
+                        });
+                        if identity.generation == generation.0
+                            && surface_is_current
+                            && session.orchestrator.snapshot().generation == generation
+                        {
+                            let presentation_changed = cursor_state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .on_frame_presented(identity.display_id, identity.frame_seq);
+                            if presentation_changed {
+                                emit_cursor_snapshot(&session, &cursor_state, identity.display_id);
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+                continue;
+            }
             frame = transport.recv_video_frame() => frame,
         };
         let frame = match next_frame {
@@ -394,7 +769,9 @@ async fn run_video_pump(
                 .store(header.encode_time_us, Ordering::Relaxed);
         }
 
-        let outcome = session.media_engine.push_video_frame(&header, &payload);
+        let outcome = session
+            .media_engine
+            .push_video_frame_for_generation(&header, &payload, generation);
         session
             .latest_decode_us
             .store(outcome.decode_time_us, Ordering::Relaxed);

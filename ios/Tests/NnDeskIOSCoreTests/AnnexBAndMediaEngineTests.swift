@@ -245,4 +245,193 @@ final class AnnexBAndMediaEngineTests: XCTestCase {
             XCTAssertEqual(dims[1].1, 368)
         }
     }
+
+    /// 无头样例构造只是诊断成功，不能冒充真实渲染输出并推进光标呈现边界。
+    func testHeadlessRendererDoesNotEmitRenderedFrameCallback() async throws {
+        final class RenderedRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [(Int32, UInt64, UInt64)] = []
+
+            func append(_ displayId: Int32, _ frameSeq: UInt64, _ generation: UInt64) {
+                lock.withLock { values.append((displayId, frameSeq, generation)) }
+            }
+
+            var snapshot: [(Int32, UInt64, UInt64)] {
+                lock.withLock { values }
+            }
+        }
+
+        let recorder = RenderedRecorder()
+        let engine = SampleBufferVideoRendererEngine()
+        engine.setRenderedFrameHandler { displayId, frameSeq, generation in
+            recorder.append(displayId, frameSeq, generation)
+        }
+        let idr = Data([
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1F, 0xDA, 0x01, 0x40, 0x16, 0xE4,
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xA0,
+        ])
+        engine.enqueueEncodedFrame(
+            EncodedVideoFramePacket(
+                codec: .h264,
+                width: 1280,
+                height: 720,
+                isKeyframe: true,
+                timestampUs: 16_000,
+                annexBData: idr,
+                displayId: 3,
+                frameSeq: 42,
+                connectionGeneration: 7
+            )
+        )
+        for _ in 0..<30 where engine.renderedFrameCount < 1 {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(engine.renderedFrameCount, 1)
+        XCTAssertTrue(recorder.snapshot.isEmpty)
+    }
+
+    /// enqueue 只进入 pending；必须等单调显示时间到达且 PTS 已映射到期，才返回对应身份。
+    func testPresentationTrackerWaitsForRealDisplayProgress() {
+        var tracker = PresentationProgressTracker()
+        tracker.enqueue(
+            frame: presentationFrame(timestampUs: 1_000, frameSeq: 42),
+            enqueuedUptimeUs: 10_000
+        )
+
+        XCTAssertEqual(tracker.pendingCount, 1)
+        XCTAssertTrue(tracker.acknowledge(presentedUptimeUs: 9_999).isEmpty)
+        let acknowledged = tracker.acknowledge(presentedUptimeUs: 10_000)
+        XCTAssertEqual(acknowledged.count, 1)
+        XCTAssertEqual(acknowledged[0].displayId, 3)
+        XCTAssertEqual(acknowledged[0].frameSeq, 42)
+        XCTAssertEqual(acknowledged[0].connectionGeneration, 7)
+        XCTAssertEqual(acknowledged[0].presentationTimestampUs, 1_000)
+        XCTAssertEqual(tracker.pendingCount, 0)
+        XCTAssertTrue(tracker.acknowledge(presentedUptimeUs: 10_000).isEmpty)
+    }
+
+    /// 未来 PTS 不能被后续帧跳过；尚未到期的身份必须继续等待显示时间。
+    func testPresentationTrackerPreservesPtsAndBurstOrdering() {
+        var tracker = PresentationProgressTracker()
+        tracker.enqueue(
+            frame: presentationFrame(timestampUs: 1_000, frameSeq: 1),
+            enqueuedUptimeUs: 10_000
+        )
+        tracker.enqueue(
+            frame: presentationFrame(timestampUs: 2_000, frameSeq: 2),
+            enqueuedUptimeUs: 10_016
+        )
+
+        let firstTick = tracker.acknowledge(presentedUptimeUs: 10_016)
+        XCTAssertEqual(firstTick.map(\.frameSeq), [1])
+        XCTAssertEqual(tracker.pendingCount, 1)
+        XCTAssertTrue(tracker.acknowledge(presentedUptimeUs: 10_017).isEmpty)
+        let secondTick = tracker.acknowledge(presentedUptimeUs: 11_000)
+        XCTAssertEqual(secondTick.map(\.frameSeq), [2])
+        XCTAssertEqual(tracker.pendingCount, 0)
+    }
+
+    /// 强显示输出合并所有已到期身份并只发最高 frameSeq；旧 cutoff 之后的第三帧必须留待下次显示推进。
+    func testPresentationTrackerCoalescesEligibleFramesAndKeepsPostCutoffPending() {
+        var tracker = PresentationProgressTracker()
+        tracker.enqueue(
+            frame: presentationFrame(timestampUs: 1_000, frameSeq: 1),
+            enqueuedUptimeUs: 10_000
+        )
+        tracker.enqueue(
+            frame: presentationFrame(timestampUs: 1_001, frameSeq: 2),
+            enqueuedUptimeUs: 10_016
+        )
+        // 第三帧的入队时间晚于本次观察 cutoff，不能被旧显示采样提前确认。
+        tracker.enqueue(
+            frame: presentationFrame(timestampUs: 1_002, frameSeq: 3),
+            enqueuedUptimeUs: 10_032
+        )
+
+        let coalesced = tracker.acknowledge(presentedUptimeUs: 10_016, coalescing: true)
+        XCTAssertEqual(coalesced.map(\.frameSeq), [2])
+        XCTAssertEqual(tracker.pendingCount, 1)
+
+        let nextAdvance = tracker.acknowledge(presentedUptimeUs: 10_032, coalescing: true)
+        XCTAssertEqual(nextAdvance.map(\.frameSeq), [3])
+        XCTAssertEqual(tracker.pendingCount, 0)
+
+        // 迟到的低序号不得让已确认边界回退。
+        tracker.enqueue(
+            frame: presentationFrame(timestampUs: 1_003, frameSeq: 2),
+            enqueuedUptimeUs: 10_048
+        )
+        XCTAssertTrue(tracker.acknowledge(presentedUptimeUs: 10_048, coalescing: true).isEmpty)
+        XCTAssertEqual(tracker.pendingCount, 0)
+    }
+
+    /// 旧系统没有强显示缓冲信号时仍逐帧保守确认，不把高 FPS 积压一次性跳到最新帧。
+    func testPresentationTrackerLegacyFallbackRemainsConservative() {
+        var tracker = PresentationProgressTracker()
+        tracker.enqueue(
+            frame: presentationFrame(timestampUs: 1_000, frameSeq: 1),
+            enqueuedUptimeUs: 10_000
+        )
+        tracker.enqueue(
+            frame: presentationFrame(timestampUs: 1_001, frameSeq: 2),
+            enqueuedUptimeUs: 10_016
+        )
+
+        let firstTick = tracker.acknowledge(presentedUptimeUs: 10_016, coalescing: false)
+        XCTAssertEqual(firstTick.map(\.frameSeq), [1])
+        XCTAssertEqual(tracker.pendingCount, 1)
+        let secondTick = tracker.acknowledge(presentedUptimeUs: 10_017, coalescing: false)
+        XCTAssertEqual(secondTick.map(\.frameSeq), [2])
+        XCTAssertEqual(tracker.pendingCount, 0)
+    }
+
+    /// flush／代次变化清空旧身份，另一 display 的未来帧不会被本 display 的进度释放。
+    func testPresentationTrackerInvalidateAndDisplayIsolation() {
+        var tracker = PresentationProgressTracker()
+        tracker.enqueue(
+            frame: presentationFrame(timestampUs: 1_000, displayId: 1, frameSeq: 10),
+            enqueuedUptimeUs: 10_000
+        )
+        tracker.enqueue(
+            frame: presentationFrame(timestampUs: 20_000, displayId: 2, frameSeq: 20),
+            enqueuedUptimeUs: 10_000
+        )
+        let firstTick = tracker.acknowledge(presentedUptimeUs: 10_000)
+        XCTAssertEqual(firstTick.map(\.displayId), [1])
+        XCTAssertEqual(tracker.pendingCount, 1)
+
+        let oldGeneration = tracker.generation
+        tracker.invalidate()
+        XCTAssertNotEqual(tracker.generation, oldGeneration)
+        XCTAssertEqual(tracker.pendingCount, 0)
+        XCTAssertTrue(tracker.acknowledge(presentedUptimeUs: 30_000).isEmpty)
+
+        tracker.enqueue(
+            frame: presentationFrame(timestampUs: 1_000, displayId: 2, frameSeq: 21),
+            enqueuedUptimeUs: 40_000
+        )
+        let newGenerationFrame = tracker.acknowledge(presentedUptimeUs: 40_000)
+        XCTAssertEqual(newGenerationFrame.map(\.frameSeq), [21])
+        XCTAssertEqual(newGenerationFrame[0].rendererGeneration, tracker.generation)
+    }
+
+    private func presentationFrame(
+        timestampUs: UInt64,
+        displayId: Int32 = 3,
+        frameSeq: UInt64,
+        generation: UInt64 = 7
+    ) -> EncodedVideoFramePacket {
+        EncodedVideoFramePacket(
+            codec: .h264,
+            width: 16,
+            height: 16,
+            isKeyframe: true,
+            timestampUs: timestampUs,
+            annexBData: Data([0x65]),
+            displayId: displayId,
+            frameSeq: frameSeq,
+            connectionGeneration: generation
+        )
+    }
 }

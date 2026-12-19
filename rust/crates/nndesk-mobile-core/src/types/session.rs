@@ -376,6 +376,32 @@ pub struct MobileCursorSnapshot {
     pub rgba_pixels: Vec<u8>,
 }
 
+impl MobileCursorSnapshot {
+    /// 返回不绘制任何叠加光标的快照。嵌入视频、远端隐藏及重连复位共用此值，
+    /// 避免新增 UniFFI 字段的同时让 `shape_id == 0` 重新触发回退箭头。
+    pub fn hidden() -> Self {
+        Self::empty(false)
+    }
+
+    /// 返回尚无位图时使用的本地矢量回退快照；仅在未嵌入且未被远端隐藏时使用。
+    pub fn fallback() -> Self {
+        Self::empty(true)
+    }
+
+    /// 空位图只保留可见性语义，确保隐藏时不会残留旧纹理或热点。
+    fn empty(visible: bool) -> Self {
+        Self {
+            shape_id: 0,
+            visible,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba_pixels: Vec::new(),
+        }
+    }
+}
+
 impl From<CursorShapeUpdate> for MobileCursorSnapshot {
     /// 从协议层 `CursorShapeUpdate` 转换。
     fn from(c: CursorShapeUpdate) -> Self {
@@ -484,6 +510,10 @@ pub struct MobileEncodedVideoFrame {
     pub is_keyframe: bool,
     pub timestamp_us: u64,
     pub annex_b_data: Vec<u8>,
+    /// 渲染回执所需的线缆帧身份；代次防止旧渲染器在重连后推进新光标状态。
+    pub display_id: i32,
+    pub frame_seq: u64,
+    pub connection_generation: u64,
 }
 
 /// 宿主硬件视频解码帧接收回调接口（由 Swift 渲染引擎实现，Rust 严格在释放互斥锁后调用以根除重入死锁）。

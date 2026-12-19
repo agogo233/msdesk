@@ -1,6 +1,9 @@
 // @author kongweiguang
 package com.nndesk.mobile.bridge
 
+import android.os.Handler
+import android.view.Choreographer
+import android.view.Surface
 import com.nndesk.mobile.core.MobileAuthKind
 import com.nndesk.mobile.core.MobileConnectRequest
 import com.nndesk.mobile.core.MobileDeviceOs
@@ -28,6 +31,7 @@ import com.nndesk.mobile.service.AudioHardware
 import com.nndesk.mobile.service.CaptureSource
 import com.nndesk.mobile.service.PlaybackSink
 import com.nndesk.mobile.service.SessionAudioPump
+import com.nndesk.mobile.ui.session.PostCompositionFramePump
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
@@ -35,6 +39,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mockito.ArgumentMatchers.any
+import org.mockito.Mockito.doAnswer
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
 
 /**
  * 针对真实 [RustSessionControllerAdapter] 的终态死句柄重连与代次守卫 JVM 单元测试：
@@ -68,7 +76,7 @@ class RustSessionTerminalReconnectTest {
                 listeners += listener
                 FakeCoreSession(handle = 100L + sessions.size + 1).also { sessions += it }
             },
-            attachVideoSurfaceFn = { _, _, _, _ -> },
+            attachVideoSurfaceFn = { _, _, _, _ -> 1L },
             detachVideoSurfaceFn = { detachedHandles += it },
             audioPump = SessionAudioPump(
                 pullPlaybackPcm16 = { _, _, _ -> 0 },
@@ -169,7 +177,7 @@ class RustSessionTerminalReconnectTest {
                 listeners += listener
                 session
             },
-            attachVideoSurfaceFn = { _, _, _, _ -> },
+            attachVideoSurfaceFn = { _, _, _, _ -> 1L },
             detachVideoSurfaceFn = {},
             audioPump = SessionAudioPump({ _, _, _ -> 0 }, { _, _, _ -> false }, hardware = NoOpHardware),
         )
@@ -217,6 +225,96 @@ class RustSessionTerminalReconnectTest {
         } finally {
             adapter.disconnect()
         }
+    }
+
+    /** doFrame 采样后即使新帧 release，旧 cutoff 仍只提交旧水位；detach 使凭据失效。 */
+    @Test
+    fun `surface slot preserves captured release cutoff and clears on detach`() {
+        val surface = mock(Surface::class.java)
+        `when`(surface.isValid).thenReturn(true)
+        val session = mock(MobileRemoteSessionInterface::class.java)
+        `when`(session.nativeHandle()).thenReturn(99L)
+        val commits = CopyOnWriteArrayList<Triple<Long, Long, Long>>()
+        var releaseWatermark = 1L
+        val slot = SessionSurfaceSlot(
+            attachVideoSurfaceFn = { _, _, _, _ -> 41L },
+            detachVideoSurfaceFn = {},
+            captureSurfaceReleaseWatermarkFn = { _, _ -> releaseWatermark },
+            commitSurfacePresentationFn = { handle, generation, cutoff ->
+                commits += Triple(handle, generation, cutoff)
+                true
+            },
+        )
+        slot.setSession(session)
+
+        assertTrue(slot.attach(surface, 1920, 1080))
+        val firstCutoff = requireNotNull(slot.capturePresentationCutoff())
+        assertEquals(1L, firstCutoff.releaseWatermark)
+        releaseWatermark = 2L
+        val secondCutoff = requireNotNull(slot.capturePresentationCutoff())
+        assertEquals(2L, secondCutoff.releaseWatermark)
+        assertTrue(commits.isEmpty())
+
+        assertTrue(slot.commitPresentation(firstCutoff))
+        assertTrue(slot.commitPresentation(secondCutoff))
+        assertEquals(
+            listOf(Triple(99L, 41L, 1L), Triple(99L, 41L, 2L)),
+            commits,
+        )
+
+        slot.detach()
+        assertFalse(slot.commitPresentation(secondCutoff))
+        assertEquals(2, commits.size)
+    }
+
+    /** doFrame 采样后新 release 不得被已经投入主队列的 commitAction 提前排空。 */
+    @Test
+    fun `choreographer cutoff keeps release after doFrame pending`() {
+        val choreographer = mock(Choreographer::class.java)
+        val handler = mock(Handler::class.java)
+        val frameCallbacks = CopyOnWriteArrayList<Choreographer.FrameCallback>()
+        val commitActions = CopyOnWriteArrayList<Runnable>()
+        doAnswer { invocation ->
+            frameCallbacks += invocation.getArgument<Choreographer.FrameCallback>(0)
+            null
+        }.`when`(choreographer).postFrameCallback(any(Choreographer.FrameCallback::class.java))
+        doAnswer { invocation ->
+            commitActions += invocation.getArgument<Runnable>(0)
+            true
+        }.`when`(handler).post(any(Runnable::class.java))
+
+        var releaseWatermark = 1L
+        val pendingReleases = CopyOnWriteArrayList<Long>().apply { add(1L) }
+        val committed = CopyOnWriteArrayList<Long>()
+        val pump = PostCompositionFramePump(
+            choreographer = choreographer,
+            handler = handler,
+            captureCutoff = { SurfacePresentationCutoff(99L, 41L, releaseWatermark) },
+            onCommit = { cutoff ->
+                val eligible = pendingReleases.filter { it <= cutoff.releaseWatermark }
+                pendingReleases.removeAll(eligible)
+                committed.addAll(eligible)
+            },
+        )
+
+        pump.start()
+        assertEquals(1, frameCallbacks.size)
+        frameCallbacks.last().doFrame(0L)
+        assertEquals(1, commitActions.size)
+
+        // N+1 在 doFrame 与 commitAction之间 release，旧 action只能提交 N。
+        releaseWatermark = 2L
+        pendingReleases += 2L
+        commitActions.removeAt(0).run()
+        assertEquals(listOf(1L), committed)
+        assertEquals(listOf(2L), pendingReleases)
+
+        frameCallbacks.last().doFrame(0L)
+        assertEquals(1, commitActions.size)
+        commitActions.removeAt(0).run()
+        assertEquals(listOf(1L, 2L), committed)
+        assertTrue(pendingReleases.isEmpty())
+        pump.stop()
     }
 
     private fun waitUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean) {
@@ -378,6 +476,7 @@ class RustSessionTerminalReconnectTest {
         override fun attachVideoSink(sink: MobileVideoFrameSink) = Unit
         override fun detachSurface() = Unit
         override fun detachVideoSink() = Unit
+        override fun notifyVideoFrameRendered(displayId: Int, frameSeq: ULong, connectionGeneration: ULong) = Unit
         override suspend fun createVirtualDisplay(width: Int, height: Int, refreshHz: Int) {
             virtualDisplayCalls.incrementAndGet()
         }

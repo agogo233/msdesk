@@ -61,8 +61,12 @@ internal class RustSessionControllerAdapter(
     private val onSessionClosed: (RustSessionControllerAdapter) -> Unit,
     private val connectSessionFn: suspend (MobileConnectRequest, MobileSessionListener) -> MobileRemoteSessionInterface =
         { req, listener -> requireNotNull(runtime).connectSession(req, listener) },
-    private val attachVideoSurfaceFn: (Long, Surface, Int, Int) -> Unit = NnDeskNativeBridge::nativeAttachVideoSurface,
+    private val attachVideoSurfaceFn: (Long, Surface, Int, Int) -> Long = NnDeskNativeBridge::nativeAttachVideoSurface,
     private val detachVideoSurfaceFn: (Long) -> Unit = NnDeskNativeBridge::nativeDetachVideoSurface,
+    private val captureSurfaceReleaseWatermarkFn: (Long, Long) -> Long =
+        NnDeskNativeBridge::nativeCaptureSurfaceReleaseWatermark,
+    private val commitSurfacePresentationFn: (Long, Long, Long) -> Boolean =
+        NnDeskNativeBridge::nativeCommitSurfacePresentation,
     private val audioPump: SessionAudioPump = SessionAudioPump(
         pullPlaybackPcm16 = NnDeskNativeBridge::nativePullPlaybackPcm16,
         pushMicPcm16 = NnDeskNativeBridge::nativePushMicPcm16,
@@ -72,7 +76,12 @@ internal class RustSessionControllerAdapter(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     // 独立单通道 FIFO 队列：严格按用户操作顺序串行送达控制指令，避免并发乱序且不阻塞建连与诊断
     private val controlQueue = Channel<Pair<Long, suspend (MobileRemoteSessionInterface) -> Unit>>(Channel.UNLIMITED)
-    private val surfaceSlot = SessionSurfaceSlot(attachVideoSurfaceFn, detachVideoSurfaceFn)
+    private val surfaceSlot = SessionSurfaceSlot(
+        attachVideoSurfaceFn,
+        detachVideoSurfaceFn,
+        captureSurfaceReleaseWatermarkFn,
+        commitSurfacePresentationFn,
+    )
     private val closed = AtomicBoolean(false)
     private val pendingInitialLaunchApp = AtomicReference(initialLaunchApp)
     private val connectGeneration = AtomicLong(0L)
@@ -145,6 +154,7 @@ internal class RustSessionControllerAdapter(
         val gen = connectGeneration.incrementAndGet()
         lastConnectRequest = request
         elevation.reset()
+        resetCursorForNewGeneration()
         detachCurrentSession()?.let { retireSession(it, "superseded_by_new_connect") }
         _state.update {
             it.copy(phase = SessionLifecyclePhase.CONNECTING_TRANSPORT, errorMessage = null, reconnectAttempt = 0)
@@ -218,6 +228,14 @@ internal class RustSessionControllerAdapter(
         if (!closed.get() && surfaceSlot.attach(surface, width, height)) requestIdr()
     }
     override fun detachSurface() = surfaceSlot.detach()
+
+    /** doFrame 同步采样水位；release 输出缓冲不会调用这里。 */
+    override fun captureSurfacePresentationCutoff(): SurfacePresentationCutoff? =
+        surfaceSlot.capturePresentationCutoff()
+
+    /** 只允许 UI 携带 doFrame 凭据进入；release 输出缓冲不会调用这里。 */
+    override fun commitSurfacePresentation(cutoff: SurfacePresentationCutoff): Boolean =
+        surfaceSlot.commitPresentation(cutoff)
 
     override fun sendMouseMove(displayId: Int, xNorm: Int, yNorm: Int) {
         val ux = (xNorm.coerceIn(0, 65535) / 65535f).coerceIn(0f, 1f)
@@ -383,6 +401,7 @@ internal class RustSessionControllerAdapter(
      */
     override fun reconnect() {
         if (closed.get()) return
+        resetCursorForNewGeneration()
         releaseAllModifiers()
         val existing = rustSession
         if (existing == null || _state.value.phase == SessionLifecyclePhase.FAILED) {
@@ -400,6 +419,23 @@ internal class RustSessionControllerAdapter(
                 .onFailure {
                     if (gen == connectGeneration.get() && !closed.get()) startConnection(lastConnectRequest)
                 }
+        }
+    }
+
+    /** 清除上一代形状与可见性，保留本地归一化坐标；触点涟漪由 View 独立持有，不受影响。 */
+    private fun resetCursorForNewGeneration() {
+        _state.update { current ->
+            current.copy(
+                cursor = current.cursor.copy(
+                    shapeId = 0L,
+                    visible = false,
+                    width = 0,
+                    height = 0,
+                    hotspotX = 0,
+                    hotspotY = 0,
+                    rgbaBytes = ByteArray(0),
+                ),
+            )
         }
     }
 

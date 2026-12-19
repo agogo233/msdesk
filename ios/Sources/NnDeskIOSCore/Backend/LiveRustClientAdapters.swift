@@ -228,6 +228,13 @@ final class LiveRustRemoteSessionAdapter: RemoteSessionClientProtocol {
     func snapshot() -> SessionSnapshot { LiveRustTypeMappers.toSessionSnapshot(inner.snapshot()) }
     func attachVideoSink() { inner.attachVideoSink(sink: videoSinkBridge) }
     func detachVideoSink() { inner.detachVideoSink() }
+    func notifyVideoFrameRendered(displayId: Int32, frameSeq: UInt64, connectionGeneration: UInt64) {
+        inner.notifyVideoFrameRendered(
+            displayId: displayId,
+            frameSeq: frameSeq,
+            connectionGeneration: connectionGeneration
+        )
+    }
 
     func setInteractionMode(_ mode: SessionInteractionMode) {
         inner.setControlInteractionMode(mode: LiveRustTypeMappers.fromInteractionMode(mode))

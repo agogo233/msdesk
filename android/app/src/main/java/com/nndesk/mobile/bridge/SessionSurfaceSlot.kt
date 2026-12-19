@@ -11,8 +11,10 @@ import com.nndesk.mobile.core.MobileRemoteSessionInterface
  * `detachSurface` 与终态销毁共享同一把锁，保证不会对已释放的 `ANativeWindow` 或死句柄越界操作。
  */
 internal class SessionSurfaceSlot(
-    private val attachVideoSurfaceFn: (Long, Surface, Int, Int) -> Unit,
+    private val attachVideoSurfaceFn: (Long, Surface, Int, Int) -> Long,
     private val detachVideoSurfaceFn: (Long) -> Unit,
+    private val captureSurfaceReleaseWatermarkFn: (Long, Long) -> Long,
+    private val commitSurfacePresentationFn: (Long, Long, Long) -> Boolean,
 ) {
     private val lock = Any()
     private var pendingSurface: Surface? = null
@@ -22,6 +24,7 @@ internal class SessionSurfaceSlot(
     private var attachedSurface: Surface? = null
     private var attachedWidth: Int = 0
     private var attachedHeight: Int = 0
+    private var attachedGeneration: Long = 0L
 
     @Volatile
     var session: MobileRemoteSessionInterface? = null
@@ -40,6 +43,7 @@ internal class SessionSurfaceSlot(
         attachedSurface = null
         attachedWidth = 0
         attachedHeight = 0
+        attachedGeneration = 0L
         old
     }
 
@@ -63,11 +67,13 @@ internal class SessionSurfaceSlot(
             ) {
                 return@synchronized false
             }
-            attachVideoSurfaceFn(handle, surface, width, height)
+            val generation = attachVideoSurfaceFn(handle, surface, width, height)
+            if (generation <= 0L) return@synchronized false
             attachedHandle = handle
             attachedSurface = surface
             attachedWidth = width
             attachedHeight = height
+            attachedGeneration = generation
             true
         }
     }
@@ -85,11 +91,13 @@ internal class SessionSurfaceSlot(
             ) {
                 return@synchronized false
             }
-            attachVideoSurfaceFn(handle, surf, pendingWidth, pendingHeight)
+            val generation = attachVideoSurfaceFn(handle, surf, pendingWidth, pendingHeight)
+            if (generation <= 0L) return@synchronized false
             attachedHandle = handle
             attachedSurface = surf
             attachedWidth = pendingWidth
             attachedHeight = pendingHeight
+            attachedGeneration = generation
             true
         }
     }
@@ -105,6 +113,7 @@ internal class SessionSurfaceSlot(
             attachedSurface = null
             attachedWidth = 0
             attachedHeight = 0
+            attachedGeneration = 0L
             val currentSession = session
             val handle = oldHandle.takeIf { it != 0L }
                 ?: runCatching { currentSession?.nativeHandle() ?: 0L }.getOrDefault(0L)
@@ -116,5 +125,35 @@ internal class SessionSurfaceSlot(
         if (cur != null) {
             runCatching { cur.detachSurface() }
         }
+    }
+
+    /**
+     * 在 doFrame 内同步采样水位，并把 handle／generation 一起封进不可变凭据。
+     * JNI 放在槽位锁外执行；返回 0 水位也保留凭据，方便调用方显式无操作。
+     */
+    fun capturePresentationCutoff(): SurfacePresentationCutoff? {
+        val (handle, generation) = synchronized(lock) {
+            attachedHandle to attachedGeneration
+        }
+        if (handle == 0L || generation <= 0L) return null
+        val watermark = captureSurfaceReleaseWatermarkFn(handle, generation)
+        return SurfacePresentationCutoff(handle, generation, watermark)
+    }
+
+    /**
+     * 只按 doFrame 凭据提交；槽位代次变化或 cutoff 为 0 时直接拒绝，Rust 会再次校验。
+     * 晚于采样的释放不会被这里读取或顺带排空。
+     */
+    fun commitPresentation(cutoff: SurfacePresentationCutoff): Boolean {
+        if (cutoff.releaseWatermark <= 0L) return false
+        val isCurrent = synchronized(lock) {
+            attachedHandle == cutoff.sessionHandle && attachedGeneration == cutoff.surfaceGeneration
+        }
+        if (!isCurrent) return false
+        return commitSurfacePresentationFn(
+            cutoff.sessionHandle,
+            cutoff.surfaceGeneration,
+            cutoff.releaseWatermark,
+        )
     }
 }

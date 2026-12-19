@@ -147,6 +147,7 @@ fn wrap_with_annex_b_start_code(raw_nal: &[u8]) -> Vec<u8> {
 #[cfg(target_os = "android")]
 pub mod imp {
     use std::{
+        collections::VecDeque,
         mem::MaybeUninit,
         slice,
         time::{Duration, Instant},
@@ -164,6 +165,10 @@ pub mod imp {
     use tracing::warn;
 
     use super::LowLatencyMediaFormatSpec;
+    use crate::media::RenderedVideoFrame;
+
+    /// 解码器在途帧身份上限；超过后淘汰最旧 PTS，避免异常不出帧时内存无界增长。
+    const MAX_TRACKED_FRAME_IDENTITIES: usize = 256;
 
     /// 将 `ndk::media::media_codec::MediaCodec` 封装为受外层 `Mutex` 独占同步保护的 `Send` 类型。
     struct SendMediaCodec(MediaCodec);
@@ -179,6 +184,8 @@ pub mod imp {
         height: u32,
         /// 解码器自己通过 `OutputFormatChanged` 报告的裁剪后尺寸；上层按它更新流尺寸后不应触发重建。
         output_size: Option<(u32, u32)>,
+        /// 输入 PTS 到原始线缆帧身份的先进先出映射，重复 PTS 也不会覆盖旧帧。
+        frame_identities: VecDeque<(u64, RenderedVideoFrame)>,
     }
 
     /// 单帧送入输入缓冲的结果。
@@ -197,10 +204,12 @@ pub mod imp {
         }
     }
 
-    /// 单帧硬解执行结果。
-    #[derive(Clone, Copy, Debug, Default)]
+    /// 单帧硬解执行结果；以下计数与身份仅表示 released，不代表已经显示。
+    #[derive(Clone, Debug, Default)]
     pub struct AndroidDecodeStep {
-        pub rendered_frames: u32,
+        pub released_frames: u32,
+        /// 成功释放到 `ANativeWindow` 但仍等待 post-composition 确认的帧身份。
+        pub(crate) released_frame_identities: Vec<RenderedVideoFrame>,
         pub output_size: Option<(u32, u32)>,
         pub fatal_codec_error: bool,
         /// 本帧未能送入解码器（输入队列持续忙或帧超过输入缓冲），上层必须保持等待 IDR。
@@ -257,7 +266,7 @@ pub mod imp {
             stream_width: u32,
             stream_height: u32,
             param_cache: &ParameterSetCache,
-        ) -> Result<(), String> {
+        ) -> Result<bool, String> {
             let Some(window) = self.window.as_ref() else {
                 return Err("Surface 尚未就绪".to_owned());
             };
@@ -277,7 +286,7 @@ pub mod imp {
                 && ((existing.width == w && existing.height == h)
                     || existing.output_size == Some((w, h)))
             {
-                return Ok(());
+                return Ok(false);
             }
 
             if let Some(old) = self.active.take() {
@@ -328,8 +337,9 @@ pub mod imp {
                     width: w,
                     height: h,
                     output_size: None,
+                    frame_identities: VecDeque::new(),
                 });
-                return Ok(());
+                return Ok(true);
             }
 
             codec
@@ -341,15 +351,16 @@ pub mod imp {
                 width: w,
                 height: h,
                 output_size: None,
+                frame_identities: VecDeque::new(),
             });
-            Ok(())
+            Ok(true)
         }
 
         /// 将单帧 Annex-B 码流零拷贝送入 `AMediaCodec` 输入缓冲，并立即排干已就绪输出帧直出 `ANativeWindow`。
-        pub fn decode_annex_b(
+        pub(crate) fn decode_annex_b(
             &mut self,
             annex_b: &[u8],
-            pts_us: u64,
+            identity: RenderedVideoFrame,
             eager_first_frame_poll: bool,
         ) -> AndroidDecodeStep {
             let mut step = AndroidDecodeStep::default();
@@ -359,16 +370,21 @@ pub mod imp {
                 return step;
             };
 
-            let mut queued = try_queue_input(&dec.codec.0, annex_b, pts_us);
+            let mut queued = try_queue_input(&dec.codec.0, annex_b, identity.pts_us);
             if matches!(queued, InputQueueResult::Busy) {
                 // 输入队列占满通常是输出未及时归还：先排空已就绪输出释放缓冲，再重试一次。
-                drain_ready_outputs(&dec.codec.0, &mut step, Duration::ZERO);
+                drain_ready_outputs(dec, &mut step, Duration::ZERO);
                 if !step.fatal_codec_error {
-                    queued = try_queue_input(&dec.codec.0, annex_b, pts_us);
+                    queued = try_queue_input(&dec.codec.0, annex_b, identity.pts_us);
                 }
             }
             match queued {
-                InputQueueResult::Queued => {}
+                InputQueueResult::Queued => {
+                    if dec.frame_identities.len() >= MAX_TRACKED_FRAME_IDENTITIES {
+                        let _ = dec.frame_identities.pop_front();
+                    }
+                    dec.frame_identities.push_back((identity.pts_us, identity));
+                }
                 InputQueueResult::Busy => step.input_dropped = true,
                 InputQueueResult::Oversized => {
                     warn!(
@@ -384,12 +400,12 @@ pub mod imp {
                 return step;
             }
 
-            drain_ready_outputs(&dec.codec.0, &mut step, Duration::ZERO);
+            drain_ready_outputs(dec, &mut step, Duration::ZERO);
             // 首帧 IDR 或画面静止期单帧到达时，执行最多 4ms 微轮询确保第 1 帧不等下一帧即刻上屏！
-            if eager_first_frame_poll && step.rendered_frames == 0 {
+            if eager_first_frame_poll && step.released_frames == 0 {
                 let deadline = Instant::now() + Duration::from_millis(4);
-                while step.rendered_frames == 0 && Instant::now() < deadline {
-                    drain_ready_outputs(&dec.codec.0, &mut step, Duration::from_micros(1_000));
+                while step.released_frames == 0 && Instant::now() < deadline {
+                    drain_ready_outputs(dec, &mut step, Duration::from_micros(1_000));
                     if step.fatal_codec_error {
                         break;
                     }
@@ -433,22 +449,45 @@ pub mod imp {
         }
     }
 
+    /// 取出并移除匹配 PTS 的最早身份；相同 PTS 的包按输入顺序对应输出，避免覆盖。
+    fn take_frame_identity(
+        identities: &mut VecDeque<(u64, RenderedVideoFrame)>,
+        pts_us: u64,
+    ) -> Option<RenderedVideoFrame> {
+        let index = identities
+            .iter()
+            .position(|(candidate, _)| *candidate == pts_us)?;
+        identities.remove(index).map(|(_, identity)| identity)
+    }
+
     fn drain_ready_outputs(
-        codec: &MediaCodec,
+        dec: &mut ActiveDecoder,
         step: &mut AndroidDecodeStep,
         initial_timeout: Duration,
     ) {
+        let ActiveDecoder {
+            codec,
+            frame_identities,
+            ..
+        } = dec;
+        let codec = &codec.0;
         let mut timeout = initial_timeout;
         loop {
             match codec.dequeue_output_buffer(timeout) {
                 Ok(DequeuedOutputBufferInfoResult::Buffer(out_buf)) => {
-                    let should_render = out_buf.info().size() > 0;
+                    let info = out_buf.info();
+                    let should_render = info.size() > 0;
+                    let pts_us = info.presentation_time_us() as u64;
+                    let identity = take_frame_identity(frame_identities, pts_us);
                     if codec.release_output_buffer(out_buf, should_render).is_err() {
                         step.fatal_codec_error = true;
                         break;
                     }
                     if should_render {
-                        step.rendered_frames += 1;
+                        step.released_frames += 1;
+                        if let Some(identity) = identity {
+                            step.released_frame_identities.push(identity);
+                        }
                     }
                     timeout = Duration::ZERO;
                 }

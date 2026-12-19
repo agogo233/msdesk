@@ -51,7 +51,7 @@ data class DirectTouchRippleState(
  * 0ms 零延迟本地光标与触点反馈叠加层（`CursorOverlay`）：
  * 1. **鼠标指针模式（`POINTER`）**或外接物理鼠标激活时，直接消费本地即时更新的 `(cursorU, cursorV)` 单位坐标，
  *    无需等待网络 RTT 即可在同一 VSync 帧内跟手绘制，且杜绝与远端画面产生双光标叠影；
- * 2. 若协议层已同步有效 RGBA32 自定义光标位图（`RemoteCursorState.rgbaBytes`），按 `shapeId` 缓存转换为
+ * 2. 若协议层已同步有效 RGBA32 自定义光标位图（`RemoteCursorState.rgbaBytes`），按 `shapeId`、尺寸与像素内容缓存转换为
  *    `ImageBitmap` 并严格扣减 `(hotspotX, hotspotY)` 绘制；否则自动渲染内置高对比度矢量光标；
  * 3. **触屏直点模式（`TOUCH`）**与**观看模式（`VIEW_ONLY`）**自动隐藏鼠标指针（`TOUCH` 下可选渲染 `140ms` 触点轻涟漪）；
  * 4. 全程仅消费 `NnDeskTheme.colors.cursorFill / cursorStroke / accent`，零硬编码色值。
@@ -70,21 +70,24 @@ fun CursorOverlay(
     val colors = NnDeskTheme.colors
     val density = LocalDensity.current
 
-    // 仅在鼠标指针模式（或触屏/滚屏模式下插入了蓝牙/USB 物理鼠标且非观看模式）渲染光标
+    // 仅在鼠标指针模式（或触屏/滚屏模式下插入了蓝牙/USB 物理鼠标且非观看模式）渲染光标。
+    // Rust 会将视频内嵌、远端隐藏及重连复位统一映射为 visible=false；shapeId=0
+    // 不能重新开启回退箭头，否则 SCK/PipeWire 视频内光标会与本地箭头重影。
     val shouldShowCursor = when (interactionMode) {
         SessionInteractionMode.VIEW_ONLY -> false
-        SessionInteractionMode.POINTER -> remoteCursor.visible || remoteCursor.shapeId == 0L
+        SessionInteractionMode.POINTER -> remoteCursor.visible
         SessionInteractionMode.TOUCH,
         SessionInteractionMode.SCROLL,
-        -> externalMouseActive && (remoteCursor.visible || remoteCursor.shapeId == 0L)
+        -> externalMouseActive && remoteCursor.visible
     }
 
-    // 按 shapeId 与尺寸缓存远端自定义 RGBA32 光标纹理，避免滑动过程逐帧重复解码位图
+    // 像素内容也参与缓存身份，防止同 ID 复用或 epoch 翻转时出现新元数据配旧位图。
     val cachedCustomBitmap = remember(
         remoteCursor.shapeId,
         remoteCursor.width,
         remoteCursor.height,
         remoteCursor.visible,
+        remoteCursor.rgbaBytes.contentHashCode(),
     ) {
         if (remoteCursor.visible &&
             remoteCursor.width > 0 &&

@@ -21,8 +21,8 @@ use nndesk_domain::{
     throughput_mbps,
 };
 use nndesk_protocol::{
-    ControlMessage, FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT,
-    PeerCapabilitiesExtInfo, xorshift64_payload,
+    ControlMessage, FEAT_APPS_CATALOG_V2, FEAT_CURSOR_PRESENTATION, FEAT_DIAG_PROBE,
+    FEAT_MOBILE_VIEWPORT_FIT, PeerCapabilitiesExtInfo, xorshift64_payload,
 };
 
 pub use crate::runtime::diagnostics_local::build_mobile_local_link_diagnosis;
@@ -48,7 +48,10 @@ const DIAG_RTT_ROUNDS: usize = 4;
 /// 返回移动端主控节点对外宣告的 v3 扩展能力集合。
 pub fn mobile_viewer_capabilities_ext() -> PeerCapabilitiesExtInfo {
     PeerCapabilitiesExtInfo {
-        feature_bits: FEAT_DIAG_PROBE | FEAT_MOBILE_VIEWPORT_FIT | FEAT_APPS_CATALOG_V2,
+        feature_bits: FEAT_DIAG_PROBE
+            | FEAT_MOBILE_VIEWPORT_FIT
+            | FEAT_APPS_CATALOG_V2
+            | FEAT_CURSOR_PRESENTATION,
         hw_encode: false,
         capture_backend: String::new(),
     }

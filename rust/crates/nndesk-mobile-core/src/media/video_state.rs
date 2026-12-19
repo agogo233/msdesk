@@ -3,9 +3,14 @@
 //!
 //! @author kongweiguang
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+#[cfg(any(target_os = "android", test))]
+use std::collections::BTreeMap;
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use nndesk_domain::VideoCodecKind;
@@ -13,6 +18,108 @@ use nndesk_media::codec::annex_b::ParameterSetCache;
 use nndesk_protocol::IdrReason;
 
 use crate::types::MobileVideoFrameSink;
+
+/// 已真正送入平台渲染输出的帧身份；代次用于拒绝对重连后的迟到渲染回调。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RenderedVideoFrame {
+    pub(crate) display_id: u16,
+    pub(crate) frame_seq: u64,
+    pub(crate) generation: u64,
+    pub(crate) pts_us: u64,
+    /// Android Surface 代次；iOS 使用渲染器本地代次，因此这里留空。
+    pub(crate) surface_generation: Option<u64>,
+}
+
+/// 已释放到 Surface 但尚未获得显示合成确认的单帧呈现身份。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PendingSurfacePresentation {
+    pub(crate) identity: RenderedVideoFrame,
+    /// 在成功 `release_output_buffer(..., true)` 后由队列单调分配，用于 doFrame cutoff。
+    pub(crate) release_watermark: u64,
+}
+
+/// 已释放到 Surface 但尚未获得显示合成确认的帧队列。
+///
+/// 队列只负责暂存与合并，绝不会在 `push` 时发送呈现事件；调用方必须在
+/// post-composition 回调中显式执行带 cutoff 的 `commit_latest`。
+#[derive(Default)]
+pub(crate) struct PendingPresentationQueue {
+    frames: VecDeque<PendingSurfacePresentation>,
+    /// 跨 flush／detach 保留，避免旧 cutoff 在新 Surface 上提前提交新帧。
+    #[cfg(any(target_os = "android", test))]
+    next_release_watermark: u64,
+}
+
+impl PendingPresentationQueue {
+    #[cfg(any(target_os = "android", test))]
+    const MAX_PENDING_FRAMES: usize = 256;
+
+    /// 暂存一帧已释放输出并分配水位；超过上限时丢弃最旧帧，且不产生任何所有权推进。
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn push(&mut self, identity: RenderedVideoFrame) -> u64 {
+        self.next_release_watermark = self
+            .next_release_watermark
+            .checked_add(1)
+            .expect("surface release watermark exhausted");
+        let release_watermark = self.next_release_watermark;
+        if self.frames.len() >= Self::MAX_PENDING_FRAMES {
+            let _ = self.frames.pop_front();
+        }
+        self.frames.push_back(PendingSurfacePresentation {
+            identity,
+            release_watermark,
+        });
+        release_watermark
+    }
+
+    /// Surface detach、codec flush 或代次变化时整队失效，但水位本身不回退。
+    pub(crate) fn clear(&mut self) {
+        self.frames.clear();
+    }
+
+    /// 返回指定连接／Surface 当前仍 pending 的最高水位；没有待提交帧时返回 0。
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn latest_release_watermark(&self, generation: u64, surface_generation: u64) -> u64 {
+        self.frames
+            .iter()
+            .filter(|frame| {
+                frame.identity.generation == generation
+                    && frame.identity.surface_generation == Some(surface_generation)
+            })
+            .map(|frame| frame.release_watermark)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// 只提取 `release_watermark <= cutoff` 的帧，每 display/generation 合并为最新一帧；
+    /// 晚于 doFrame 采样的释放原样留队，绝不能被本次 commit 顺带排空。
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn commit_latest(&mut self, cutoff_watermark: u64) -> Vec<RenderedVideoFrame> {
+        let mut eligible = Vec::new();
+        let mut remaining = VecDeque::new();
+        for frame in self.frames.drain(..) {
+            if frame.release_watermark <= cutoff_watermark {
+                eligible.push(frame);
+            } else {
+                remaining.push_back(frame);
+            }
+        }
+        self.frames = remaining;
+
+        let mut latest = BTreeMap::new();
+        for frame in eligible {
+            latest.insert(
+                (
+                    frame.identity.generation,
+                    frame.identity.display_id,
+                    frame.identity.surface_generation,
+                ),
+                frame,
+            );
+        }
+        latest.into_values().map(|frame| frame.identity).collect()
+    }
+}
 
 /// 单帧视频推入媒体引擎后的反馈结果（供 `run_video_pump` 驱动节流 `RequestIdr` 与尺寸通知）。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

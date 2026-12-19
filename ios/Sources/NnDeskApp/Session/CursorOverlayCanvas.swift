@@ -29,6 +29,7 @@ private struct CachedCursorImage: Sendable {
     let shapeId: Int64
     let width: Int32
     let height: Int32
+    let rgbaPixels: Data
     let image: CGImage
 }
 
@@ -71,13 +72,15 @@ public struct CursorOverlayCanvas: View {
     }
 
     private var shouldShowCursor: Bool {
+        // Rust 将视频内嵌、远端隐藏及重连复位统一映射为 visible=false。
+        // shapeId=0 不能重新开启回退箭头，否则 SCK/PipeWire 视频内光标会与本地箭头重影。
         switch interactionMode {
         case .viewOnly:
             return false
         case .mousePointer:
-            return remoteCursor.visible || remoteCursor.shapeId == 0
+            return remoteCursor.visible
         case .directTouch, .touchScroll:
-            return externalMouseActive && (remoteCursor.visible || remoteCursor.shapeId == 0)
+            return externalMouseActive && remoteCursor.visible
         }
     }
 
@@ -98,6 +101,7 @@ public struct CursorOverlayCanvas: View {
                cached.shapeId == remoteCursor.shapeId,
                cached.width == remoteCursor.width,
                cached.height == remoteCursor.height,
+               cached.rgbaPixels == remoteCursor.rgbaPixels,
                remoteCursor.visible
             {
                 let remoteW = Double(max(viewport.videoWidth, 1))
@@ -126,9 +130,12 @@ public struct CursorOverlayCanvas: View {
         .onChange(of: remoteCursor.visible) { _, _ in
             refreshCachedBitmapIfNeeded()
         }
+        .onChange(of: remoteCursor.rgbaPixels) { _, _ in
+            refreshCachedBitmapIfNeeded()
+        }
     }
 
-    /// 仅在远端光标 `shapeId` 或可见性变更时重建 `CGImage` 缓存。
+    /// 仅在远端光标身份、像素内容或可见性变更时重建 `CGImage` 缓存。
     private func refreshCachedBitmapIfNeeded() {
         guard remoteCursor.visible, remoteCursor.hasValidCustomBitmap else {
             cachedBitmap = nil
@@ -137,7 +144,8 @@ public struct CursorOverlayCanvas: View {
         if let existing = cachedBitmap,
            existing.shapeId == remoteCursor.shapeId,
            existing.width == remoteCursor.width,
-           existing.height == remoteCursor.height
+           existing.height == remoteCursor.height,
+           existing.rgbaPixels == remoteCursor.rgbaPixels
         {
             return
         }
@@ -150,6 +158,7 @@ public struct CursorOverlayCanvas: View {
                 shapeId: remoteCursor.shapeId,
                 width: remoteCursor.width,
                 height: remoteCursor.height,
+                rgbaPixels: remoteCursor.rgbaPixels,
                 image: cgImg
             )
         } else {

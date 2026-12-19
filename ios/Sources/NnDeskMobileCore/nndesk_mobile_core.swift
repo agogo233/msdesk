@@ -2727,6 +2727,12 @@ public protocol MobileRemoteSessionProtocol: AnyObject, Sendable {
     func nativeHandle()  -> Int64
     
     /**
+     * 接收宿主渲染器对已实际输出视频帧的确认，推进对应代次的光标呈现边界。
+     * 该回执与输入/触点反馈无关；无效显示器、已关闭会话及旧代次事件不会进入当前泵。
+     */
+    func notifyVideoFrameRendered(displayId: Int32, frameSeq: UInt64, connectionGeneration: UInt64)
+
+    /**
      * 手动触发断线重连。
      */
     func reconnect() async throws  -> MobileSessionSnapshot
@@ -3115,6 +3121,21 @@ open func nativeHandle() -> Int64  {
 })
 }
     
+    /**
+     * 接收宿主渲染器对已实际输出视频帧的确认，推进对应代次的光标呈现边界。
+     * 该回执与输入/触点反馈无关；无效显示器、已关闭会话及旧代次事件不会进入当前泵。
+     */
+open func notifyVideoFrameRendered(displayId: Int32, frameSeq: UInt64, connectionGeneration: UInt64)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_nndesk_mobile_core_fn_method_mobileremotesession_notify_video_frame_rendered(
+            self.uniffiCloneHandle(),
+        FfiConverterInt32.lower(displayId),
+        FfiConverterUInt64.lower(frameSeq),
+        FfiConverterUInt64.lower(connectionGeneration),uniffiCallStatus
+    )
+}
+}
+
     /**
      * 手动触发断线重连。
      */
@@ -5794,16 +5815,28 @@ public struct MobileEncodedVideoFrame: Equatable, Hashable {
     public var isKeyframe: Bool
     public var timestampUs: UInt64
     public var annexBData: Data
+    /**
+     * 渲染回执所需的线缆帧身份；代次防止旧渲染器在重连后推进新光标状态。
+     */
+    public var displayId: Int32
+    public var frameSeq: UInt64
+    public var connectionGeneration: UInt64
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(codec: MobileVideoCodec, width: UInt32, height: UInt32, isKeyframe: Bool, timestampUs: UInt64, annexBData: Data) {
+    public init(codec: MobileVideoCodec, width: UInt32, height: UInt32, isKeyframe: Bool, timestampUs: UInt64, annexBData: Data,
+        /**
+         * 渲染回执所需的线缆帧身份；代次防止旧渲染器在重连后推进新光标状态。
+         */displayId: Int32, frameSeq: UInt64, connectionGeneration: UInt64) {
         self.codec = codec
         self.width = width
         self.height = height
         self.isKeyframe = isKeyframe
         self.timestampUs = timestampUs
         self.annexBData = annexBData
+        self.displayId = displayId
+        self.frameSeq = frameSeq
+        self.connectionGeneration = connectionGeneration
     }
 
     
@@ -5827,7 +5860,10 @@ public struct FfiConverterTypeMobileEncodedVideoFrame: FfiConverterRustBuffer {
                 height: FfiConverterUInt32.read(from: &buf), 
                 isKeyframe: FfiConverterBool.read(from: &buf), 
                 timestampUs: FfiConverterUInt64.read(from: &buf), 
-                annexBData: FfiConverterData.read(from: &buf)
+                annexBData: FfiConverterData.read(from: &buf),
+                displayId: FfiConverterInt32.read(from: &buf),
+                frameSeq: FfiConverterUInt64.read(from: &buf),
+                connectionGeneration: FfiConverterUInt64.read(from: &buf)
         )
     }
 
@@ -5838,6 +5874,9 @@ public struct FfiConverterTypeMobileEncodedVideoFrame: FfiConverterRustBuffer {
         FfiConverterBool.write(value.isKeyframe, into: &buf)
         FfiConverterUInt64.write(value.timestampUs, into: &buf)
         FfiConverterData.write(value.annexBData, into: &buf)
+        FfiConverterInt32.write(value.displayId, into: &buf)
+        FfiConverterUInt64.write(value.frameSeq, into: &buf)
+        FfiConverterUInt64.write(value.connectionGeneration, into: &buf)
     }
 }
 
@@ -10891,6 +10930,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_native_handle() != 59505) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_notify_video_frame_rendered() != 5076) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_reconnect() != 33014) {

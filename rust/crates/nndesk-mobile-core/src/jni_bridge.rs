@@ -96,12 +96,12 @@ mod android_exports {
         surface: JObject<'_>,
         width_px: jint,
         height_px: jint,
-    ) {
+    ) -> jlong {
         if surface.is_null() {
-            return;
+            return -1;
         }
         let Some(engine) = lookup_session_media_engine(session_handle) else {
-            return;
+            return -1;
         };
         // SAFETY: `env.get_native_interface()` 与非空 `surface.as_raw()` 在当前 JNI 调用栈帧有效，
         // `ANativeWindow_fromSurface` 内部会自动递增 `ANativeWindow` 引用计数并交由 `NativeWindow` RAII 管理。
@@ -109,8 +109,13 @@ mod android_exports {
             NativeWindow::from_surface(env.get_native_interface().cast(), surface.as_raw().cast())
         };
         if let Some(window) = maybe_window {
-            engine.attach_android_window(window, width_px.max(64) as u32, height_px.max(64) as u32);
+            return engine.attach_android_window(
+                window,
+                width_px.max(64) as u32,
+                height_px.max(64) as u32,
+            ) as jlong;
         }
+        -1
     }
 
     /// 在 `surfaceDestroyed` 回调线程同步立即停机释放 `AMediaCodec` 与 `ANativeWindow`。
@@ -122,6 +127,45 @@ mod android_exports {
     ) {
         if let Some(engine) = lookup_session_media_engine(session_handle) {
             engine.detach_surface();
+        }
+    }
+
+    /// 在 Choreographer doFrame 内同步采样当前 Surface 的 pending release 水位。
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_nndesk_mobile_core_NnDeskNativeBridge_nativeCaptureSurfaceReleaseWatermark(
+        _env: JNIEnv<'_>,
+        _class: JClass<'_>,
+        session_handle: jlong,
+        surface_generation: jlong,
+    ) -> jlong {
+        if surface_generation <= 0 {
+            return 0;
+        }
+        let Some(engine) = lookup_session_media_engine(session_handle) else {
+            return 0;
+        };
+        engine.capture_surface_release_watermark(surface_generation as u64) as jlong
+    }
+
+    /// 只提交 doFrame 采样 cutoff 之前的呈现帧，晚释放帧留待下一次 Choreographer 采样。
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_nndesk_mobile_core_NnDeskNativeBridge_nativeCommitSurfacePresentation(
+        _env: JNIEnv<'_>,
+        _class: JClass<'_>,
+        session_handle: jlong,
+        surface_generation: jlong,
+        cutoff_watermark: jlong,
+    ) -> jboolean {
+        if surface_generation <= 0 || cutoff_watermark <= 0 {
+            return JNI_FALSE;
+        }
+        let Some(engine) = lookup_session_media_engine(session_handle) else {
+            return JNI_FALSE;
+        };
+        if engine.commit_surface_presentation(surface_generation as u64, cutoff_watermark as u64) {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
         }
     }
 

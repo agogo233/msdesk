@@ -77,6 +77,10 @@ public struct EncodedVideoFramePacket: Equatable, Sendable {
     public let isKeyframe: Bool
     public let timestampUs: UInt64
     public let annexBData: Data
+    /// 渲染回执身份；默认值仅供不关心光标边界的合成测试包使用。
+    public let displayId: Int32
+    public let frameSeq: UInt64
+    public let connectionGeneration: UInt64
 
     public init(
         codec: EncodedVideoCodec,
@@ -84,7 +88,10 @@ public struct EncodedVideoFramePacket: Equatable, Sendable {
         height: UInt32,
         isKeyframe: Bool,
         timestampUs: UInt64,
-        annexBData: Data
+        annexBData: Data,
+        displayId: Int32 = 0,
+        frameSeq: UInt64 = 0,
+        connectionGeneration: UInt64 = 0
     ) {
         self.codec = codec
         self.width = width
@@ -92,6 +99,9 @@ public struct EncodedVideoFramePacket: Equatable, Sendable {
         self.isKeyframe = isKeyframe
         self.timestampUs = timestampUs
         self.annexBData = annexBData
+        self.displayId = displayId
+        self.frameSeq = frameSeq
+        self.connectionGeneration = connectionGeneration
     }
 }
 

@@ -5,10 +5,14 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
+import android.os.Handler
+import android.os.Looper
+import android.view.Choreographer
 import android.view.Display
 import android.view.Gravity
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.compose.foundation.background
@@ -29,6 +33,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.nndesk.mobile.bridge.RemoteSessionController
+import com.nndesk.mobile.bridge.SurfacePresentationCutoff
 import com.nndesk.mobile.theme.NnDeskTheme
 import kotlin.math.roundToInt
 
@@ -135,6 +140,70 @@ fun rememberDeviceMaxRefreshHz(): Float {
  *    保证硬解画面与 [SessionViewportGeometry.videoRect] 达到 `0.0px` 绝对重合；
  * 3. **生命周期铁律**：`surfaceDestroyed` 与组件销毁时同步立即调用 `controller.detachSurface()`。
  */
+/**
+ * 在 doFrame 同步采样 release 水位，再把不可变 cutoff 交给主队列提交。
+ * 公开 SDK 没有 `CALLBACK_COMMIT`，因此用 frame callback 后的主队列转交表示 post-composition；
+ * 后释放的帧不会被旧 cutoff 排空，没有新帧时 Rust 返回 false，不产生 Ownership 事件。
+ */
+internal class PostCompositionFramePump(
+    private val choreographer: Choreographer,
+    private val handler: Handler = Handler(Looper.getMainLooper()),
+    private val captureCutoff: () -> SurfacePresentationCutoff?,
+    private val onCommit: (SurfacePresentationCutoff) -> Unit,
+) {
+    @Volatile
+    private var running = false
+    private val pendingCommits = java.util.concurrent.CopyOnWriteArraySet<Runnable>()
+
+    private inner class CommitAction(
+        private val cutoff: SurfacePresentationCutoff,
+    ) : Runnable {
+        override fun run() {
+            pendingCommits.remove(this)
+            if (!running) return
+            runCatching { onCommit(cutoff) }
+            if (running) schedule()
+        }
+    }
+
+    private val frameCallback = Choreographer.FrameCallback {
+        if (!running) return@FrameCallback
+        // 必须在本 callback 内同步采样，不能等到 commitAction 才读取最新水位。
+        val cutoff = runCatching { captureCutoff() }.getOrNull()
+        if (cutoff == null || cutoff.releaseWatermark <= 0L) {
+            if (running) schedule()
+            return@FrameCallback
+        }
+        val action = CommitAction(cutoff)
+        pendingCommits.add(action)
+        if (!handler.post(action)) {
+            pendingCommits.remove(action)
+            if (running) schedule()
+        }
+    }
+
+    /** 启动后每个显示帧最多执行一次队列提交， release 本身不触发此泵。 */
+    fun start() {
+        if (running) return
+        running = true
+        schedule()
+    }
+
+    /** 同步摘除 frame 与所有已采样 cutoff 的主队列回调，配合 Rust 代次围栏阻断迟到提交。 */
+    fun stop() {
+        running = false
+        choreographer.removeFrameCallback(frameCallback)
+        pendingCommits.forEach { handler.removeCallbacks(it) }
+        pendingCommits.clear()
+    }
+
+    private fun schedule() {
+        if (running) {
+            choreographer.postFrameCallback(frameCallback)
+        }
+    }
+}
+
 @Composable
 fun VideoSurfaceCanvas(
     controller: RemoteSessionController,
@@ -171,6 +240,12 @@ fun VideoSurfaceCanvas(
                     .clipToBounds(),
                 factory = { ctx ->
                     val surfaceView = SurfaceView(ctx).apply {
+                        // API 28+ 没有可用的 AMediaCodecOnFrameRendered，使用 traversal 后的主队列信号而非 release 推测呈现。
+                        val presentationPump = PostCompositionFramePump(
+                            choreographer = Choreographer.getInstance(),
+                            captureCutoff = { latestController.value.captureSurfacePresentationCutoff() },
+                            onCommit = { cutoff -> latestController.value.commitSurfacePresentation(cutoff) },
+                        )
                         addOnLayoutChangeListener { v, left, top, right, bottom, _, _, _, _ ->
                             val w = (right - left).toFloat()
                             val h = (bottom - top).toFloat()
@@ -186,6 +261,7 @@ fun VideoSurfaceCanvas(
                                     val w = frame.width().coerceAtLeast(1)
                                     val ht = frame.height().coerceAtLeast(1)
                                     latestController.value.attachSurface(h.surface, w, ht)
+                                    presentationPump.start()
                                 }
 
                                 override fun surfaceChanged(
@@ -199,13 +275,21 @@ fun VideoSurfaceCanvas(
                                         width.coerceAtLeast(1),
                                         height.coerceAtLeast(1),
                                     )
+                                    presentationPump.start()
                                 }
 
                                 override fun surfaceDestroyed(h: SurfaceHolder) {
+                                    presentationPump.stop()
                                     latestController.value.detachSurface()
                                 }
                             },
                         )
+                        addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                            override fun onViewAttachedToWindow(v: View) = Unit
+                            override fun onViewDetachedFromWindow(v: View) {
+                                presentationPump.stop()
+                            }
+                        })
                     }
                     FrameLayout(ctx).apply {
                         clipChildren = true

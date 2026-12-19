@@ -11,6 +11,9 @@ public protocol MasterKeyStorageProtocol: Sendable {
     func deleteMasterKey()
 }
 
+/// 渲染器实际输出一帧后的回执（displayId、frameSeq、connectionGeneration）。
+public typealias RenderedVideoFrameHandler = @Sendable (Int32, UInt64, UInt64) -> Void
+
 /// 零拷贝视频硬解渲染引擎协议（iOS 由 `SampleBufferVideoRendererEngine` 基于 `layer.sampleBufferRenderer` 实现）。
 public protocol VideoRendererEngineProtocol: Sendable {
     /// 投递单帧 Annex-B 编码视频包（内部必须异步串行排队，绝不阻塞 Rust 回调线程）。
@@ -25,6 +28,8 @@ public protocol VideoRendererEngineProtocol: Sendable {
     func setKeyframeRequestHandler(_ handler: (@Sendable () -> Void)?)
     /// 注册硬解器从 `CMVideoFormatDescription`（SPS/VPS）解析出真实编码像素宽高变化时的回调（双保险闭环根治切屏黑边与触控偏移）。
     func setDecodedDimensionsChangeHandler(_ handler: (@Sendable (Int32, Int32) -> Void)?)
+    /// 注册真正送入平台渲染器后的帧回执；入队、转换或无头构造成功均不得触发。
+    func setRenderedFrameHandler(_ handler: RenderedVideoFrameHandler?)
     /// 已成功解码送显的累计帧计数（供单测与 HUD 诊断）。
     var renderedFrameCount: UInt64 { get }
 }
@@ -32,6 +37,7 @@ public protocol VideoRendererEngineProtocol: Sendable {
 public extension VideoRendererEngineProtocol {
     func setKeyframeRequestHandler(_ handler: (@Sendable () -> Void)?) {}
     func setDecodedDimensionsChangeHandler(_ handler: (@Sendable (Int32, Int32) -> Void)?) {}
+    func setRenderedFrameHandler(_ handler: RenderedVideoFrameHandler?) {}
 }
 
 /// 实时无锁平面浮点播放与麦克风重采样采集引擎协议（iOS 由 `CoreAudioSessionEngine` 实现）。
@@ -133,6 +139,8 @@ public protocol RemoteSessionClientProtocol: Sendable {
     func snapshot() -> SessionSnapshot
     func attachVideoSink()
     func detachVideoSink()
+    /// 将渲染器的实际输出回执返回 Rust；测试客户端可使用下方空实现。
+    func notifyVideoFrameRendered(displayId: Int32, frameSeq: UInt64, connectionGeneration: UInt64)
     func setInteractionMode(_ mode: SessionInteractionMode)
     func sendMouseMoveUnit(displayId: Int32, xUnit: Float, yUnit: Float)
     func sendMouseRelative(dx: Int32, dy: Int32)
@@ -168,6 +176,7 @@ public protocol RemoteSessionClientProtocol: Sendable {
 }
 
 public extension RemoteSessionClientProtocol {
+    func notifyVideoFrameRendered(displayId: Int32, frameSeq: UInt64, connectionGeneration: UInt64) {}
     func requestInputElevation() async throws {}
     func setMobileWindowFit(enabled: Bool, canvasWidthPt: Int32, canvasHeightPt: Int32, devicePixelRatioX100: Int32, isTablet: Bool) async throws {}
     func adjustRemoteFontZoom(delta: Int32) async throws {}

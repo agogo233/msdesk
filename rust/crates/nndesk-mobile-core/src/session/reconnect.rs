@@ -15,8 +15,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     error::MobileError,
     session::{
-        MobileRemoteSession, adaptive::AdaptiveDisplayState,
-        lifecycle::unregister_session_media_engine, pumps::spawn_session_pumps,
+        MobileRemoteSession,
+        adaptive::AdaptiveDisplayState,
+        lifecycle::unregister_session_media_engine,
+        pumps::{MobileCursorPumpState, spawn_session_pumps_with_cursor_state},
     },
 };
 
@@ -138,6 +140,7 @@ impl MobileRemoteSession {
         if let Some(cancel) = maybe_cancel {
             cancel.cancel();
         }
+        self.reset_cursor_overlay_for_reconnect();
         let target_ep = self.target_endpoint();
         let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(1));
         let _ = self
@@ -272,6 +275,7 @@ impl MobileRemoteSession {
             }
             guard.connect_request.clone()
         };
+        self.reset_cursor_overlay_for_reconnect();
         if let Ok(refreshed_addr) = self
             .runtime
             .resolve_peer_address(
@@ -349,7 +353,18 @@ impl MobileRemoteSession {
                 )
                 .await;
         }
-        spawn_session_pumps(self, reconnected.generation, next_cancel);
+        self.reset_cursor_overlay_for_reconnect();
+        let peer_capabilities = self
+            .orchestrator
+            .remote_capabilities_ext()
+            .or_else(|| self.rpc_hub.remote_capabilities_ext());
+        // 新泵只以 confirmed_presentation_epoch 或 legacy 证据释放 hold，帧先到不会触发语义误判。
+        spawn_session_pumps_with_cursor_state(
+            self,
+            reconnected.generation,
+            next_cancel,
+            MobileCursorPumpState::new_for_reconnect(reconnected.generation, peer_capabilities),
+        );
         self.resync_adaptive_after_reconnect(&reconnected.displays)
             .await;
         self.resync_window_fit_after_reconnect().await;

@@ -369,7 +369,10 @@ enum LiveRustTypeMappers {
             height: f.height,
             isKeyframe: f.isKeyframe,
             timestampUs: f.timestampUs,
-            annexBData: f.annexBData
+            annexBData: f.annexBData,
+            displayId: f.displayId,
+            frameSeq: f.frameSeq,
+            connectionGeneration: f.connectionGeneration
         )
     }
 }

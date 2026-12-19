@@ -92,6 +92,28 @@ impl MobileRemoteSession {
         self.media_engine.detach_host_video_sink();
     }
 
+    /// 接收宿主渲染器对已实际输出视频帧的确认，推进对应代次的光标呈现边界。
+    /// 该回执与输入/触点反馈无关；无效显示器、已关闭会话及旧代次事件不会进入当前泵。
+    pub fn notify_video_frame_rendered(
+        &self,
+        display_id: i32,
+        frame_seq: u64,
+        connection_generation: u64,
+    ) {
+        let Ok(display_id) = u16::try_from(display_id) else {
+            return;
+        };
+        if self
+            .closed_by_user
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self.session_closed_cancel.is_cancelled()
+        {
+            return;
+        }
+        self.media_engine
+            .notify_video_frame_rendered(display_id, frame_seq, connection_generation);
+    }
+
     /// 同步立即解绑并释放 `AMediaCodec` / `ANativeWindow` 与宿主视频接收器。
     pub fn detach_surface(&self) {
         self.media_engine.detach_surface();

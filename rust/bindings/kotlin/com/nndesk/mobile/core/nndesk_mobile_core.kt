@@ -1030,6 +1030,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_native_handle(
     ): Int
+    external fun uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_notify_video_frame_rendered(
+    ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_reconnect(
     ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_release_all_modifiers(
@@ -1315,6 +1317,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_nndesk_mobile_core_fn_method_mobileremotesession_native_handle(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_nndesk_mobile_core_fn_method_mobileremotesession_notify_video_frame_rendered(`ptr`: Long,`displayId`: Int,`frameSeq`: Long,`connectionGeneration`: Long,uniffi_out_err: Pointer,
+    ): Unit
     external fun uniffi_nndesk_mobile_core_fn_method_mobileremotesession_reconnect(`ptr`: Long,
     ): Long
     external fun uniffi_nndesk_mobile_core_fn_method_mobileremotesession_release_all_modifiers(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1794,6 +1798,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_native_handle() and 0xFFFF) != 59505) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_notify_video_frame_rendered() and 0xFFFF) != 5076) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_reconnect() and 0xFFFF) != 33014) {
@@ -5571,6 +5578,12 @@ public interface MobileRemoteSessionInterface {
     fun `nativeHandle`(): kotlin.Long
     
     /**
+     * 接收宿主渲染器对已实际输出视频帧的确认，推进对应代次的光标呈现边界。
+     * 该回执与输入/触点反馈无关；无效显示器、已关闭会话及旧代次事件不会进入当前泵。
+     */
+    fun `notifyVideoFrameRendered`(`displayId`: kotlin.Int, `frameSeq`: kotlin.ULong, `connectionGeneration`: kotlin.ULong)
+
+    /**
      * 手动触发断线重连。
      */
     suspend fun `reconnect`(): MobileSessionSnapshot
@@ -6076,6 +6089,25 @@ open class MobileRemoteSession: Disposable, AutoCloseable, MobileRemoteSessionIn
     
 
     
+    /**
+     * 接收宿主渲染器对已实际输出视频帧的确认，推进对应代次的光标呈现边界。
+     * 该回执与输入/触点反馈无关；无效显示器、已关闭会话及旧代次事件不会进入当前泵。
+     */override fun `notifyVideoFrameRendered`(`displayId`: kotlin.Int, `frameSeq`: kotlin.ULong, `connectionGeneration`: kotlin.ULong)
+        =
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_nndesk_mobile_core_fn_method_mobileremotesession_notify_video_frame_rendered(
+        it,
+
+        FfiConverterInt.lower(`displayId`),
+        FfiConverterULong.lower(`frameSeq`),
+        FfiConverterULong.lower(`connectionGeneration`),_status)
+}
+    }
+
+
+
+
     /**
      * 手动触发断线重连。
      */
@@ -9443,6 +9475,15 @@ data class MobileEncodedVideoFrame (
     var `timestampUs`: kotlin.ULong
     , 
     var `annexBData`: kotlin.ByteArray
+    ,
+    /**
+     * 渲染回执所需的线缆帧身份；代次防止旧渲染器在重连后推进新光标状态。
+     */
+    var `displayId`: kotlin.Int
+    ,
+    var `frameSeq`: kotlin.ULong
+    ,
+    var `connectionGeneration`: kotlin.ULong
     
 ){
     
@@ -9465,6 +9506,9 @@ public object FfiConverterTypeMobileEncodedVideoFrame: FfiConverterRustBuffer<Mo
             FfiConverterBoolean.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterByteArray.read(buf),
+            FfiConverterInt.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
         )
     }
 
@@ -9474,7 +9518,10 @@ public object FfiConverterTypeMobileEncodedVideoFrame: FfiConverterRustBuffer<Mo
             FfiConverterUInt.allocationSize(value.`height`) +
             FfiConverterBoolean.allocationSize(value.`isKeyframe`) +
             FfiConverterULong.allocationSize(value.`timestampUs`) +
-            FfiConverterByteArray.allocationSize(value.`annexBData`)
+            FfiConverterByteArray.allocationSize(value.`annexBData`) +
+            FfiConverterInt.allocationSize(value.`displayId`) +
+            FfiConverterULong.allocationSize(value.`frameSeq`) +
+            FfiConverterULong.allocationSize(value.`connectionGeneration`)
     )
 
     override fun write(value: MobileEncodedVideoFrame, buf: ByteBuffer) {
@@ -9484,6 +9531,9 @@ public object FfiConverterTypeMobileEncodedVideoFrame: FfiConverterRustBuffer<Mo
             FfiConverterBoolean.write(value.`isKeyframe`, buf)
             FfiConverterULong.write(value.`timestampUs`, buf)
             FfiConverterByteArray.write(value.`annexBData`, buf)
+            FfiConverterInt.write(value.`displayId`, buf)
+            FfiConverterULong.write(value.`frameSeq`, buf)
+            FfiConverterULong.write(value.`connectionGeneration`, buf)
     }
 }
 

@@ -140,6 +140,7 @@ public final class RemoteSessionStore {
 
         connectGeneration &+= 1
         let activeGeneration = connectGeneration
+        resetCursorForNewGeneration()
         cancelInputElevationTimeout()
         isMinimized = false
         isSuspendedForBackground = false
@@ -255,6 +256,19 @@ public final class RemoteSessionStore {
                     }
                 }
             }
+            videoRenderer.setRenderedFrameHandler { [weak self] displayId, frameSeq, connectionGeneration in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.connectGeneration == activeGeneration,
+                          let activeClient = self.client
+                    else { return }
+                    activeClient.notifyVideoFrameRendered(
+                        displayId: displayId,
+                        frameSeq: frameSeq,
+                        connectionGeneration: connectionGeneration
+                    )
+                }
+            }
             connectedClient.attachVideoSink()
             audioEngine.startSessionAudio(
                 sessionMediaHandle: connectedClient.sessionMediaHandle(),
@@ -275,6 +289,7 @@ public final class RemoteSessionStore {
 
     /// 重新连接当前远控会话（终态自动走完整新建链，非终态带 `connectGeneration` 守卫原地重连）。
     public func reconnect() async {
+        resetCursorForNewGeneration()
         if client == nil || snapshot.phase == .failed || snapshot.phase == .closed {
             teardownTerminalClient()
             await reconnectFreshFromLastRequest()
@@ -306,6 +321,11 @@ public final class RemoteSessionStore {
         }
     }
 
+    /// 清除上一代形状与可见性；本地坐标和 View 持有的直接触点涟漪均保留。
+    private func resetCursorForNewGeneration() {
+        cursor = CursorSnapshot(visible: false)
+    }
+
     public func disconnect(reason: String = "user_exit") async {
         credentialFailure = nil
         connectGeneration &+= 1
@@ -332,6 +352,7 @@ public final class RemoteSessionStore {
         client = nil
         videoRenderer.setKeyframeRequestHandler(nil)
         videoRenderer.setDecodedDimensionsChangeHandler(nil)
+        videoRenderer.setRenderedFrameHandler(nil)
         oldClient?.detachVideoSink()
         audioEngine.stopSessionAudio()
         videoRenderer.reset()
@@ -416,6 +437,7 @@ public final class RemoteSessionStore {
         client = nil
         videoRenderer.setKeyframeRequestHandler(nil)
         videoRenderer.setDecodedDimensionsChangeHandler(nil)
+        videoRenderer.setRenderedFrameHandler(nil)
         deadClient?.detachVideoSink()
         audioEngine.stopSessionAudio()
         videoRenderer.reset()

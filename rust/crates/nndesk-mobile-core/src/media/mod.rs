@@ -20,9 +20,9 @@ use std::{
     time::Instant,
 };
 
-use nndesk_domain::VideoCodecKind;
+use nndesk_domain::{SessionGeneration, VideoCodecKind};
 use nndesk_protocol::{IdrReason, VideoFrameHeader};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 
 use crate::{
     media::audio_engine::MobileAudioEngine,
@@ -30,6 +30,7 @@ use crate::{
 };
 use video_state::VideoPipelineState;
 pub use video_state::VideoPushOutcome;
+pub(crate) use video_state::{PendingPresentationQueue, RenderedVideoFrame};
 
 /// 单个远控会话持有的音视频媒体核心引擎。
 pub struct SessionMediaEngine {
@@ -37,6 +38,11 @@ pub struct SessionMediaEngine {
     sink_generation: AtomicU64,
     idr_notify: Notify,
     audio: Arc<MobileAudioEngine>,
+    /// 已确认显示合成的帧事件队列；与下方待呈现队列严格分离。
+    rendered_frame_tx: broadcast::Sender<RenderedVideoFrame>,
+    /// 已释放但尚未获得 post-composition 确认的帧，禁止在 release 时直接推进 Ownership。
+    pending_presentation: Mutex<PendingPresentationQueue>,
+    presentation_connection_generation: AtomicU64,
 }
 
 impl Default for SessionMediaEngine {
@@ -48,11 +54,15 @@ impl Default for SessionMediaEngine {
 impl SessionMediaEngine {
     /// 创建初始待命态的会话媒体引擎（尚未挂载渲染输出前不预置 IDR 请求，防止后台空转请求）。
     pub fn new() -> Self {
+        let (rendered_frame_tx, _) = broadcast::channel(256);
         Self {
             video: Mutex::new(VideoPipelineState::new()),
             sink_generation: AtomicU64::new(0),
             idr_notify: Notify::new(),
             audio: Arc::new(MobileAudioEngine::new()),
+            rendered_frame_tx,
+            pending_presentation: Mutex::new(PendingPresentationQueue::default()),
+            presentation_connection_generation: AtomicU64::new(0),
         }
     }
 
@@ -71,6 +81,116 @@ impl SessionMediaEngine {
         &self.idr_notify
     }
 
+    /// 订阅平台渲染回执；每个连接代次的视频泵持有独立接收游标。
+    pub(crate) fn subscribe_rendered_frames(&self) -> broadcast::Receiver<RenderedVideoFrame> {
+        self.rendered_frame_tx.subscribe()
+    }
+
+    /// 发送已经获得平台呈现确认的帧事件。
+    fn emit_rendered_frame(&self, frame: RenderedVideoFrame) {
+        let _ = self.rendered_frame_tx.send(frame);
+    }
+
+    /// iOS 渲染器在真实显示进度确认后调用的既有 UniFFI 入口。
+    pub(crate) fn notify_video_frame_rendered(
+        &self,
+        display_id: u16,
+        frame_seq: u64,
+        generation: u64,
+    ) {
+        self.emit_rendered_frame(RenderedVideoFrame {
+            display_id,
+            frame_seq,
+            generation,
+            pts_us: 0,
+            surface_generation: None,
+        });
+    }
+
+    /// 连接代次变化时清空上一代待呈现帧，避免旧 Surface 回调污染新连接。
+    fn prepare_presentation_generation(&self, generation: u64) {
+        if self
+            .presentation_connection_generation
+            .swap(generation, Ordering::AcqRel)
+            != generation
+        {
+            self.clear_pending_presentation();
+        }
+    }
+
+    /// Surface detach、codec flush 或流切换时整队失效。
+    fn clear_pending_presentation(&self) {
+        self.pending_presentation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    /// 只暂存 released-to-surface 帧并返回其单调水位；此方法绝不发送呈现事件。
+    #[cfg(any(target_os = "android", test))]
+    fn stage_video_frame_for_presentation(&self, frame: RenderedVideoFrame) -> u64 {
+        self.pending_presentation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(frame)
+    }
+
+    /// 在 Choreographer doFrame 内同步读取当前代次的 pending 水位；无匹配帧时返回 0。
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn capture_surface_release_watermark(&self, surface_generation: u64) -> u64 {
+        if surface_generation != self.sink_generation.load(Ordering::Acquire)
+            || !self.is_surface_attached()
+        {
+            return 0;
+        }
+        let connection_generation = self
+            .presentation_connection_generation
+            .load(Ordering::Acquire);
+        self.pending_presentation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .latest_release_watermark(connection_generation, surface_generation)
+    }
+
+    /// 只提交不晚于 doFrame 采样 cutoff 的帧；更晚释放的身份必须留到下一次采样。
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn commit_surface_presentation(
+        &self,
+        surface_generation: u64,
+        cutoff_watermark: u64,
+    ) -> bool {
+        if cutoff_watermark == 0
+            || surface_generation != self.sink_generation.load(Ordering::Acquire)
+            || !self.is_surface_attached()
+        {
+            return false;
+        }
+        let connection_generation = self
+            .presentation_connection_generation
+            .load(Ordering::Acquire);
+        let mut pending = self
+            .pending_presentation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let frames = pending
+            .commit_latest(cutoff_watermark)
+            .into_iter()
+            .filter(|frame| {
+                frame.generation == connection_generation
+                    && frame.surface_generation == Some(surface_generation)
+            })
+            .collect::<Vec<_>>();
+        // drain 与发送之间若发生 detach/代次切换，宁可丢帧也绝不提前推进。
+        if frames.is_empty() || surface_generation != self.sink_generation.load(Ordering::Acquire) {
+            return false;
+        }
+        // broadcast send 不调用接收方代码；持锁发送可保证并发 commit 也按水位顺序发射。
+        for frame in frames {
+            self.emit_rendered_frame(frame);
+        }
+        true
+    }
+
     /// 更新协商确认的编码格式与流分辨率；发生切换且存在活跃输出时自动请求新流关键帧。
     pub fn update_stream_params(&self, codec: VideoCodecKind, width: u32, height: u32) {
         let should_notify = {
@@ -83,6 +203,7 @@ impl SessionMediaEngine {
             changed && guard.reset_for_stream_switch()
         };
         if should_notify {
+            self.clear_pending_presentation();
             self.idr_notify.notify_one();
         }
     }
@@ -95,23 +216,32 @@ impl SessionMediaEngine {
             .unwrap_or_else(|p| p.into_inner())
             .reset_for_stream_switch();
         if should_notify {
+            self.clear_pending_presentation();
             self.idr_notify.notify_one();
         }
     }
 
-    /// Android JNI 入口：绑定或更新 `SurfaceView` 的 `NativeWindow`，递增代数并立即触发 `DecoderReset` IDR。
+    /// Android JNI 入口：绑定或更新 `SurfaceView` 的 `NativeWindow`，返回本次 Surface 代次。
     #[cfg(target_os = "android")]
-    pub fn attach_android_window(&self, window: ndk::native_window::NativeWindow, w: u32, h: u32) {
+    pub fn attach_android_window(
+        &self,
+        window: ndk::native_window::NativeWindow,
+        w: u32,
+        h: u32,
+    ) -> u64 {
+        self.clear_pending_presentation();
         {
             let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
             guard.android_slot.attach_window(window, w, h);
             guard.mark_output_attached(&self.sink_generation);
         }
         self.idr_notify.notify_one();
+        self.sink_generation()
     }
 
     /// 绑定宿主侧视频帧接收器（如 iOS `AVSampleBufferVideoRenderer`），递增代数并立即触发免节流 `DecoderReset` IDR。
     pub fn attach_host_video_sink(&self, sink: Arc<dyn MobileVideoFrameSink>) {
+        self.clear_pending_presentation();
         let old_sink = {
             let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
             guard.mark_output_attached(&self.sink_generation);
@@ -124,6 +254,7 @@ impl SessionMediaEngine {
 
     /// 解绑宿主侧视频帧接收器（退后台或最小化同步调用），递增代数阻断在途旧帧，无原生 Surface 时清空待发 IDR。
     pub fn detach_host_video_sink(&self) {
+        self.clear_pending_presentation();
         let old_sink = {
             let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
             guard.bump_sink_generation(&self.sink_generation);
@@ -143,6 +274,7 @@ impl SessionMediaEngine {
     /// 主机测试模拟绑定 Surface 状态（递增代数并触发 `DecoderReset` 前后台自愈状态机）。
     #[cfg(not(target_os = "android"))]
     pub fn simulate_attach_surface_for_host(&self) {
+        self.clear_pending_presentation();
         self.video
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -152,6 +284,7 @@ impl SessionMediaEngine {
 
     /// 同步立即解绑并停止硬解（`surfaceDestroyed` / 退后台 / 会话关闭时调用，递增代数并锁外释放回调）。
     pub fn detach_surface(&self) {
+        self.clear_pending_presentation();
         let old_sink = {
             let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
             guard.bump_sink_generation(&self.sink_generation);
@@ -222,7 +355,19 @@ impl SessionMediaEngine {
 
     /// 消费单帧 28B `VideoFrameHeader` + Annex-B 负载：
     /// 锁内完成 `VPS/SPS/PPS` 变更追踪与关键帧参数集前置补齐后，**先显式释放互斥锁**，再向宿主 `video_sink` 回调投递。
+    /// 保留给宿主单测及无连接代次的调用方；生产视频泵使用下方代次感知入口。
     pub fn push_video_frame(&self, header: &VideoFrameHeader, payload: &[u8]) -> VideoPushOutcome {
+        self.push_video_frame_for_generation(header, payload, SessionGeneration::default())
+    }
+
+    /// 按连接代次消费视频帧，确保 Android 输出回执和 iOS 帧身份不会跨重连代次混用。
+    pub(crate) fn push_video_frame_for_generation(
+        &self,
+        header: &VideoFrameHeader,
+        payload: &[u8],
+        generation: SessionGeneration,
+    ) -> VideoPushOutcome {
+        self.prepare_presentation_generation(generation.0);
         let started = Instant::now();
         let Ok(frame_codec) = header.codec_kind() else {
             return VideoPushOutcome {
@@ -241,7 +386,10 @@ impl SessionMediaEngine {
             guard.awaiting_idr = true;
             guard.rendered_any_frame = false;
             #[cfg(target_os = "android")]
-            guard.android_slot.reset_decoder();
+            {
+                self.clear_pending_presentation();
+                guard.android_slot.reset_decoder();
+            }
         }
 
         let (summary, param_changed) = guard
@@ -250,6 +398,7 @@ impl SessionMediaEngine {
 
         if !guard.has_active_output() {
             // 无活跃输出挂载期间仅缓存 VPS/SPS/PPS，绝不返回 InitialSync 触发每 350ms 后台 IDR 风暴。
+            self.clear_pending_presentation();
             guard.mark_all_outputs_detached();
             return VideoPushOutcome {
                 decode_time_us: started.elapsed().as_micros() as u32,
@@ -263,7 +412,10 @@ impl SessionMediaEngine {
             guard.awaiting_idr = true;
             guard.rendered_any_frame = false;
             #[cfg(target_os = "android")]
-            guard.android_slot.reset_decoder();
+            {
+                self.clear_pending_presentation();
+                guard.android_slot.reset_decoder();
+            }
         }
 
         let is_key = flags.is_key_frame() || summary.has_idr;
@@ -313,10 +465,15 @@ impl SessionMediaEngine {
                     is_keyframe: is_key,
                     timestamp_us: header.capture_timestamp_us,
                     annex_b_data: temp_buf.clone(),
+                    display_id: i32::from(header.display_id),
+                    frame_seq: header.frame_seq,
+                    connection_generation: generation.0,
                 },
             )
         });
 
+        #[cfg(target_os = "android")]
+        let mut released_frames = Vec::new();
         #[cfg(target_os = "android")]
         let (mut format_changed_size, mut need_idr, mut accepted, mut accepted_by_native_surface) =
             (None, if is_key { None } else { pending }, false, false);
@@ -341,14 +498,28 @@ impl SessionMediaEngine {
                     } = &mut *guard;
                     android_slot.ensure_started(frame_codec, w, h, param_cache)
                 };
+                if !matches!(&ensure_res, Ok(false)) {
+                    // 解码器重建或启动失败都使旧待呈现帧失效。
+                    self.clear_pending_presentation();
+                }
                 if ensure_res.is_ok() {
                     let eager = !guard.rendered_any_frame || is_key || flags.is_still_keepalive();
                     let step = guard.android_slot.decode_annex_b(
                         &temp_buf,
-                        header.capture_timestamp_us,
+                        RenderedVideoFrame {
+                            display_id: header.display_id,
+                            frame_seq: header.frame_seq,
+                            generation: generation.0,
+                            pts_us: header.capture_timestamp_us,
+                            surface_generation: Some(captured_gen),
+                        },
                         eager,
                     );
+                    if !step.fatal_codec_error {
+                        released_frames.extend(step.released_frame_identities.iter().copied());
+                    }
                     if step.fatal_codec_error {
+                        self.clear_pending_presentation();
                         guard.awaiting_idr = true;
                         guard.rendered_any_frame = false;
                         need_idr = Some(IdrReason::DecoderReset);
@@ -364,7 +535,7 @@ impl SessionMediaEngine {
                             accepted = true;
                             accepted_by_native_surface = true;
                         }
-                        if step.rendered_frames > 0 {
+                        if step.released_frames > 0 {
                             guard.rendered_any_frame = true;
                         }
                         if let Some((nw, nh)) = step.output_size
@@ -403,6 +574,12 @@ impl SessionMediaEngine {
         // 铁律：必须先释放 self.video 互斥锁，再跨 FFI 触发宿主回调，严防回调内重入访问会话状态导致死锁！
         drop(guard);
 
+        // release_output_buffer 只暂存身份；必须等待 Kotlin post-composition 确认才可推进 Ownership。
+        #[cfg(target_os = "android")]
+        for identity in released_frames {
+            self.stage_video_frame_for_presentation(identity);
+        }
+
         if let Some((sink, encoded_frame)) = sink_dispatch {
             if self.sink_generation.load(Ordering::Acquire) == captured_gen {
                 sink.on_video_frame(encoded_frame);
@@ -417,5 +594,195 @@ impl SessionMediaEngine {
             format_changed_size,
             decoded_or_accepted: accepted,
         }
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use std::sync::Arc;
+
+    use nndesk_protocol::{FrameFlags, VideoFrameHeader, WireVideoCodec};
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    use super::*;
+
+    struct NoopVideoSink;
+
+    impl MobileVideoFrameSink for NoopVideoSink {
+        fn on_video_frame(&self, _frame: MobileEncodedVideoFrame) {}
+    }
+
+    /// 解码器/宿主 Sink 受理不等于呈现；只有显式渲染回执才进入边界队列。
+    #[test]
+    fn accepted_sink_frame_waits_for_explicit_rendered_notification() {
+        let engine = SessionMediaEngine::new();
+        engine.update_stream_params(VideoCodecKind::H264, 1920, 1080);
+        engine.attach_host_video_sink(Arc::new(NoopVideoSink));
+        let _ = engine.take_pending_idr();
+        let mut rendered_rx = engine.subscribe_rendered_frames();
+
+        let p_header =
+            VideoFrameHeader::new(1, 1_000, 0, WireVideoCodec::H264, FrameFlags::empty(), 8);
+        let p_nal = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x11];
+        let rejected = engine.push_video_frame(&p_header, &p_nal);
+        assert!(!rejected.decoded_or_accepted);
+        assert!(matches!(rendered_rx.try_recv(), Err(TryRecvError::Empty)));
+
+        let idr_nal = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE,
+            0x3C, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84,
+        ];
+        let idr_header = VideoFrameHeader::new(
+            2,
+            16_000,
+            0,
+            WireVideoCodec::H264,
+            FrameFlags::empty().with(FrameFlags::KEY_FRAME),
+            idr_nal.len() as u32,
+        );
+        let accepted = engine.push_video_frame(&idr_header, &idr_nal);
+        assert!(accepted.decoded_or_accepted);
+        assert!(
+            matches!(rendered_rx.try_recv(), Err(TryRecvError::Empty)),
+            "sink acceptance must not advance the cursor presentation boundary"
+        );
+
+        engine.notify_video_frame_rendered(0, 2, 7);
+        let identity = rendered_rx.try_recv().expect("explicit rendered event");
+        assert_eq!(
+            identity,
+            RenderedVideoFrame {
+                display_id: 0,
+                frame_seq: 2,
+                generation: 7,
+                pts_us: 0,
+                surface_generation: None,
+            }
+        );
+    }
+
+    /// release 只暂存身份；错误代次、detach 都不能把待呈现帧变成 Ownership 事件。
+    #[test]
+    fn released_frame_waits_for_matching_post_composition_commit() {
+        let engine = SessionMediaEngine::new();
+        engine.simulate_attach_surface_for_host();
+        engine.prepare_presentation_generation(7);
+        let surface_generation = engine.sink_generation();
+        let mut rendered_rx = engine.subscribe_rendered_frames();
+        let watermark = engine.stage_video_frame_for_presentation(RenderedVideoFrame {
+            display_id: 0,
+            frame_seq: 11,
+            generation: 7,
+            pts_us: 11_000,
+            surface_generation: Some(surface_generation),
+        });
+        assert_eq!(watermark, 1);
+        let cutoff = engine.capture_surface_release_watermark(surface_generation);
+        assert_eq!(cutoff, watermark);
+
+        assert!(matches!(rendered_rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(!engine.commit_surface_presentation(surface_generation + 1, cutoff));
+        assert!(matches!(rendered_rx.try_recv(), Err(TryRecvError::Empty)));
+
+        engine.detach_surface();
+        assert!(!engine.commit_surface_presentation(surface_generation, cutoff));
+        assert!(matches!(rendered_rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    /// 同一 commit 批次只提交每 display/generation 最后释放的帧，避免旧帧倒退或重复推进。
+    #[test]
+    fn post_composition_commit_coalesces_to_latest_released_frame() {
+        let engine = SessionMediaEngine::new();
+        engine.simulate_attach_surface_for_host();
+        engine.prepare_presentation_generation(9);
+        let surface_generation = engine.sink_generation();
+        let mut rendered_rx = engine.subscribe_rendered_frames();
+        for (frame_seq, pts_us) in [(1, 1_000), (2, 2_000), (3, 3_000)] {
+            engine.stage_video_frame_for_presentation(RenderedVideoFrame {
+                display_id: 0,
+                frame_seq,
+                generation: 9,
+                pts_us,
+                surface_generation: Some(surface_generation),
+            });
+        }
+
+        let cutoff = engine.capture_surface_release_watermark(surface_generation);
+        assert_eq!(cutoff, 3);
+        assert!(engine.commit_surface_presentation(surface_generation, cutoff));
+        let identity = rendered_rx.try_recv().expect("latest presented frame");
+        assert_eq!(identity.frame_seq, 3);
+        assert_eq!(identity.pts_us, 3_000);
+        assert!(matches!(rendered_rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    /// 连接代次变化必须清空上一代队列，旧 commit 不能唤醒新连接的光标门限。
+    #[test]
+    fn connection_generation_change_drops_pending_presentation() {
+        let engine = SessionMediaEngine::new();
+        engine.simulate_attach_surface_for_host();
+        engine.prepare_presentation_generation(1);
+        let surface_generation = engine.sink_generation();
+        let mut rendered_rx = engine.subscribe_rendered_frames();
+        engine.stage_video_frame_for_presentation(RenderedVideoFrame {
+            display_id: 0,
+            frame_seq: 4,
+            generation: 1,
+            pts_us: 4_000,
+            surface_generation: Some(surface_generation),
+        });
+
+        let cutoff = engine.capture_surface_release_watermark(surface_generation);
+        engine.prepare_presentation_generation(2);
+        assert!(!engine.commit_surface_presentation(surface_generation, cutoff));
+        assert!(matches!(rendered_rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    /// doFrame 采样后新释放的帧必须留队，旧 cutoff 重复提交也不能把它提前排空。
+    #[test]
+    fn doframe_cutoff_leaves_later_release_pending() {
+        let engine = SessionMediaEngine::new();
+        engine.simulate_attach_surface_for_host();
+        engine.prepare_presentation_generation(11);
+        let surface_generation = engine.sink_generation();
+        let mut rendered_rx = engine.subscribe_rendered_frames();
+
+        let first_watermark = engine.stage_video_frame_for_presentation(RenderedVideoFrame {
+            display_id: 0,
+            frame_seq: 1,
+            generation: 11,
+            pts_us: 1_000,
+            surface_generation: Some(surface_generation),
+        });
+        assert_eq!(first_watermark, 1);
+        let captured_cutoff = engine.capture_surface_release_watermark(surface_generation);
+        assert_eq!(captured_cutoff, first_watermark);
+
+        let second_watermark = engine.stage_video_frame_for_presentation(RenderedVideoFrame {
+            display_id: 0,
+            frame_seq: 2,
+            generation: 11,
+            pts_us: 2_000,
+            surface_generation: Some(surface_generation),
+        });
+        assert_eq!(second_watermark, 2);
+
+        assert!(engine.commit_surface_presentation(surface_generation, captured_cutoff));
+        assert_eq!(rendered_rx.try_recv().expect("frame N").frame_seq, 1);
+        assert_eq!(
+            engine.capture_surface_release_watermark(surface_generation),
+            second_watermark,
+            "frame N+1 must remain pending after the old cutoff"
+        );
+        assert!(!engine.commit_surface_presentation(surface_generation, captured_cutoff));
+        assert!(matches!(rendered_rx.try_recv(), Err(TryRecvError::Empty)));
+
+        assert!(engine.commit_surface_presentation(surface_generation, second_watermark));
+        assert_eq!(rendered_rx.try_recv().expect("frame N+1").frame_seq, 2);
+        assert_eq!(
+            engine.capture_surface_release_watermark(surface_generation),
+            0
+        );
+        assert!(matches!(rendered_rx.try_recv(), Err(TryRecvError::Empty)));
     }
 }

@@ -6,6 +6,13 @@ import android.view.Surface
 import com.nndesk.mobile.theme.NnDeskThemeMode
 import kotlinx.coroutines.flow.StateFlow
 
+/** Choreographer doFrame 采样的不可变呈现截止凭据，防止跨 Surface 代次复用旧水位。 */
+data class SurfacePresentationCutoff(
+    val sessionHandle: Long,
+    val surfaceGeneration: Long,
+    val releaseWatermark: Long,
+)
+
 /**
  * 远程桌面会话控制器契约（由 `@android-session` 消费，`@android-foundation` 对接 Rust `MobileRemoteSession` + JNI）。
  */
@@ -17,6 +24,15 @@ interface RemoteSessionController {
 
     /** 在 `surfaceDestroyed` 同步立即停止硬解并释放 `ANativeWindow`，杜绝退后台/息屏崩溃。 */
     fun detachSurface()
+
+    /** 在 doFrame 内同步采样当前 Surface 的 release 水位；未挂载时返回 null。 */
+    fun captureSurfacePresentationCutoff(): SurfacePresentationCutoff? = null
+
+    /**
+     * 只提交凭据中的 cutoff 及之前释放的帧；预览与假控制器无需实现。
+     * 编解码 release 绝不直接调用此方法，晚于 doFrame 的释放必须留待下一帧。
+     */
+    fun commitSurfacePresentation(cutoff: SurfacePresentationCutoff): Boolean = false
 
     /** 发送 `0..65535` 归一化绝对鼠标位置（并同步更新本地光标叠加坐标）。 */
     fun sendMouseMove(displayId: Int, xNorm: Int, yNorm: Int)

@@ -33,9 +33,10 @@ use crate::{
         MobileRemoteSession, adaptive::AdaptiveDisplayState, viewport_fit::MobileWindowFitState,
     },
     types::{
-        MobileDeviceOs, MobileDisplayItem, MobileHostCapabilities, MobileInteractionMode,
-        MobileQualityPreset, MobileRemoteAppItem, MobileSessionPhase, MobileSessionSnapshot,
-        MobileTelemetry, MobileTransportPath, format_codec_label, is_full_control,
+        MobileCursorSnapshot, MobileDeviceOs, MobileDisplayItem, MobileHostCapabilities,
+        MobileInteractionMode, MobileQualityPreset, MobileRemoteAppItem, MobileSessionPhase,
+        MobileSessionSnapshot, MobileTelemetry, MobileTransportPath, format_codec_label,
+        is_full_control,
     },
 };
 
@@ -202,6 +203,12 @@ impl MobileRemoteSession {
             });
         }
         Ok(())
+    }
+
+    /// 重连前清空外层光标缓存；新泵会按新代次重新协商，旧形状不得在过渡期继续绘制。
+    pub(crate) fn reset_cursor_overlay_for_reconnect(&self) {
+        self.listener
+            .on_cursor_updated(MobileCursorSnapshot::hidden());
     }
 
     /// 推送最新会话快照至外层监听器（先在锁外构造快照，严防跨 FFI 重入死锁）。
