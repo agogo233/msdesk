@@ -429,6 +429,7 @@ public final class SampleBufferVideoRendererEngine: VideoRendererEngineProtocol,
     }
 
     /// 失效并返回新代次；调用方必须在平台 flush 前执行，旧显示回调由此失效。
+    @discardableResult
     private func invalidatePresentationProgress() -> UInt64 {
         stateLock.lock()
         presentationCallbacksEnabled = false
@@ -541,13 +542,17 @@ public final class SampleBufferVideoRendererEngine: VideoRendererEngineProtocol,
             )
         }
 
-        // 17.0~17.3 没有 displayedPixelBuffer()，ready 仅证明首帧输出；仍需 DisplayLink 时间门限。
+        // 17.0~17.3 没有 displayedPixelBuffer()，仅能检查渲染器健康与未挂起；仍需 DisplayLink 时间门限。
         stateLock.lock()
         let isCurrent = !presentationSubmissionInFlight
             && presentationCallbacksEnabled
             && presentationTracker.generation == outputGeneration
         stateLock.unlock()
-        guard isCurrent, layer?.isReadyForDisplay == true else { return nil }
+        guard isCurrent,
+              let layer,
+              layer.sampleBufferRenderer.status != .failed,
+              !layer.sampleBufferRenderer.requiresFlushToResumeDecoding
+        else { return nil }
         let observedUptimeUs = Self.uptimeMicroseconds(ProcessInfo.processInfo.systemUptime)
         return PresentationOutputObservation(
             cutoffUptimeUs: min(displayUptimeUs, observedUptimeUs),
