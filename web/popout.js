@@ -7,8 +7,28 @@
 // 前台可见的 `requestAnimationFrame` 中绘制并立即 `close()`；关闭弹窗时主画布立刻接管并
 // 保留最后一帧零黑屏收回。
 
+import { applyCursorToCanvas, normalizeCursorCss } from "./cursor.js";
 import { buildModifierBits, pointerToUnitCoord } from "./input.js";
 import { detectBrowserOs } from "./transport.js";
+
+/** frameSeq 0 也是有效线缆序号；只有缺失值才不允许确认。 */
+function hasFrameSeq(frameSeq) {
+  return frameSeq !== undefined && frameSeq !== null && frameSeq !== "";
+}
+
+/** 统一释放 VideoFrame，替换、失败和销毁路径都不得触发呈现确认。 */
+function closeFrame(frame) {
+  if (frame && typeof frame.close === "function") {
+    try {
+      frame.close();
+    } catch {}
+  }
+}
+
+/** 同时兼容旧调用方直接保存裸 frame 的 pendingMainFrame 形式。 */
+function unwrapPendingFrame(pending) {
+  return pending?.frame ?? pending;
+}
 
 /**
  * 跨窗弹出窗与 Document PiP 管理器。
@@ -25,11 +45,12 @@ export class SessionPopoutManager {
     onStateChange,
     onPopupFilesDrop,
     onPopupClipboardText,
+    onFramePresented,
   }) {
     this.mainCanvas = mainCanvas;
     this.mainCtx = mainCanvas.getContext("2d", { alpha: false });
     this.getHostName = getHostName;
-    this.getActiveDisplayId = getActiveDisplayId;
+    this.getActiveDisplayId = getActiveDisplayId || (() => 0);
     this.getRemoteOs = getRemoteOs;
     this.getTransport = getTransport;
     this.isViewOnly = isViewOnly || (() => false);
@@ -37,7 +58,8 @@ export class SessionPopoutManager {
     this.onStateChange = onStateChange;
     this.onPopupFilesDrop = onPopupFilesDrop;
     this.onPopupClipboardText = onPopupClipboardText;
-    this.lastCursorCss = "auto";
+    this.onFramePresented = onFramePresented || null;
+    this.lastCursorCss = normalizeCursorCss(mainCanvas.style?.cursor);
 
     this.popupWin = null;
     this.pipWin = null;
@@ -63,31 +85,29 @@ export class SessionPopoutManager {
    * 接收解码产出的 GPU `VideoFrame` 并路由到活跃目标（独立弹窗 / Document PiP / 主画布），
    * 确保无论走哪条分支最终都严格调用 `frame.close()` 绝不泄漏显存。
    */
-  presentVideoFrame(displayId, frame) {
+  presentVideoFrame(displayId, frame, frameSeq) {
     if (!frame) return;
 
-    // 1. 独立系统弹出窗：通过同源 `frame.clone()` 移交前台弹窗自身的 rAF 渲染，彻底绕过后台冻结
+    // 1. 独立系统弹出窗：克隆帧由弹窗自身 rAF 绘制，绘制成功后才回传确认。
     if (this.popupWin && !this.popupWin.closed && typeof this.popupWin.__nndeskSubmitFrame === "function") {
       let cloned = null;
       try {
         cloned = typeof frame.clone === "function" ? frame.clone() : null;
         if (cloned) {
-          this.popupWin.__nndeskSubmitFrame(displayId, cloned);
+          this.popupWin.__nndeskSubmitFrame(displayId, cloned, frameSeq);
           cloned = null;
         } else if (typeof this.popupWin.__nndeskDrawNow === "function") {
-          this.popupWin.__nndeskDrawNow(displayId, frame);
+          this.popupWin.__nndeskDrawNow(displayId, frame, frameSeq);
         }
       } catch {
-        try {
-          cloned?.close();
-        } catch {}
+        closeFrame(cloned);
       }
-      // 同时在主画布留存低频快照（保证弹窗关闭瞬间零黑屏无缝收回）
-      this.queueMainFrame(frame);
+      // 主画布只保留收回弹窗用的次级快照，绝不能抢先确认活跃弹窗的帧边界。
+      this.queueMainFrame(frame, frameSeq, displayId, false);
       return;
     }
 
-    // 2. Document Picture-in-Picture 置顶小窗：直接在 PiP 前台窗口绘制
+    // 2. Document PiP：只有当前 PiP ctx.drawImage 成功后才确认，主画布快照同样不确认。
     if (this.pipWin && !this.pipWin.closed && this.pipCanvas && this.pipCtx) {
       try {
         const fw = frame.displayWidth || frame.codedWidth || 0;
@@ -98,31 +118,35 @@ export class SessionPopoutManager {
             this.pipCanvas.height = fh;
           }
           this.pipCtx.drawImage(frame, 0, 0);
+          this.acknowledgeFrame(displayId, frameSeq, "pip");
         }
       } catch {}
-      this.queueMainFrame(frame);
+      this.queueMainFrame(frame, frameSeq, displayId, false);
       return;
     }
 
-    // 3. 常规主画布模式
-    this.queueMainFrame(frame);
+    // 3. 主画布模式：由下面的 rAF 在真正 drawImage 成功后确认。
+    this.queueMainFrame(frame, frameSeq, displayId, true);
   }
 
   /**
-   * 将帧排队到主画布的 `requestAnimationFrame`（若已存在待绘旧帧则立即 `close()` 防积压）。
+   * 将帧及无损 frameSeq 排队到主画布 rAF；替换未绘帧只关闭旧帧，不产生确认。
+   * `acknowledge=false` 专用于弹窗/PiP 的次级主画布快照。
    */
-  queueMainFrame(frame) {
-    if (this.pendingMainFrame) {
-      try {
-        this.pendingMainFrame.close();
-      } catch {}
-    }
-    this.pendingMainFrame = frame;
+  queueMainFrame(frame, frameSeq = null, displayId = null, acknowledge = true) {
+    if (this.pendingMainFrame) closeFrame(unwrapPendingFrame(this.pendingMainFrame));
+    this.pendingMainFrame = {
+      frame,
+      frameSeq,
+      displayId: displayId ?? this.getActiveDisplayId(),
+      acknowledge,
+    };
     if (!this.mainRaf) {
       this.mainRaf = requestAnimationFrame(() => {
         this.mainRaf = 0;
-        const f = this.pendingMainFrame;
+        const pending = this.pendingMainFrame;
         this.pendingMainFrame = null;
+        const f = unwrapPendingFrame(pending);
         if (!f) return;
         try {
           const fw = f.displayWidth || f.codedWidth || 0;
@@ -133,14 +157,36 @@ export class SessionPopoutManager {
               this.mainCanvas.height = fh;
             }
             this.mainCtx.drawImage(f, 0, 0);
+            if (pending.acknowledge !== false) {
+              this.acknowledgeFrame(
+                pending.displayId ?? this.getActiveDisplayId(),
+                pending.frameSeq,
+                "main"
+              );
+            }
           }
         } finally {
-          try {
-            f.close();
-          } catch {}
+          closeFrame(f);
         }
       });
     }
+  }
+
+  /**
+   * 只有活跃显示器、活跃呈现面且已经成功绘制的帧才允许推进光标所有权。
+   * frameSeq 原样转发，decimal string / BigInt 不经过 Number。
+   */
+  acknowledgeFrame(displayId, frameSeq, surface) {
+    if (!hasFrameSeq(frameSeq) || displayId !== this.getActiveDisplayId()) return;
+    if (surface === "main" && this.isDetached()) return;
+    if (surface === "popup" && (
+      !this.popupWin || this.popupWin.closed || (this.pipWin && !this.pipWin.closed)
+    )) return;
+    if (surface === "pip" && (
+      !this.pipWin || this.pipWin.closed || !this.pipCanvas ||
+      (this.popupWin && !this.popupWin.closed)
+    )) return;
+    this.onFramePresented?.(displayId, frameSeq);
   }
 
   /**
@@ -232,7 +278,7 @@ export class SessionPopoutManager {
     this.pipWin = pip;
     this.pipCanvas = canvas;
     this.pipCtx = canvas.getContext("2d", { alpha: false });
-    if (this.lastCursorCss) canvas.style.cursor = this.lastCursorCss;
+    applyCursorToCanvas(canvas, this.lastCursorCss);
     this.bindPipInput(pip, canvas);
     pip.addEventListener("pagehide", () => {
       this.pipWin = null;
@@ -376,11 +422,11 @@ export class SessionPopoutManager {
    * 将远端硬件光标样式实时同步到独立弹窗与 Document PiP 画布。
    */
   syncCursorToPopup(cursorCss) {
-    this.lastCursorCss = cursorCss || "auto";
+    this.lastCursorCss = normalizeCursorCss(cursorCss);
     if (this.popupWin && !this.popupWin.closed) {
       this.popupWin.postMessage({ type: "nndesk_cursor", cursor: this.lastCursorCss }, window.location.origin);
     }
-    if (this.pipCanvas) this.pipCanvas.style.cursor = this.lastCursorCss;
+    if (this.pipCanvas) applyCursorToCanvas(this.pipCanvas, this.lastCursorCss);
   }
 
   /**
@@ -390,6 +436,10 @@ export class SessionPopoutManager {
     if (ev.origin !== window.location.origin) return;
     const msg = ev.data;
     if (!msg || typeof msg !== "object") return;
+    if (msg.type === "nndesk_frame_presented") {
+      this.acknowledgeFrame(msg.displayId, msg.frameSeq, "popup");
+      return;
+    }
     const transport = this.getTransport();
     if (!transport?.wasm) return;
     const wasm = transport.wasm;
@@ -481,6 +531,7 @@ export class SessionPopoutManager {
    */
   destroy() {
     window.removeEventListener("message", this.onMessageBound);
+    this.lastCursorCss = "auto";
     this.closePopup(false);
     this.closePip(false);
     if (this.mainRaf) {
@@ -488,9 +539,7 @@ export class SessionPopoutManager {
       this.mainRaf = 0;
     }
     if (this.pendingMainFrame) {
-      try {
-        this.pendingMainFrame.close();
-      } catch {}
+      closeFrame(unwrapPendingFrame(this.pendingMainFrame));
       this.pendingMainFrame = null;
     }
   }

@@ -15,7 +15,7 @@ use nndesk_protocol::{
     try_decode_control_frame_tolerant,
 };
 
-use crate::session_auth::{SessionBootstrapSummary, WebConnectConfig};
+use crate::session_auth::{SessionBootstrapSummary, WebConnectConfig, cursor_negotiation_for_peer};
 
 /// 从 QUIC 接收流精确读取一条 4 字节大端长度前缀帧（返回包含 4B 前缀的完整帧字节）。
 ///
@@ -164,6 +164,9 @@ pub(crate) async fn perform_handshake(
         .await
         .map_err(|err| format!("发送扩展能力声明失败：{err}"))?;
 
+    let (cursor_presentation_supported, legacy_cursor_capture_mode) =
+        cursor_negotiation_for_peer(peer_ext.as_ref());
+
     Ok(SessionBootstrapSummary {
         local_endpoint_id: local_endpoint_id.to_owned(),
         remote_endpoint_id: conn.remote_id().to_string(),
@@ -172,6 +175,8 @@ pub(crate) async fn perform_handshake(
         remote_host_name,
         remote_capabilities,
         peer_ext,
+        cursor_presentation_supported,
+        legacy_cursor_capture_mode,
         displays,
         negotiated,
     })

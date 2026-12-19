@@ -56,6 +56,8 @@ export class DisplayVideoDecoder {
     this.stalledChunks = 0;
     this.stalledSinceAt = 0;
     this.pendingSubmitAt = new Map();
+    // timestamp -> wire frameSeq；解码输出时原样交还，避免 u64 经 Number 丢精度。
+    this.pendingFrameSeqs = new Map();
 
     this.fpsCount = 0;
     this.bytesInWindow = 0;
@@ -81,6 +83,8 @@ export class DisplayVideoDecoder {
           return;
         }
         const now = performance.now();
+        const frameSeq = this.pendingFrameSeqs.get(frame.timestamp);
+        this.pendingFrameSeqs.delete(frame.timestamp);
         const submitted = this.pendingSubmitAt.get(frame.timestamp);
         if (submitted !== undefined) {
           this.pendingSubmitAt.delete(frame.timestamp);
@@ -92,7 +96,7 @@ export class DisplayVideoDecoder {
         this.fpsCount += 1;
         this.stalledChunks = 0;
         this.stalledSinceAt = 0;
-        this.onFrame?.(this.displayId, frame, this.snapshotStats());
+        this.onFrame?.(this.displayId, frame, this.snapshotStats(), frameSeq);
       },
       error: (err) => {
         console.warn(`[nnDesk WebCodecs] display ${this.displayId} 解码报错：`, err);
@@ -131,6 +135,7 @@ export class DisplayVideoDecoder {
     this.stalledChunks = 0;
     this.stalledSinceAt = 0;
     this.pendingSubmitAt.clear();
+    this.pendingFrameSeqs.clear();
     this.lastIdrReqAt = performance.now();
     this.onNeedIdr?.(this.displayId);
   }
@@ -150,7 +155,7 @@ export class DisplayVideoDecoder {
   /**
    * 喂入单帧 Annex-B 载荷（来自 QUIC Plane 2 或 WebRTC `nndesk-media`）。
    */
-  decodePacket({ codec, flags, timestampUs, payload }) {
+  decodePacket({ frameSeq, codec, flags, timestampUs, payload }) {
     if (this.closed || !payload || payload.length === 0) return;
 
     const now = performance.now();
@@ -273,8 +278,13 @@ export class DisplayVideoDecoder {
     }
 
     const ts = Math.max(0, Math.round(timestampUs || now * 1000));
-    if (this.pendingSubmitAt.size > 32) this.pendingSubmitAt.clear();
+    if (this.pendingSubmitAt.size > 32) {
+      this.pendingSubmitAt.clear();
+      this.pendingFrameSeqs.clear();
+    }
     this.pendingSubmitAt.set(ts, now);
+    if (frameSeq === undefined || frameSeq === null) this.pendingFrameSeqs.delete(ts);
+    else this.pendingFrameSeqs.set(ts, frameSeq);
 
     try {
       dec.decode(
@@ -317,6 +327,7 @@ export class DisplayVideoDecoder {
     } catch {}
     this.decoder = null;
     this.pendingSubmitAt.clear();
+    this.pendingFrameSeqs.clear();
   }
 }
 

@@ -18,6 +18,7 @@ use crate::codec::{
 };
 use crate::keymap_hid::{build_key_event, parse_device_os};
 use crate::session::load_or_create_browser_secret_hex;
+use crate::session_auth::control_message_to_js;
 use crate::ticket::{
     WebShareTicket, generate_secret_key_hex, parse_assist_share_input,
     public_endpoint_id_from_secret,
@@ -83,7 +84,8 @@ pub fn wasm_encode_control_msg(msg_js: JsValue) -> Result<Uint8Array, JsValue> {
 #[wasm_bindgen]
 pub fn wasm_decode_control_frame(framed: &[u8]) -> Result<JsValue, JsValue> {
     match decode_control_frame_tolerant(framed).map_err(js_err)? {
-        Some(msg) => serde_wasm_bindgen::to_value(&msg).map_err(|e| js_err(e.to_string())),
+        // 与 Iroh 共用同一转换器，CursorShape/CursorState 的 u64 不会在 WebRTC 路径丢失。
+        Some(msg) => control_message_to_js(&msg).map_err(js_err),
         None => Ok(JsValue::UNDEFINED),
     }
 }

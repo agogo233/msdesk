@@ -3,13 +3,16 @@
 //! @author kongweiguang
 
 use nndesk_domain::{
-    DeviceOs, EndpointIdentity, LinkDiagReport, LinkPathMode, LocalEnvStatus, NatTopologyKind,
+    CursorCaptureMode, CursorMode, CursorPresentation, DeviceOs, EndpointIdentity, LinkDiagReport,
+    LinkPathMode, LocalEnvStatus, NatTopologyKind,
 };
 use nndesk_protocol::{
-    AuthMethod, BulkChannelKind, BulkFrame, ControlMessage, DatagramPacket, FileTransferFrame,
-    FrameFlags, KeyState, MobileViewportFitParams, ModifierFlags, ReliableInputEvent,
-    VideoFrameHeader, WebRtcChannelKind, WebRtcSignalKind, WireVideoCodec,
-    compute_auth_proof_digest, decode_bulk_frame, encode_control_frame,
+    AuthMethod, BulkChannelKind, BulkFrame, ControlMessage, CursorBitmap, CursorPresentationUpdate,
+    CursorShapeUpdate, CursorStateUpdate, CursorStreamScope, DatagramPacket,
+    FEAT_CURSOR_PRESENTATION, FileTransferFrame, FrameFlags, KeyState, MobileViewportFitParams,
+    ModifierFlags, PeerCapabilitiesExtInfo, ReliableInputEvent, VideoFrameHeader,
+    WebRtcChannelKind, WebRtcSignalKind, WireVideoCodec, compute_auth_proof_digest,
+    decode_bulk_frame, encode_control_frame,
 };
 use nndesk_web::codec::{
     STREAMING_FILE_CHUNK_BYTES, StreamingBlake3, WebDcReassembler, decode_control_frame_tolerant,
@@ -20,7 +23,10 @@ use nndesk_web::codec::{
     parse_video_header, split_dc_chunks,
 };
 use nndesk_web::keymap_hid::{build_key_event, dom_code_to_hid};
-use nndesk_web::session_auth::{TRUSTED_PEER_CREDENTIAL, WebConnectConfig};
+use nndesk_web::session_auth::{
+    TRUSTED_PEER_CREDENTIAL, WebConnectConfig, WebCursorControlEvent,
+    cursor_control_message_to_json, cursor_negotiation_for_peer, normalize_cursor_control_message,
+};
 use nndesk_web::ticket::{
     WebPeerAddress, WebShareTicket, generate_secret_key_hex, parse_assist_share_input,
     public_endpoint_id_from_secret,
@@ -368,5 +374,266 @@ fn keymap_and_diagnosis_bundle() {
         !local_unprobed
             .ai_prompt_chat
             .contains("被控端缺少公网 IPv6")
+    );
+}
+
+/// 验证现代光标呈现/状态线缆往返，以及 JS 事件中的内嵌、流代次、可见性与位图热点。
+#[test]
+fn cursor_modern_events_roundtrip_and_normalize() {
+    let stream = CursorStreamScope::Display {
+        display_id: 3,
+        binding_generation: 9,
+    };
+    let presentation = ControlMessage::CursorPresentationChanged(CursorPresentationUpdate {
+        stream: stream.clone(),
+        epoch: 11,
+        requested_mode: CursorMode::RemoteRendered,
+        capture_mode: CursorCaptureMode::Embedded,
+        effective_mode: CursorPresentation::EmbeddedVideo,
+        effective_from_frame_seq: 1000,
+        fallback_reason: None,
+    });
+    let presentation_wire = encode_control_message(&presentation).expect("encode presentation");
+    assert_eq!(
+        decode_control_frame_tolerant(&presentation_wire).expect("decode presentation"),
+        Some(presentation.clone())
+    );
+    let Some(WebCursorControlEvent::CursorPresentationChanged(event)) =
+        normalize_cursor_control_message(&presentation)
+    else {
+        panic!("expected normalized CursorPresentationChanged");
+    };
+    assert!(event.embedded);
+    assert_eq!(event.display_id, Some(3));
+    assert_eq!(event.binding_generation, 9);
+    assert_eq!(event.effective_from_frame_seq, 1000);
+
+    let state = ControlMessage::CursorState(CursorStateUpdate {
+        stream,
+        epoch: 11,
+        sequence: 8,
+        visible: false,
+        x_norm: 1234,
+        y_norm: 65535,
+        shape_id: 99,
+        shape: Some(CursorBitmap {
+            width: 2,
+            height: 1,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            rgba_pixels: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        }),
+    });
+    let state_wire = encode_control_message(&state).expect("encode state");
+    assert_eq!(
+        decode_control_frame_tolerant(&state_wire).expect("decode state"),
+        Some(state.clone())
+    );
+    let Some(WebCursorControlEvent::CursorState(event)) = normalize_cursor_control_message(&state)
+    else {
+        panic!("expected normalized CursorState");
+    };
+    assert!(!event.visible);
+    assert_eq!(event.display_id, Some(3));
+    assert_eq!(event.shape_id, 99);
+    let shape = event.shape.expect("cursor bitmap");
+    assert_eq!((shape.width, shape.height), (2, 1));
+    assert_eq!((shape.hotspot_x, shape.hotspot_y), (1, 0));
+    assert_eq!(shape.rgba_pixels.len(), 8);
+}
+
+/// 验证 Web 显式宣告现代光标能力，且仅旧主机按后端标签保守推断采集形态。
+#[test]
+fn cursor_feature_bit_and_legacy_backend_inference() {
+    let cfg: WebConnectConfig = serde_json::from_str(
+        r#"{"endpoint_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+    )
+    .expect("parse cfg");
+    let ControlMessage::PeerCapabilitiesExt { feature_bits, .. } =
+        cfg.build_peer_capabilities_ext()
+    else {
+        panic!("expected PeerCapabilitiesExt");
+    };
+    assert_ne!(feature_bits & FEAT_CURSOR_PRESENTATION, 0);
+
+    for (label, expected) in [
+        ("SCK", Some(CursorCaptureMode::Embedded)),
+        ("PipeWire", Some(CursorCaptureMode::Embedded)),
+        ("DXGI", Some(CursorCaptureMode::Separate)),
+        ("GDI", Some(CursorCaptureMode::Excluded)),
+        ("unknown", None),
+    ] {
+        let info = PeerCapabilitiesExtInfo {
+            feature_bits: 0,
+            hw_encode: false,
+            capture_backend: label.to_owned(),
+        };
+        assert_eq!(cursor_negotiation_for_peer(Some(&info)), (false, expected));
+        let Some(WebCursorControlEvent::PeerCapabilitiesExt(event)) =
+            normalize_cursor_control_message(&info.to_message())
+        else {
+            panic!("expected normalized PeerCapabilitiesExt");
+        };
+        assert_eq!(event.capture_backend_label, label);
+        assert!(!event.cursor_presentation_supported);
+        assert_eq!(event.legacy_capture_mode, expected);
+    }
+
+    let modern_sck = PeerCapabilitiesExtInfo {
+        feature_bits: FEAT_CURSOR_PRESENTATION,
+        hw_encode: false,
+        capture_backend: "SCK".to_owned(),
+    };
+    assert_eq!(cursor_negotiation_for_peer(Some(&modern_sck)), (true, None));
+
+    let legacy_shape = ControlMessage::CursorShape(CursorShapeUpdate {
+        shape_id: 7,
+        visible: false,
+        width: 0,
+        height: 0,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        rgba_pixels: Vec::new(),
+    });
+    assert!(matches!(
+        normalize_cursor_control_message(&legacy_shape),
+        Some(WebCursorControlEvent::CursorShape(_))
+    ));
+}
+
+/// 主机端模拟 Iroh 的控制泵与 WebRTC 的 `wasm_decode_control_frame`：二者都经过同一个转换入口。
+fn decode_iroh_cursor_json(framed: &[u8]) -> serde_json::Value {
+    let msg = decode_control_frame_tolerant(framed)
+        .expect("decode Iroh cursor frame")
+        .expect("known cursor message");
+    cursor_control_message_to_json(&msg)
+        .expect("convert Iroh cursor message")
+        .expect("normalized cursor event")
+}
+
+/// WebRTC 与 Iroh 共用 tolerant decoder 和 `control_message_to_js` 的纯 JSON 投影。
+fn decode_webrtc_cursor_json(framed: &[u8]) -> serde_json::Value {
+    let msg = decode_control_frame_tolerant(framed)
+        .expect("decode WebRTC cursor frame")
+        .expect("known cursor message");
+    cursor_control_message_to_json(&msg)
+        .expect("convert WebRTC cursor message")
+        .expect("normalized cursor event")
+}
+
+/// 64 位 FNV 形状哈希和 u64::MAX 在两条传输路径及旧版 Shape 中都不得被 Number 截断。
+#[test]
+fn cursor_u64_ids_are_lossless_on_iroh_and_webrtc_paths() {
+    for shape_id in [u64::MAX, 0xcbf29ce484222325u64] {
+        let state = ControlMessage::CursorState(CursorStateUpdate {
+            stream: CursorStreamScope::Display {
+                display_id: 3,
+                binding_generation: u64::MAX,
+            },
+            epoch: u64::MAX,
+            sequence: u64::MAX,
+            visible: true,
+            x_norm: 1234,
+            y_norm: 5678,
+            shape_id,
+            shape: Some(CursorBitmap {
+                width: 1,
+                height: 1,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                rgba_pixels: vec![255; 4],
+            }),
+        });
+        let framed = encode_control_message(&state).expect("encode cursor state");
+        let iroh = decode_iroh_cursor_json(&framed);
+        let webrtc = decode_webrtc_cursor_json(&framed);
+        let expected_id = shape_id.to_string();
+        let expected_max = u64::MAX.to_string();
+        for value in [&iroh, &webrtc] {
+            let event = &value["CursorState"];
+            assert_eq!(event["shape_id"].as_str(), Some(expected_id.as_str()));
+            assert_eq!(event["epoch"].as_str(), Some(expected_max.as_str()));
+            assert_eq!(event["sequence"].as_str(), Some(expected_max.as_str()));
+            assert_eq!(
+                event["binding_generation"].as_str(),
+                Some(expected_max.as_str())
+            );
+            assert_eq!(
+                event["stream"]["Display"]["binding_generation"].as_str(),
+                Some(expected_max.as_str())
+            );
+        }
+
+        let legacy = ControlMessage::CursorShape(CursorShapeUpdate {
+            shape_id,
+            visible: true,
+            width: 1,
+            height: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba_pixels: vec![255; 4],
+        });
+        let legacy_framed = encode_control_message(&legacy).expect("encode legacy shape");
+        for value in [
+            decode_iroh_cursor_json(&legacy_framed),
+            decode_webrtc_cursor_json(&legacy_framed),
+        ] {
+            assert_eq!(
+                value["CursorShape"]["shape_id"].as_str(),
+                Some(expected_id.as_str())
+            );
+        }
+    }
+}
+
+/// 呈现帧边界和视频帧头中的 u64 也使用十进制字符串，供 BigInt 比较而非浮点中转。
+#[test]
+fn cursor_transition_and_video_header_u64_fields_are_decimal_strings() {
+    let presentation = ControlMessage::CursorPresentationChanged(CursorPresentationUpdate {
+        stream: CursorStreamScope::Display {
+            display_id: 3,
+            binding_generation: u64::MAX,
+        },
+        epoch: u64::MAX,
+        requested_mode: CursorMode::RemoteRendered,
+        capture_mode: CursorCaptureMode::Excluded,
+        effective_mode: CursorPresentation::NativeLocal,
+        effective_from_frame_seq: u64::MAX,
+        fallback_reason: None,
+    });
+    let framed = encode_control_message(&presentation).expect("encode presentation");
+    for value in [
+        decode_iroh_cursor_json(&framed),
+        decode_webrtc_cursor_json(&framed),
+    ] {
+        let event = &value["CursorPresentationChanged"];
+        let expected = u64::MAX.to_string();
+        assert_eq!(
+            event["effective_from_frame_seq"].as_str(),
+            Some(expected.as_str())
+        );
+        assert_eq!(event["epoch"].as_str(), Some(expected.as_str()));
+        assert_eq!(
+            event["stream"]["Display"]["binding_generation"].as_str(),
+            Some(expected.as_str())
+        );
+    }
+
+    let header = VideoFrameHeader::new(
+        u64::MAX,
+        u64::MAX,
+        1,
+        WireVideoCodec::H264,
+        FrameFlags::empty(),
+        0,
+    );
+    let parsed = parse_video_header(&header.to_bytes().expect("header bytes"))
+        .expect("parse maximum sequence header");
+    let value = serde_json::to_value(parsed).expect("serialize video header");
+    let expected = u64::MAX.to_string();
+    assert_eq!(value["frame_seq"].as_str(), Some(expected.as_str()));
+    assert_eq!(
+        value["capture_timestamp_us"].as_str(),
+        Some(expected.as_str())
     );
 }

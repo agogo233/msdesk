@@ -15,15 +15,15 @@ use iroh::{
 };
 use js_sys::{Array, Function, Uint8Array};
 use nndesk_protocol::{
-    BulkChannelKind, ControlMessage, DatagramPacket, MAX_BULK_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES,
-    PROTOCOL_ALPN, VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader, try_decode_control_frame_tolerant,
+    BulkChannelKind, DatagramPacket, MAX_BULK_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, PROTOCOL_ALPN,
+    VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader, try_decode_control_frame_tolerant,
 };
 use tokio::sync::{Mutex, mpsc};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::quic_crypto;
-use crate::session_auth::{STREAM_TAG_CONTROL, WebConnectConfig};
+use crate::session_auth::{STREAM_TAG_CONTROL, WebConnectConfig, control_message_to_js};
 use crate::session_handshake::{perform_handshake, read_length_prefixed_frame};
 use crate::ticket::{generate_secret_key_hex, secret_key_from_hex};
 
@@ -76,11 +76,6 @@ fn emit_status(cb: &Function, state: &str, detail: &str) {
         &JsValue::from_str(state),
         &JsValue::from_str(detail),
     );
-}
-
-/// 将 `ControlMessage` 转为结构化 JS 对象（非热路径控制面，免去手写 JSON 样板）。
-fn control_to_js(msg: &ControlMessage) -> Result<JsValue, String> {
-    serde_wasm_bindgen::to_value(msg).map_err(|err| format!("转换控制消息到 JS 对象失败：{err}"))
 }
 
 /// Plane 3 批量双向子流句柄：支持 JS 按 `64 KiB` 逐块读写 `BulkFrame`，绝不把整文件缓存在内存。
@@ -371,7 +366,7 @@ fn spawn_background_pumps(
             match read_length_prefixed_frame(&mut ctrl_recv, MAX_CONTROL_FRAME_BYTES).await {
                 Ok(Some(framed)) => {
                     if let Ok(Some((Some(msg), _))) = try_decode_control_frame_tolerant(&framed)
-                        && let Ok(js_msg) = control_to_js(&msg)
+                        && let Ok(js_msg) = control_message_to_js(&msg)
                     {
                         let raw = Uint8Array::from(framed.as_slice());
                         let _ = on_control.call2(&JsValue::NULL, &js_msg, &raw.into());
@@ -417,8 +412,9 @@ fn spawn_background_pumps(
                         break;
                     }
                     let args = Array::new();
-                    args.push(&JsValue::from(header.frame_seq as f64));
-                    args.push(&JsValue::from(header.capture_timestamp_us as f64));
+                    // 帧序号和采集时间戳跨 JS 时保持十进制字符串，避免 u64 精度丢失。
+                    args.push(&JsValue::from_str(&header.frame_seq.to_string()));
+                    args.push(&JsValue::from_str(&header.capture_timestamp_us.to_string()));
                     args.push(&JsValue::from(header.display_id));
                     args.push(&JsValue::from(header.codec));
                     args.push(&JsValue::from(header.flags));

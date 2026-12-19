@@ -24,6 +24,36 @@ use nndesk_protocol::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// 跨 WASM 边界时将 u64 编码为十进制字符串，避免 JS Number 丢失 64 位身份。
+/// 反序列化同时接受字符串和数字，便于旧调用方及主机端测试平滑迁移。
+pub mod u64_decimal {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<u64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            String(String),
+            Number(u64),
+        }
+
+        match Repr::deserialize(deserializer)? {
+            Repr::String(value) => value.parse().map_err(serde::de::Error::custom),
+            Repr::Number(value) => Ok(value),
+        }
+    }
+}
+
 /// 浏览器流式文件传输默认分块大小（64 KiB），确保大文件上传/下载内存恒定 < 4 MiB。
 pub const STREAMING_FILE_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -33,7 +63,9 @@ pub const WEBRTC_BULK_MUX_HEADER_LEN: usize = 5;
 /// 供 JS 使用的定长视频帧头解析结果（避免任何 JSON 包装）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ParsedVideoHeader {
+    #[serde(with = "u64_decimal")]
     pub frame_seq: u64,
+    #[serde(with = "u64_decimal")]
     pub capture_timestamp_us: u64,
     pub display_id: u16,
     pub codec: u8,

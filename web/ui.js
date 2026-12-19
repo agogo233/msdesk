@@ -9,7 +9,7 @@ import {
   resolveConnectTarget,
   saveServerSettings,
 } from "./api.js";
-import { RemoteCursorRenderer } from "./cursor.js";
+import { CursorOwnershipPolicy, applyCursorToCanvas } from "./cursor.js";
 import { abortLinkDiagnosis, handleDiagProbeResponse } from "./diag_probe.js";
 import { StreamingFileManager } from "./files.js";
 import { RemoteInputController } from "./input.js";
@@ -47,7 +47,7 @@ const state = {
   transport: null,
   decoders: new Map(),
   audio: new OpusAudioPlayer(),
-  cursor: new RemoteCursorRenderer(),
+  cursor: new CursorOwnershipPolicy(),
   input: null,
   popout: null,
   files: null,
@@ -95,6 +95,18 @@ function applyTheme(theme) {
 
 function canMutateRemote() {
   return Boolean(state.grantedFullControl && !state.viewOnly);
+}
+
+/** 仅把远端光标策略应用到视频 canvas，并同步给独立弹窗 / PiP，不修改本地 UI 光标。 */
+function applyCursorCss(css) {
+  const effective = applyCursorToCanvas($("remote-canvas"), css);
+  state.popout?.syncCursorToPopup(effective);
+}
+
+/** 断连与重连时清空策略及形状缓存，避免旧会话的隐藏/自定义光标泄漏到新会话。 */
+function resetCursorOwnership(canvas = $("remote-canvas")) {
+  state.cursor.reset(canvas);
+  state.popout?.syncCursorToPopup("auto");
 }
 
 /** 判断当前是否处于纯远控画布捕获态（任何本地弹层/抽屉/连接卡打开时阻断物理键盘防泄漏）。 */
@@ -177,6 +189,7 @@ function selectDisplay(displayId, idxHint = -1) {
   }
   state.input?.releaseAllModifiers();
   state.activeDisplayId = displayId;
+  applyCursorCss(state.cursor.resetForDisplay(displayId, $("remote-canvas")));
   state.transport?.sendControlMsg({ SwitchDisplay: { display_id: displayId } });
   renderDisplayTabs(state, selectDisplay);
   restoreDesktopSessionFocus();
@@ -233,9 +246,18 @@ function handleVideoPacket(pkt) {
   let dec = state.decoders.get(pkt.displayId);
   if (!dec) {
     dec = new DisplayVideoDecoder(pkt.displayId, {
-      onFrame: (dispId, frame) => {
-        if (dispId === state.activeDisplayId) state.popout?.presentVideoFrame(dispId, frame);
-        else frame.close();
+      onFrame: (dispId, frame, _stats, frameSeq) => {
+        if (dispId !== state.activeDisplayId) {
+          frame.close();
+          return;
+        }
+        // 没有呈现目标时不能推进光标帧边界，同时避免早期解码帧泄漏。
+        if (!state.popout) {
+          frame.close();
+          return;
+        }
+        // 只交付解码帧；所有权确认由实际 drawImage 成功的呈现面回调触发。
+        state.popout.presentVideoFrame(dispId, frame, frameSeq);
       },
       onNeedIdr: (dispId) => state.transport?.requestIdrThrottled(dispId, 4),
       onHevcUnsupported: () => {
@@ -255,13 +277,14 @@ function handleVideoPacket(pkt) {
 
 /** 处理被控端发来的 Plane 0 控制事件（拓扑变化、剪贴板、诊断响应、应用目录 V2、视口适配）。 */
 function handleControlEvent(msg) {
+  const cursorCss = state.cursor.handleCursorMessage(msg, state.activeDisplayId, $("remote-canvas"));
+  if (cursorCss !== null) {
+    applyCursorCss(cursorCss);
+    return;
+  }
   if (msg.DisplayTopology) {
     state.displays = msg.DisplayTopology;
     renderDisplayTabs(state, selectDisplay);
-  } else if (msg.CursorShape) {
-    const css = state.cursor.toCssCursor(msg.CursorShape);
-    $("remote-canvas").style.cursor = css;
-    state.popout?.syncCursorToPopup(css);
   } else if (msg.ClipboardUpdate) {
     state.input?.applyRemoteClipboard(msg.ClipboardUpdate);
   } else if (msg.DiagProbeResponse) {
@@ -331,6 +354,7 @@ async function startSession({
         updateSignalAndHud(state);
       },
       onDisconnected: (reason) => {
+        resetCursorOwnership();
         $("stage-banner-text").textContent = `连接已断开：${reason || "远端结束会话"}`;
         $("btn-banner-action").textContent = "返回控制台";
         $("btn-banner-action").onclick = () => closeSession(true);
@@ -359,6 +383,11 @@ async function startSession({
     if (!state.grantedFullControl) state.viewOnly = true;
     state.displays = Array.isArray(bootstrap.displays) ? bootstrap.displays : [];
     state.activeDisplayId = bootstrap.negotiated?.display_id ?? state.displays[0]?.id ?? 0;
+    state.cursor.setPeerCapabilities(bootstrap.peer_ext, {
+      displayId: state.activeDisplayId,
+      presentationSupported: bootstrap.cursor_presentation_supported,
+      legacyCaptureMode: bootstrap.legacy_cursor_capture_mode,
+    }, $("remote-canvas"));
     if (bootstrap.negotiated?.target_fps) state.qualityProfile.targetFps = bootstrap.negotiated.target_fps;
     $("sess-host-name").textContent = state.remoteHostName;
     $("connecting-card").hidden = true;
@@ -367,6 +396,7 @@ async function startSession({
     syncMutationControls(state);
     renderDisplayTabs(state, selectDisplay);
     mountSessionControllers();
+    applyCursorCss(state.cursor.effectiveCss());
     state.sessionStartAt = performance.now();
     state.timerInterval = setInterval(() => updateSignalAndHud(state), 500);
     updateSignalAndHud(state);
@@ -406,6 +436,10 @@ function mountSessionControllers() {
     },
     onPopupFilesDrop: (files, dropTarget) => handleDroppedFiles(files, dropTarget),
     onPopupClipboardText: (text) => state.input?.pushExplicitClipboardText(text),
+    onFramePresented: (dispId, frameSeq) => {
+      if (dispId !== state.activeDisplayId) return;
+      applyCursorCss(state.cursor.onFramePresented(frameSeq));
+    },
   });
 
   state.files = new StreamingFileManager(() => state.transport, (tasks) => renderTransferList(state, tasks), () => canMutateRemote());
@@ -439,7 +473,7 @@ function closeSession(hideView = true) {
   state.input?.destroy();
   state.input = null;
   const canvas = $("remote-canvas");
-  state.cursor.reset(canvas);
+  resetCursorOwnership(canvas);
   state.popout?.destroy();
   state.popout = null;
   for (const dec of state.decoders.values()) dec.close();

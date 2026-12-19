@@ -4,6 +4,7 @@
 // - 动态同步主窗切屏后的 `activeDisplayId`、多键鼠标 `pressedButtons` 对称释放、软键盘哨兵差量与剪贴板。
 
 import { loadServerSettings } from "./api.js";
+import { applyCursorToCanvas } from "./cursor.js";
 import { buildModifierBits, pointerToUnitCoord } from "./input.js";
 import { bindImeSentinelInput } from "./input_ime.js";
 import { detectBrowserOs } from "./transport.js";
@@ -57,6 +58,17 @@ function sendMaster(msg) {
   }
 }
 
+/** 0 是有效帧序号；decimal string / BigInt 原样通过 postMessage，禁止 Number 中转。 */
+function hasFrameSeq(frameSeq) {
+  return frameSeq !== undefined && frameSeq !== null && frameSeq !== "";
+}
+
+/** 只有真实绘制成功后的调用才允许发送呈现确认。 */
+function notifyFramePresented(displayId, frameSeq) {
+  if (!hasFrameSeq(frameSeq)) return;
+  sendMaster({ type: "nndesk_frame_presented", displayId, frameSeq });
+}
+
 /**
  * 将焦点稳定回收到隐藏 IME 输入框，确保开窗、切回窗口或点顶栏按钮后键盘立即生效。
  */
@@ -70,12 +82,13 @@ function focusImeInput() {
 function paintNow(src) {
   const fw = src.displayWidth || src.codedWidth || src.width || 0;
   const fh = src.displayHeight || src.codedHeight || src.height || 0;
-  if (fw <= 0 || fh <= 0) return;
+  if (fw <= 0 || fh <= 0) return false;
   if (canvas.width !== fw || canvas.height !== fh) {
     canvas.width = fw;
     canvas.height = fh;
   }
   ctx.drawImage(src, 0, 0);
+  return true;
 }
 
 /**
@@ -92,34 +105,39 @@ async function syncClipboardBeforePaste(timeoutMs = 150) {
   } catch {}
 }
 
-// 主页面通过同源直接调用提交 cloned VideoFrame，动态同步 activeDisplayId 消除切屏后错屏点击
-window.__nndeskSubmitFrame = (disp, ownedFrame) => {
+// 主页面通过同源直接调用提交 cloned VideoFrame，frameSeq 与帧一起排队，替换旧帧不确认。
+window.__nndeskSubmitFrame = (disp, ownedFrame, frameSeq) => {
   if (typeof disp === "number" && Number.isFinite(disp)) activeDisplayId = disp;
-  if (!ownedFrame) return;
+  if (!ownedFrame) return false;
   if (document.visibilityState === "hidden") {
     safeClose(ownedFrame);
-    return;
+    return false;
   }
-  if (pendingFrame) safeClose(pendingFrame);
-  pendingFrame = ownedFrame;
+  if (pendingFrame) safeClose(pendingFrame.frame);
+  pendingFrame = { frame: ownedFrame, frameSeq, displayId: activeDisplayId };
   if (!rafId) {
     rafId = window.requestAnimationFrame(() => {
       rafId = 0;
-      const f = pendingFrame;
+      const current = pendingFrame;
       pendingFrame = null;
-      if (!f) return;
+      if (!current) return;
       try {
-        paintNow(f);
+        if (paintNow(current.frame)) {
+          notifyFramePresented(current.displayId, current.frameSeq);
+        }
       } finally {
-        safeClose(f);
+        safeClose(current.frame);
       }
     });
   }
+  return true;
 };
 
-window.__nndeskDrawNow = (disp, src) => {
+window.__nndeskDrawNow = (disp, src, frameSeq) => {
   if (typeof disp === "number" && Number.isFinite(disp)) activeDisplayId = disp;
-  paintNow(src);
+  const painted = paintNow(src);
+  if (painted) notifyFramePresented(activeDisplayId, frameSeq);
+  return painted;
 };
 
 window.addEventListener("message", (ev) => {
@@ -131,7 +149,7 @@ window.addEventListener("message", (ev) => {
   } else if (ev.data.type === "nndesk_theme" && ["light", "dark", "system"].includes(ev.data.theme)) {
     document.documentElement.dataset.theme = ev.data.theme;
   } else if (ev.data.type === "nndesk_cursor" && typeof ev.data.cursor === "string") {
-    canvas.style.cursor = ev.data.cursor;
+    applyCursorToCanvas(canvas, ev.data.cursor);
   }
 });
 
@@ -277,7 +295,7 @@ const openerWatchTimer = setInterval(() => {
 window.addEventListener("beforeunload", () => {
   clearInterval(openerWatchTimer);
   if (rafId) cancelAnimationFrame(rafId);
-  safeClose(pendingFrame);
+  safeClose(pendingFrame?.frame ?? pendingFrame);
   pendingFrame = null;
   releaseDragAndModifiers();
 });
