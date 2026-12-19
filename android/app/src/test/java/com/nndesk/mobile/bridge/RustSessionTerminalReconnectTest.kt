@@ -77,7 +77,7 @@ class RustSessionTerminalReconnectTest {
                 FakeCoreSession(handle = 100L + sessions.size + 1).also { sessions += it }
             },
             attachVideoSurfaceFn = { _, _, _, _ -> 1L },
-            detachVideoSurfaceFn = { detachedHandles += it },
+            detachVideoSurfaceFn = { handle, _ -> detachedHandles += handle },
             audioPump = SessionAudioPump(
                 pullPlaybackPcm16 = { _, _, _ -> 0 },
                 pushMicPcm16 = { _, _, _ -> false },
@@ -178,7 +178,7 @@ class RustSessionTerminalReconnectTest {
                 session
             },
             attachVideoSurfaceFn = { _, _, _, _ -> 1L },
-            detachVideoSurfaceFn = {},
+            detachVideoSurfaceFn = { _, _ -> },
             audioPump = SessionAudioPump({ _, _, _ -> 0 }, { _, _, _ -> false }, hardware = NoOpHardware),
         )
         try {
@@ -227,6 +227,42 @@ class RustSessionTerminalReconnectTest {
         }
     }
 
+    /** 验证恢复按钮的原子单飞守卫会忽略连点，并在完成/失败后允许下一次重试。 */
+    @Test
+    fun `video recovery retry coalesces rapid taps and rearms after completion`() {
+        val session = FakeCoreSession(handle = 301L)
+        session.retryDelayMs = 100L
+        val adapter = RustSessionControllerAdapter(
+            runtime = null,
+            connectRequest = sampleConnectRequest(),
+            initialDisplayName = "Work-PC",
+            initialDeviceId = "dev-retry",
+            defaultLandscape = true,
+            clipboardBridge = null,
+            onForegroundStateChanged = { _, _, _ -> },
+            onSessionClosed = {},
+            connectSessionFn = { _, _ -> session },
+            attachVideoSurfaceFn = { _, _, _, _ -> 1L },
+            detachVideoSurfaceFn = { _, _ -> },
+            audioPump = SessionAudioPump({ _, _, _ -> 0 }, { _, _, _ -> false }, hardware = NoOpHardware),
+        )
+        try {
+            waitUntil { adapter.state.value.phase == SessionLifecyclePhase.STREAMING }
+            adapter.retryVideoCompatibility()
+            waitUntil { session.retryCalls.get() == 1 && adapter.state.value.isRetryingVideoRecovery }
+            adapter.retryVideoCompatibility()
+            adapter.retryVideoCompatibility()
+            waitUntil { !adapter.state.value.isRetryingVideoRecovery }
+            assertEquals(1, session.retryCalls.get())
+
+            adapter.retryVideoCompatibility()
+            waitUntil { session.retryCalls.get() == 2 && !adapter.state.value.isRetryingVideoRecovery }
+            assertEquals(2, session.retryCalls.get())
+        } finally {
+            adapter.disconnect()
+        }
+    }
+
     /** doFrame 采样后即使新帧 release，旧 cutoff 仍只提交旧水位；detach 使凭据失效。 */
     @Test
     fun `surface slot preserves captured release cutoff and clears on detach`() {
@@ -238,7 +274,7 @@ class RustSessionTerminalReconnectTest {
         var releaseWatermark = 1L
         val slot = SessionSurfaceSlot(
             attachVideoSurfaceFn = { _, _, _, _ -> 41L },
-            detachVideoSurfaceFn = {},
+            detachVideoSurfaceFn = { _, _ -> },
             captureSurfaceReleaseWatermarkFn = { _, _ -> releaseWatermark },
             commitSurfacePresentationFn = { handle, generation, cutoff ->
                 commits += Triple(handle, generation, cutoff)
@@ -265,6 +301,41 @@ class RustSessionTerminalReconnectTest {
         slot.detach()
         assertFalse(slot.commitPresentation(secondCutoff))
         assertEquals(2, commits.size)
+    }
+
+    @Test
+    fun `stale surface destroyed cannot detach the newly attached generation`() {
+        val first = mock(Surface::class.java)
+        val second = mock(Surface::class.java)
+        `when`(first.isValid).thenReturn(true)
+        `when`(second.isValid).thenReturn(true)
+        val session = mock(MobileRemoteSessionInterface::class.java)
+        `when`(session.nativeHandle()).thenReturn(99L)
+        val detachCalls = CopyOnWriteArrayList<Pair<Long, Long>>()
+        var nextGeneration = 0L
+        var capturedGeneration = 0L
+        val slot = SessionSurfaceSlot(
+            attachVideoSurfaceFn = { _, _, _, _ -> ++nextGeneration },
+            detachVideoSurfaceFn = { handle, generation -> detachCalls += handle to generation },
+            captureSurfaceReleaseWatermarkFn = { _, generation ->
+                capturedGeneration = generation
+                1L
+            },
+            commitSurfacePresentationFn = { _, _, _ -> true },
+        )
+        slot.setSession(session)
+        assertTrue(slot.attach(first, 1920, 1080))
+        assertTrue(slot.attach(second, 1920, 1080))
+        assertEquals(2L, nextGeneration)
+
+        slot.detach(first)
+        assertTrue(detachCalls.isEmpty())
+        requireNotNull(slot.capturePresentationCutoff())
+        assertEquals(2L, capturedGeneration)
+
+        slot.detach(second)
+        assertEquals(listOf(99L to 2L), detachCalls)
+        assertNull(slot.capturePresentationCutoff())
     }
 
     /** doFrame 采样后新 release 不得被已经投入主队列的 commitAction 提前排空。 */
@@ -410,6 +481,8 @@ class RustSessionTerminalReconnectTest {
         val fontZoomDeltas = CopyOnWriteArrayList<Int>()
         val restoreAllCalls = AtomicInteger(0)
         val diagnoseCalls = AtomicInteger(0)
+        val retryCalls = AtomicInteger(0)
+        @Volatile var retryDelayMs = 0L
         val disconnectReasons = CopyOnWriteArrayList<String>()
         @Volatile var failReconnect = false
         @Volatile var failWindowFit = false
@@ -485,6 +558,10 @@ class RustSessionTerminalReconnectTest {
         override fun releaseAllModifiers() = Unit
         override suspend fun removeVirtualDisplay(displayId: Int) = Unit
         override suspend fun requestIdr() = Unit
+        override suspend fun retryVideoCompatibility() {
+            retryCalls.incrementAndGet()
+            if (retryDelayMs > 0L) kotlinx.coroutines.delay(retryDelayMs)
+        }
         override suspend fun sendClipboardText(text: String) = Unit
         override fun sendHidKey(hidUsage: Int, pressed: Boolean, modifiersMask: Int) = Unit
         override fun sendKeyCombo(hidUsages: List<Int>) = Unit

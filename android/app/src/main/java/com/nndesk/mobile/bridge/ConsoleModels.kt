@@ -123,7 +123,14 @@ data class AccountStateUi(
     val authenticating: Boolean = false,
     val syncing: Boolean = false,
     val errorMessage: String? = null,
+    /** 同一次探测/注册结果的 URL、策略、错误及代次；UI 只读取这个原子快照。 */
+    val registration: RegistrationPolicyStateUi = RegistrationPolicyStateUi(),
 ) {
+    /** 兼容现有读取方；写入必须通过 `registration` 整体替换。 */
+    val registrationMode: String
+        get() = registration.mode.wireValue
+    val registrationErrorCode: String?
+        get() = registration.errorCode
     /**
      * 是否处于旧版自建服只读降级模式（服务端拒绝移动端 `controller` 注册，无法下发同账号免密白名单）。
      */

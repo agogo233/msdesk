@@ -44,10 +44,17 @@ object NnDeskNativeBridge {
     ): Long
 
     /**
-     * 在 `SurfaceHolder.Callback.surfaceDestroyed` 时同步立即停机释放 `AMediaCodec` 与 `ANativeWindow`，杜绝退后台崩溃。
+     * 在 `SurfaceHolder.Callback.surfaceDestroyed` 时按 Surface 代次同步立即停机释放 `AMediaCodec` 与 `ANativeWindow`，杜绝退后台崩溃。
+     * 传入旧代次时 Rust 侧忽略，避免旧 Surface 迟到的销毁回调拆掉刚重绑的新 Surface。
      */
     @JvmStatic
-    external fun nativeDetachVideoSurface(sessionHandle: Long)
+    external fun nativeDetachVideoSurface(sessionHandle: Long, surfaceGeneration: Long)
+
+    /**
+     * 注入 `MediaCodecList` 实测的编解码器能力 JSON，用于驱动四档降级、真实组件名选择与能力上报。
+     */
+    @JvmStatic
+    external fun nativeSetAndroidVideoCodecCapabilities(capabilityJson: String)
 
     /**
      * 在 Choreographer `doFrame` 内同步读取当前 Surface 的 pending release 水位；无匹配帧返回 0。

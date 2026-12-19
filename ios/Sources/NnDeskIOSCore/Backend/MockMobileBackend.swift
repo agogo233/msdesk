@@ -125,6 +125,8 @@ public final class MockRemoteSessionClient: RemoteSessionClientProtocol, @unchec
     public private(set) var videoSinkAttached: Bool = false
     public private(set) var releaseModifiersCallCount: Int = 0
     public private(set) var requestIdrCallCount: Int = 0
+    public var retryVideoCompatibilityDelayMs: Int = 0
+    public private(set) var retryVideoCompatibilityCallCount: Int = 0
     public private(set) var requestInputElevationCallCount: Int = 0
     public private(set) var reconnectCallCount: Int = 0
     public private(set) var disconnectCallCount: Int = 0
@@ -230,6 +232,15 @@ public final class MockRemoteSessionClient: RemoteSessionClientProtocol, @unchec
     }
     public func requestIdr() async throws {
         lock.withLock { requestIdrCallCount += 1 }
+    }
+    public func retryVideoCompatibility() async throws {
+        let delayMs = lock.withLock {
+            retryVideoCompatibilityCallCount += 1
+            return retryVideoCompatibilityDelayMs
+        }
+        if delayMs > 0 {
+            try? await Task.sleep(for: .milliseconds(delayMs))
+        }
     }
     public func setLocalAudioMuted(_ muted: Bool) async throws {
         let s = lock.withLock {

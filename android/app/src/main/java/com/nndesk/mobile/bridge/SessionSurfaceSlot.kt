@@ -12,7 +12,7 @@ import com.nndesk.mobile.core.MobileRemoteSessionInterface
  */
 internal class SessionSurfaceSlot(
     private val attachVideoSurfaceFn: (Long, Surface, Int, Int) -> Long,
-    private val detachVideoSurfaceFn: (Long) -> Unit,
+    private val detachVideoSurfaceFn: (Long, Long) -> Unit,
     private val captureSurfaceReleaseWatermarkFn: (Long, Long) -> Long,
     private val commitSurfacePresentationFn: (Long, Long, Long) -> Boolean,
 ) {
@@ -103,8 +103,26 @@ internal class SessionSurfaceSlot(
     }
 
     /** 同步解绑底层硬解 `Surface` 并清空缓存（与 `attach`/`bindPendingIfPresent` 共享互斥锁）。 */
-    fun detach() {
-        val cur = synchronized(lock) {
+    fun detach() = detachInternal(null)
+
+    /**
+     * 处理指定 Surface 的销毁回调。若该 Surface 已被新 Surface 替换，直接忽略；
+     * 原生 JNI 再按代次二次校验，形成 Kotlin Surface 身份 + Rust generation 双重保护。
+     */
+    fun detach(destroyedSurface: Surface) = detachInternal(destroyedSurface)
+
+    private fun detachInternal(destroyedSurface: Surface?) {
+        synchronized(lock) {
+            if (destroyedSurface != null && attachedSurface !== destroyedSurface) {
+                // 只清理已缓存但尚未挂载的旧 Surface；绝不能触碰当前 attachedSurface。
+                if (pendingSurface === destroyedSurface) {
+                    pendingSurface = null
+                    pendingWidth = 0
+                    pendingHeight = 0
+                }
+                return@synchronized
+            }
+            val oldGeneration = attachedGeneration
             pendingSurface = null
             pendingWidth = 0
             pendingHeight = 0
@@ -117,13 +135,11 @@ internal class SessionSurfaceSlot(
             val currentSession = session
             val handle = oldHandle.takeIf { it != 0L }
                 ?: runCatching { currentSession?.nativeHandle() ?: 0L }.getOrDefault(0L)
-            if (handle != 0L) {
-                detachVideoSurfaceFn(handle)
+            if (handle != 0L && (destroyedSurface == null || oldGeneration > 0L)) {
+                // Rust `detach_surface_for_generation` 是唯一解绑入口；不要再调用无代次的
+                // UniFFI detachSurface，否则旧回调会在 JNI 校验后再次误拆新 Surface。
+                detachVideoSurfaceFn(handle, oldGeneration)
             }
-            currentSession
-        }
-        if (cur != null) {
-            runCatching { cur.detachSurface() }
         }
     }
 

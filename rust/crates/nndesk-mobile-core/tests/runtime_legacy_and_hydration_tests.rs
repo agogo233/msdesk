@@ -494,3 +494,73 @@ fn register_controller_400_validation_error_is_not_misclassified_as_legacy_serve
     assert!(format!("{err}").contains("direct_addrs"));
     assert!(!rt.is_legacy_server_mode());
 }
+
+#[test]
+fn failed_post_auth_registration_does_not_commit_session_or_vault() {
+    let dir = tempdir().expect("tempdir");
+    let keystore = Arc::new(MemoryKeystoreMock::default());
+    let cfg = MobileRuntimeConfig {
+        files_dir: dir.path().join("files").to_string_lossy().into_owned(),
+        cache_dir: dir.path().join("cache").to_string_lossy().into_owned(),
+        device_name: "iPhone Auth Rollback".to_owned(),
+        client_os: Some("ios".to_owned()),
+    };
+    let rt = MobileCoreRuntime::create(cfg.clone(), keystore.clone()).expect("create runtime");
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let sys = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        sys.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addr_tx.send(listener.local_addr().unwrap()).unwrap();
+            while let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(Duration::from_secs(2), listener.accept()).await
+            {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("POST /api/v1/auth/login") {
+                    (
+                        "200 OK",
+                        r#"{"token":"tok_rollback","expires_at":"2030-01-01T00:00:00Z","user":{"id":"u1","username":"kong"}}"#,
+                    )
+                } else if first_line.starts_with("GET /api/v1/health") {
+                    (
+                        "200 OK",
+                        r#"{"status":"ok","version":"0.2.0","relay_url":null,"embedded_relay_enabled":false,"registration_mode":"open"}"#,
+                    )
+                } else if first_line.starts_with("POST /api/v1/devices/register") {
+                    ("500 Internal Server Error", r#"{"error":"registration failed"}"#)
+                } else {
+                    ("200 OK", r#"{"ok":true}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+    });
+
+    let base_url = format!("http://{}", addr_rx.recv().unwrap());
+    let err = pollster_block_on(Arc::clone(&rt).login_account(
+        base_url,
+        "kong".to_owned(),
+        "secret123".to_owned(),
+    ))
+    .expect_err("post-auth registration failure must be returned");
+    assert!(!format!("{err}").is_empty());
+    assert!(!rt.account_snapshot().signed_in);
+
+    // 旧实现会在 register 之前写 Vault；冷启动必须不能恢复这次半成功鉴权。
+    drop(rt);
+    let reopened = MobileCoreRuntime::create(cfg, keystore).expect("reopen runtime");
+    pollster_block_on(async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+    assert!(!reopened.account_snapshot().signed_in);
+}

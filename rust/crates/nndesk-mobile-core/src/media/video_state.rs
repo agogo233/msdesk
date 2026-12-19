@@ -11,13 +11,20 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 use nndesk_domain::VideoCodecKind;
 use nndesk_media::codec::annex_b::ParameterSetCache;
 use nndesk_protocol::IdrReason;
 
-use crate::types::MobileVideoFrameSink;
+use crate::{
+    media::android_codec::{
+        AndroidDecoderFallbackLadder, DecoderFallbackTier, DecoderStallWatchdog,
+        VideoRecoveryAction,
+    },
+    types::MobileVideoFrameSink,
+};
 
 /// 已真正送入平台渲染输出的帧身份；代次用于拒绝对重连后的迟到渲染回调。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,16 +53,12 @@ pub(crate) struct PendingSurfacePresentation {
 pub(crate) struct PendingPresentationQueue {
     frames: VecDeque<PendingSurfacePresentation>,
     /// 跨 flush／detach 保留，避免旧 cutoff 在新 Surface 上提前提交新帧。
-    #[cfg(any(target_os = "android", test))]
     next_release_watermark: u64,
 }
 
 impl PendingPresentationQueue {
-    #[cfg(any(target_os = "android", test))]
     const MAX_PENDING_FRAMES: usize = 256;
-
     /// 暂存一帧已释放输出并分配水位；超过上限时丢弃最旧帧，且不产生任何所有权推进。
-    #[cfg(any(target_os = "android", test))]
     pub(crate) fn push(&mut self, identity: RenderedVideoFrame) -> u64 {
         self.next_release_watermark = self
             .next_release_watermark
@@ -128,6 +131,17 @@ pub struct VideoPushOutcome {
     pub need_idr: Option<IdrReason>,
     pub format_changed_size: Option<(u32, u32)>,
     pub decoded_or_accepted: bool,
+    /// 解码器配置失败或零输出卡死升级时需要视频泵执行的编码恢复动作。
+    pub recovery_action: Option<VideoRecoveryAction>,
+}
+
+/// 视频泵 250ms 周期看门狗节拍输出。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VideoWatchdogOutcome {
+    pub need_idr: Option<IdrReason>,
+    pub recovery_action: Option<VideoRecoveryAction>,
+    pub format_changed_size: Option<(u32, u32)>,
+    pub telemetry_changed: bool,
 }
 
 pub(super) struct VideoPipelineState {
@@ -142,6 +156,14 @@ pub(super) struct VideoPipelineState {
     pub(super) pending_idr: Option<IdrReason>,
     pub(super) frames_scratch: Vec<u8>,
     pub(super) video_sink: Option<Arc<dyn MobileVideoFrameSink>>,
+    /// 会话级 4 档解码器降级状态机（含 HEVC 锁定，跨质量切换与 Surface 重绑持久）。
+    pub(super) decoder_ladder: AndroidDecoderFallbackLadder,
+    /// 首帧零输出卡死看门狗（与真实解码器隔离，便于宿主机确定性单测）。
+    pub(super) watchdog: DecoderStallWatchdog,
+    /// 当前活跃解码器组件名（Android 实测名或宿主渲染器标签）。
+    pub(super) active_decoder_name: Option<String>,
+    /// 上一次快照是否包含持续无画面告警，用于抑制重复快照风暴。
+    pub(super) last_warning_present: bool,
     #[cfg(target_os = "android")]
     pub(super) android_slot: super::android_codec::imp::AndroidCodecSlot,
 }
@@ -161,6 +183,10 @@ impl VideoPipelineState {
             pending_idr: None,
             frames_scratch: Vec::with_capacity(256 * 1024),
             video_sink: None,
+            decoder_ladder: AndroidDecoderFallbackLadder::new(),
+            watchdog: DecoderStallWatchdog::new(),
+            active_decoder_name: None,
+            last_warning_present: false,
             #[cfg(target_os = "android")]
             android_slot: super::android_codec::imp::AndroidCodecSlot::default(),
         }
@@ -191,6 +217,9 @@ impl VideoPipelineState {
         self.awaiting_idr = true;
         self.rendered_any_frame = false;
         self.pending_idr = Some(IdrReason::DecoderReset);
+        self.decoder_ladder.on_surface_reattach();
+        self.watchdog.on_surface_attached();
+        self.last_warning_present = false;
     }
 
     /// 标记全部渲染输出已解绑：置回未挂载态并清空待发 IDR 请求。
@@ -199,6 +228,8 @@ impl VideoPipelineState {
         self.awaiting_idr = true;
         self.rendered_any_frame = false;
         self.pending_idr = None;
+        self.watchdog.on_surface_detached();
+        self.last_warning_present = false;
     }
 
     /// 重置流参数集缓存与解码状态；若当前已挂载活跃输出则置位 `DisplaySwitch` 待发请求。
@@ -206,6 +237,7 @@ impl VideoPipelineState {
         self.param_cache.clear();
         self.awaiting_idr = true;
         self.rendered_any_frame = false;
+        self.watchdog.reset_for_new_decoder();
         #[cfg(target_os = "android")]
         self.android_slot.reset_decoder();
         if self.has_active_output() {
@@ -215,6 +247,52 @@ impl VideoPipelineState {
             self.pending_idr = None;
             false
         }
+    }
+
+    /// 首帧渲染成功后统一推进看门狗与 IDR 门控；返回本次是否首次真正呈现。
+    pub(super) fn record_rendered_frame(&mut self, now: Instant) -> bool {
+        let first_presentation = !self.rendered_any_frame || !self.watchdog.rendered_any_frame();
+        self.rendered_any_frame = true;
+        self.awaiting_idr = false;
+        self.pending_idr = None;
+        self.watchdog.record_rendered_frame(now);
+        first_presentation
+    }
+
+    /// 生成视频恢复遥测三元组：`(stage, active_decoder_name, stall_warning)`。
+    pub(super) fn recovery_telemetry(&self, now: Instant) -> (i32, Option<String>, Option<String>) {
+        let stage = self.decoder_ladder.telemetry_stage();
+        let active_decoder_name = self.active_decoder_name.clone();
+        let unrendered = self.has_active_output() && !self.watchdog.rendered_any_frame();
+        let warning = if unrendered
+            && (self.decoder_ladder.is_exhausted() || self.watchdog.should_warn(now))
+        {
+            let text = if self.decoder_ladder.is_exhausted() {
+                "当前设备硬件解码异常，可一键切换 H.264 兼容模式重试"
+            } else if self.decoder_ladder.tier() != DecoderFallbackTier::StandardLowLatency
+                || self.decoder_ladder.is_hevc_locked_out()
+            {
+                "正在尝试兼容模式恢复画面…"
+            } else {
+                "画面解码暂未出帧，正在自动恢复…"
+            };
+            Some(text.to_owned())
+        } else {
+            None
+        };
+        (stage, active_decoder_name, warning)
+    }
+
+    /// 构造跨语言快照字段并返回告警可见性是否发生变化。
+    pub(super) fn snapshot_recovery_fields(
+        &mut self,
+        now: Instant,
+    ) -> (i32, Option<String>, Option<String>, bool) {
+        let (stage, decoder, warning) = self.recovery_telemetry(now);
+        let present = warning.is_some();
+        let changed = present != self.last_warning_present;
+        self.last_warning_present = present;
+        (stage, decoder, warning, changed)
     }
 
     /// 帧未能送入解码器（输入队列忙或超过输入缓冲上限）时标记参考链断裂。
@@ -228,5 +306,28 @@ impl VideoPipelineState {
     ) -> IdrReason {
         self.awaiting_idr = true;
         super::android_codec::idr_reason_after_input_drop(taken_pending)
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+    use crate::media::android_codec::AndroidVideoCodecCapabilities;
+
+    #[test]
+    fn exhausted_decoder_warning_does_not_require_a_queued_input() {
+        let mut state = VideoPipelineState::new();
+        state.mark_output_attached(&AtomicU64::new(0));
+        state.decoder_ladder.set_stream_codec(VideoCodecKind::H264);
+        let caps = AndroidVideoCodecCapabilities::default();
+        for _ in 0..8 {
+            let _ = state.decoder_ladder.next_recovery_step(&caps);
+        }
+        assert!(state.decoder_ladder.is_exhausted());
+        let (_, _, warning) = state.recovery_telemetry(Instant::now());
+        assert!(
+            warning.is_some(),
+            "configuration exhaustion must be visible even before any input is queued"
+        );
     }
 }

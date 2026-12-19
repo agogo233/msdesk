@@ -64,10 +64,59 @@ extension RemoteSessionView {
 
             if store.snapshot.phase == .reconnecting {
                 reconnectingBanner
+            } else if store.snapshot.phase == .streaming,
+                      let warning = store.snapshot.videoStallWarning {
+                videoRecoveryBanner(warning)
             } else if store.inputElevationRequired && store.snapshot.phase == .streaming {
                 inputElevationBanner
             }
         }
+    }
+
+    private func videoRecoveryBanner(_ warning: String) -> some View {
+        let stage: String = switch store.snapshot.videoRecoveryStage {
+        case 1: "最小安全配置"
+        case 2: "H.264 兼容模式"
+        case 3: "H.264 降级"
+        case 4: "自动恢复已耗尽"
+        default: "标准低延迟"
+        }
+        let decoder = store.snapshot.activeDecoderName
+            .flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""
+        return HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(colors.warning)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(warning)
+                    .font(.system(size: CGFloat(metrics.fontXs), weight: .medium))
+                    .foregroundStyle(colors.hudForeground)
+                    .lineLimit(2)
+                Text("恢复阶段：\(stage)\(decoder)")
+                    .font(.system(size: CGFloat(metrics.fontMicro)))
+                    .foregroundStyle(colors.muted)
+                    .lineLimit(1)
+            }
+            Button {
+                Task { await store.retryVideoCompatibility() }
+            } label: {
+                Text(store.isRetryingVideoRecovery ? "正在重试…" : "兼容模式重试")
+                    .font(.system(size: CGFloat(metrics.fontXs), weight: .semibold))
+                    .foregroundStyle(colors.accent)
+                    .padding(.horizontal, 6)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.isRetryingVideoRecovery)
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 6)
+        .frame(minHeight: 52)
+        .background(Capsule(style: .continuous).fill(colors.hudSurface))
+        .overlay(Capsule(style: .continuous).strokeBorder(colors.warning.opacity(0.55), lineWidth: 1))
+        .contentShape(Capsule(style: .continuous))
+        .onTapGesture {}
     }
 
     private var reconnectingBanner: some View {

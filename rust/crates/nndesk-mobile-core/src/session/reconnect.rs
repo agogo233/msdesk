@@ -135,6 +135,7 @@ impl MobileRemoteSession {
         let maybe_cancel = {
             let mut guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
             guard.remote_failure = None;
+            guard.host_audio_mute.clear_pending();
             guard.pump_cancel.take()
         };
         if let Some(cancel) = maybe_cancel {
@@ -177,6 +178,7 @@ impl MobileRemoteSession {
         self.rpc_hub.fail_all("网络切换重连中，控制通道已重置");
         let mut req = {
             let mut guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
+            guard.host_audio_mute.clear_pending();
             if let Some(old_cancel) = guard.pump_cancel.take() {
                 old_cancel.cancel();
             }
@@ -270,6 +272,7 @@ impl MobileRemoteSession {
         self.rpc_hub.fail_all("网络切换重连中，控制通道已重置");
         let mut req = {
             let mut guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
+            guard.host_audio_mute.clear_pending();
             if let Some(old_cancel) = guard.pump_cancel.take() {
                 old_cancel.cancel();
             }
@@ -334,6 +337,10 @@ impl MobileRemoteSession {
         {
             let mut guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
             guard.remote_failure = None;
+            self.clear_pending_video_recovery();
+            guard
+                .host_audio_mute
+                .reset_for_connection(reconnected.generation.0);
             if let Some(old_cancel) = guard.pump_cancel.replace(next_cancel.clone()) {
                 old_cancel.cancel();
             }
@@ -365,6 +372,20 @@ impl MobileRemoteSession {
             next_cancel,
             MobileCursorPumpState::new_for_reconnect(reconnected.generation, peer_capabilities),
         );
+        // 新控制通道和泵已就绪：最多补发一个跨重连保留的用户静音意图。
+        let mute_follow_up = {
+            let mut guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .host_audio_mute
+                .rearm_pending_target(reconnected.generation.0)
+        };
+        if let Some(next) = mute_follow_up
+            && let Err(err) = self
+                .send_host_audio_mute_follow_up(next, reconnected.generation.0)
+                .await
+        {
+            tracing::warn!("重连后恢复被控端静音意图失败：{err}");
+        }
         self.resync_adaptive_after_reconnect(&reconnected.displays)
             .await;
         self.resync_window_fit_after_reconnect().await;

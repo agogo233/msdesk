@@ -2730,8 +2730,8 @@ public protocol MobileRemoteSessionProtocol: AnyObject, Sendable {
      * 接收宿主渲染器对已实际输出视频帧的确认，推进对应代次的光标呈现边界。
      * 该回执与输入/触点反馈无关；无效显示器、已关闭会话及旧代次事件不会进入当前泵。
      */
-    func notifyVideoFrameRendered(displayId: Int32, frameSeq: UInt64, connectionGeneration: UInt64)
-
+    func notifyVideoFrameRendered(displayId: Int32, frameSeq: UInt64, connectionGeneration: UInt64) 
+    
     /**
      * 手动触发断线重连。
      */
@@ -2764,6 +2764,11 @@ public protocol MobileRemoteSessionProtocol: AnyObject, Sendable {
      * 一键强制还原被控端全部被视口调整过的窗口几何尺寸、最大化态与字号缩放。
      */
     func restoreAllRemoteWindows() async throws 
+    
+    /**
+     * 一键切换到 H.264 兼容软件解码并请求新关键帧（用于硬件解码持续异常时人工兜底恢复）。
+     */
+    func retryVideoCompatibility() async throws 
     
     /**
      * 将手机剪贴板文本同步发送至远端电脑。
@@ -2846,7 +2851,7 @@ public protocol MobileRemoteSessionProtocol: AnyObject, Sendable {
     func setForceRelay(enabled: Bool) async throws 
     
     /**
-     * 开关被控端电脑扬声器静音运行。
+     * 开关被控端电脑扬声器静音：同一连接仅允许一个待 ACK 请求，后续点击合并为最新目标。
      */
     func setHostAudioMuted(muted: Bool) async throws 
     
@@ -3135,7 +3140,7 @@ open func notifyVideoFrameRendered(displayId: Int32, frameSeq: UInt64, connectio
     )
 }
 }
-
+    
     /**
      * 手动触发断线重连。
      */
@@ -3234,6 +3239,25 @@ open func restoreAllRemoteWindows()async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_nndesk_mobile_core_fn_method_mobileremotesession_restore_all_remote_windows(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_nndesk_mobile_core_rust_future_poll_void,
+            completeFunc: ffi_nndesk_mobile_core_rust_future_complete_void,
+            freeFunc: ffi_nndesk_mobile_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeMobileError_lift
+        )
+}
+    
+    /**
+     * 一键切换到 H.264 兼容软件解码并请求新关键帧（用于硬件解码持续异常时人工兜底恢复）。
+     */
+open func retryVideoCompatibility()async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_nndesk_mobile_core_fn_method_mobileremotesession_retry_video_compatibility(
                         self.uniffiCloneHandle()
                 )
             },
@@ -3493,7 +3517,7 @@ open func setForceRelay(enabled: Bool)async throws   {
 }
     
     /**
-     * 开关被控端电脑扬声器静音运行。
+     * 开关被控端电脑扬声器静音：同一连接仅允许一个待 ACK 请求，后续点击合并为最新目标。
      */
 open func setHostAudioMuted(muted: Bool)async throws   {
     return
@@ -5824,7 +5848,7 @@ public struct MobileEncodedVideoFrame: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(codec: MobileVideoCodec, width: UInt32, height: UInt32, isKeyframe: Bool, timestampUs: UInt64, annexBData: Data,
+    public init(codec: MobileVideoCodec, width: UInt32, height: UInt32, isKeyframe: Bool, timestampUs: UInt64, annexBData: Data, 
         /**
          * 渲染回执所需的线缆帧身份；代次防止旧渲染器在重连后推进新光标状态。
          */displayId: Int32, frameSeq: UInt64, connectionGeneration: UInt64) {
@@ -5860,9 +5884,9 @@ public struct FfiConverterTypeMobileEncodedVideoFrame: FfiConverterRustBuffer {
                 height: FfiConverterUInt32.read(from: &buf), 
                 isKeyframe: FfiConverterBool.read(from: &buf), 
                 timestampUs: FfiConverterUInt64.read(from: &buf), 
-                annexBData: FfiConverterData.read(from: &buf),
-                displayId: FfiConverterInt32.read(from: &buf),
-                frameSeq: FfiConverterUInt64.read(from: &buf),
+                annexBData: FfiConverterData.read(from: &buf), 
+                displayId: FfiConverterInt32.read(from: &buf), 
+                frameSeq: FfiConverterUInt64.read(from: &buf), 
                 connectionGeneration: FfiConverterUInt64.read(from: &buf)
         )
     }
@@ -7162,6 +7186,18 @@ public struct MobileSessionSnapshot: Equatable, Hashable {
      * 当前累计注入的远端字号缩放步数（`0` 表示 `100%`）。
      */
     public var remoteFontZoomSteps: Int32
+    /**
+     * 视频解码器恢复阶段：0 标准低延迟、1 最小安全配置、2 显式软件解码器、3 H.264 降级、4 自动恢复耗尽。
+     */
+    public var videoRecoveryStage: Int32
+    /**
+     * 当前活跃解码器组件名称（Android 真实组件名或 iOS `VideoToolbox`）。
+     */
+    public var activeDecoderName: String?
+    /**
+     * 持续无画面时暴露给 UI 的可操作恢复告警文案（正常出帧时为 `None`）。
+     */
+    public var videoStallWarning: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -7180,7 +7216,16 @@ public struct MobileSessionSnapshot: Equatable, Hashable {
          */mobileWindowFitDetail: String? = nil, 
         /**
          * 当前累计注入的远端字号缩放步数（`0` 表示 `100%`）。
-         */remoteFontZoomSteps: Int32 = 0) {
+         */remoteFontZoomSteps: Int32 = 0, 
+        /**
+         * 视频解码器恢复阶段：0 标准低延迟、1 最小安全配置、2 显式软件解码器、3 H.264 降级、4 自动恢复耗尽。
+         */videoRecoveryStage: Int32 = 0, 
+        /**
+         * 当前活跃解码器组件名称（Android 真实组件名或 iOS `VideoToolbox`）。
+         */activeDecoderName: String? = nil, 
+        /**
+         * 持续无画面时暴露给 UI 的可操作恢复告警文案（正常出帧时为 `None`）。
+         */videoStallWarning: String? = nil) {
         self.sessionId = sessionId
         self.phase = phase
         self.reconnectAttempt = reconnectAttempt
@@ -7212,6 +7257,9 @@ public struct MobileSessionSnapshot: Equatable, Hashable {
         self.mobileWindowFitUserOverridden = mobileWindowFitUserOverridden
         self.mobileWindowFitDetail = mobileWindowFitDetail
         self.remoteFontZoomSteps = remoteFontZoomSteps
+        self.videoRecoveryStage = videoRecoveryStage
+        self.activeDecoderName = activeDecoderName
+        self.videoStallWarning = videoStallWarning
     }
 
     
@@ -7260,7 +7308,10 @@ public struct FfiConverterTypeMobileSessionSnapshot: FfiConverterRustBuffer {
                 mobileWindowFitActive: FfiConverterBool.read(from: &buf), 
                 mobileWindowFitUserOverridden: FfiConverterBool.read(from: &buf), 
                 mobileWindowFitDetail: FfiConverterOptionString.read(from: &buf), 
-                remoteFontZoomSteps: FfiConverterInt32.read(from: &buf)
+                remoteFontZoomSteps: FfiConverterInt32.read(from: &buf), 
+                videoRecoveryStage: FfiConverterInt32.read(from: &buf), 
+                activeDecoderName: FfiConverterOptionString.read(from: &buf), 
+                videoStallWarning: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -7296,6 +7347,9 @@ public struct FfiConverterTypeMobileSessionSnapshot: FfiConverterRustBuffer {
         FfiConverterBool.write(value.mobileWindowFitUserOverridden, into: &buf)
         FfiConverterOptionString.write(value.mobileWindowFitDetail, into: &buf)
         FfiConverterInt32.write(value.remoteFontZoomSteps, into: &buf)
+        FfiConverterInt32.write(value.videoRecoveryStage, into: &buf)
+        FfiConverterOptionString.write(value.activeDecoderName, into: &buf)
+        FfiConverterOptionString.write(value.videoStallWarning, into: &buf)
     }
 }
 
@@ -8528,6 +8582,10 @@ enum MobileError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
     )
     case AuthFailed(reason: String
     )
+    case InviteCodeInvalid(reason: String
+    )
+    case RegistrationClosed(reason: String
+    )
     case PermissionDenied(reason: String
     )
     case NotFound(reason: String
@@ -8585,37 +8643,43 @@ public struct FfiConverterTypeMobileError: FfiConverterRustBuffer {
         case 2: return .AuthFailed(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 3: return .PermissionDenied(
+        case 3: return .InviteCodeInvalid(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 4: return .NotFound(
+        case 4: return .RegistrationClosed(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 5: return .Conflict(
+        case 5: return .PermissionDenied(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 6: return .Network(
+        case 6: return .NotFound(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 7: return .Protocol(
+        case 7: return .Conflict(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 8: return .Storage(
+        case 8: return .Network(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 9: return .Media(
+        case 9: return .Protocol(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 10: return .Timeout(
+        case 10: return .Storage(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 11: return .Cancelled(
+        case 11: return .Media(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 12: return .Unsupported(
+        case 12: return .Timeout(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 13: return .Internal(
+        case 13: return .Cancelled(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 14: return .Unsupported(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 15: return .Internal(
             reason: try FfiConverterString.read(from: &buf)
             )
 
@@ -8640,58 +8704,68 @@ public struct FfiConverterTypeMobileError: FfiConverterRustBuffer {
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .PermissionDenied(reason):
+        case let .InviteCodeInvalid(reason):
             writeInt(&buf, Int32(3))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .NotFound(reason):
+        case let .RegistrationClosed(reason):
             writeInt(&buf, Int32(4))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Conflict(reason):
+        case let .PermissionDenied(reason):
             writeInt(&buf, Int32(5))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Network(reason):
+        case let .NotFound(reason):
             writeInt(&buf, Int32(6))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Protocol(reason):
+        case let .Conflict(reason):
             writeInt(&buf, Int32(7))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Storage(reason):
+        case let .Network(reason):
             writeInt(&buf, Int32(8))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Media(reason):
+        case let .Protocol(reason):
             writeInt(&buf, Int32(9))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Timeout(reason):
+        case let .Storage(reason):
             writeInt(&buf, Int32(10))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Cancelled(reason):
+        case let .Media(reason):
             writeInt(&buf, Int32(11))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Unsupported(reason):
+        case let .Timeout(reason):
             writeInt(&buf, Int32(12))
             FfiConverterString.write(reason, into: &buf)
             
         
-        case let .Internal(reason):
+        case let .Cancelled(reason):
             writeInt(&buf, Int32(13))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case let .Unsupported(reason):
+            writeInt(&buf, Int32(14))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case let .Internal(reason):
+            writeInt(&buf, Int32(15))
             FfiConverterString.write(reason, into: &buf)
             
         }
@@ -10953,6 +11027,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_restore_all_remote_windows() != 41598) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_retry_video_compatibility() != 37229) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_send_clipboard_text() != 18946) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -11001,7 +11078,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_set_force_relay() != 62629) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_set_host_audio_muted() != 49431) {
+    if (uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_set_host_audio_muted() != 37186) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_set_local_audio_muted() != 8918) {

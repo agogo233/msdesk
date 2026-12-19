@@ -204,6 +204,9 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
     public var mockRecentPeers: [RecentPeerItem] = []
     public var mockAccount: AccountSnapshot = AccountSnapshot()
     public var mockSettings: AppPreferences = AppPreferences()
+    public var probeHandler: (@Sendable (String) async throws -> ServerProbeSnapshot)?
+    public var loginHandler: (@Sendable (String, String, String) async throws -> AccountSnapshot)?
+    public private(set) var registrationInviteCodes: [String?] = []
     public private(set) var networkChangedCount: Int = 0
     public private(set) var lanDiscoveryEnabledFlag: Bool = false
     public private(set) var lastSessionClient: MockRemoteSessionClient?
@@ -326,18 +329,27 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
     }
 
     public func probeServer(serverUrl: String) async throws -> ServerProbeSnapshot {
-        ServerProbeSnapshot(latencyMs: 12, serverVersion: "0.1.0", registrationMode: "open", relayStatus: "active")
+        let handler = lock.withLock { probeHandler }
+        if let handler {
+            return try await handler(serverUrl)
+        }
+        return ServerProbeSnapshot(latencyMs: 12, serverVersion: "0.1.0", registrationMode: "open", relayStatus: "active")
     }
 
     public func loginAccount(serverUrl: String, username: String, password: String) async throws -> AccountSnapshot {
-        lock.withLock {
+        let handler = lock.withLock { loginHandler }
+        if let handler {
+            return try await handler(serverUrl, username, password)
+        }
+        return lock.withLock {
             mockAccount = AccountSnapshot(signedIn: true, username: username, serverUrl: serverUrl, syncSummary: "已同步", syncedHostCount: mockDevices.count)
             return mockAccount
         }
     }
 
     public func registerAccount(serverUrl: String, username: String, password: String, inviteCode: String?) async throws -> AccountSnapshot {
-        try await loginAccount(serverUrl: serverUrl, username: username, password: password)
+        lock.withLock { registrationInviteCodes.append(inviteCode) }
+        return try await loginAccount(serverUrl: serverUrl, username: username, password: password)
     }
 
     public func logoutAccount() async throws {

@@ -13,6 +13,7 @@ import com.nndesk.mobile.ui.session.HardwareKeyLatch
 import com.nndesk.mobile.ui.session.reconcileMouseButtons
 import com.nndesk.mobile.ui.session.remoteButtonBit
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -55,7 +56,10 @@ class SessionResilienceAndAudioTest {
                     private var playing = false
                     override fun play() { playing = true }
                     override fun isPlaying(): Boolean = playing
-                    override fun write(buffer: ShortArray, samples: Int) { Thread.sleep(2L) }
+                    override fun write(buffer: ShortArray, offset: Int, samples: Int): Int {
+                        Thread.sleep(2L)
+                        return samples
+                    }
                     override fun pauseAndFlush() { playing = false }
                     override fun release() { activeTracks.decrementAndGet() }
                 }
@@ -102,6 +106,298 @@ class SessionResilienceAndAudioTest {
         assertEquals("快速开关麦克风不得并发持有两个 AudioRecord", 1, maxConcurrentRecords.get())
         assertEquals(0, activeTracks.get())
         assertEquals(0, activeRecords.get())
+    }
+
+    @Test
+    fun `audio pump retries AudioTrack partial writes with advancing offsets`() {
+        val writes = CopyOnWriteArrayList<Triple<Int, Int, Int>>()
+        val completedFirstBlock = CountDownLatch(1)
+        val fakeHw = object : AudioHardware {
+            override fun openTrack(sampleRate: Int, framesPer10ms: Int): PlaybackSink =
+                object : PlaybackSink {
+                    private var playing = false
+                    override fun play() { playing = true }
+                    override fun isPlaying(): Boolean = playing
+                    override fun write(buffer: ShortArray, offset: Int, samples: Int): Int {
+                        val written = minOf(100, samples)
+                        writes += Triple(offset, samples, written)
+                        if (offset == 900 && samples == 60) completedFirstBlock.countDown()
+                        return written
+                    }
+                    override fun pauseAndFlush() { playing = false }
+                    override fun release() = Unit
+                }
+
+            override fun openRecord(sampleRate: Int, framesPer10ms: Int): CaptureSource =
+                object : CaptureSource {
+                    override fun start() = Unit
+                    override fun read(buffer: ShortArray, samples: Int): Int = samples
+                    override fun release() = Unit
+                }
+        }
+        val pump = SessionAudioPump(
+            pullPlaybackPcm16 = { _, out, frames ->
+                out[0] = 1024
+                frames
+            },
+            pushMicPcm16 = { _, _, _ -> false },
+            hardware = fakeHw,
+        )
+        pump.setPlaybackActive(303L, true)
+        assertTrue("partial write should be retried through the complete 10ms block", completedFirstBlock.await(2, TimeUnit.SECONDS))
+        pump.shutdown()
+        assertEquals(0, writes.first().first)
+        assertEquals(100, writes[1].first)
+        assertTrue(writes.any { it.first == 900 && it.second == 60 && it.third == 60 })
+    }
+
+    @Test
+    fun `audio pump backs off and retries after AudioTrack write failure`() {
+        val attempts = AtomicInteger(0)
+        val writes = CopyOnWriteArrayList<Triple<Int, Int, Int>>()
+        val recovered = CountDownLatch(1)
+        val fakeHw = object : AudioHardware {
+            override fun openTrack(sampleRate: Int, framesPer10ms: Int): PlaybackSink =
+                object : PlaybackSink {
+                    private var playing = false
+                    override fun play() { playing = true }
+                    override fun isPlaying(): Boolean = playing
+                    override fun write(buffer: ShortArray, offset: Int, samples: Int): Int {
+                        val attempt = attempts.incrementAndGet()
+                        if (attempt == 1) {
+                            writes += Triple(offset, samples, -1)
+                            return -1
+                        }
+                        writes += Triple(offset, samples, samples)
+                        if (offset == 0 && samples == 960) recovered.countDown()
+                        return samples
+                    }
+                    override fun pauseAndFlush() { playing = false }
+                    override fun release() = Unit
+                }
+
+            override fun openRecord(sampleRate: Int, framesPer10ms: Int): CaptureSource =
+                object : CaptureSource {
+                    override fun start() = Unit
+                    override fun read(buffer: ShortArray, samples: Int): Int = samples
+                    override fun release() = Unit
+                }
+        }
+        val pump = SessionAudioPump(
+            pullPlaybackPcm16 = { _, out, frames ->
+                out[0] = 1024
+                frames
+            },
+            pushMicPcm16 = { _, _, _ -> false },
+            hardware = fakeHw,
+        )
+        pump.setPlaybackActive(304L, true)
+        assertTrue("a failed write must be retried on a later pump iteration", recovered.await(2, TimeUnit.SECONDS))
+        pump.shutdown()
+        assertTrue(attempts.get() >= 2)
+        assertEquals(Triple(0, 960, -1), writes.first())
+        assertEquals(0, writes[1].first)
+    }
+
+    @Test
+    fun `audio pump preserves unwritten PCM across zero progress retries`() {
+        val pulls = AtomicInteger(0)
+        val writes = CopyOnWriteArrayList<Triple<Int, Int, Int>>()
+        val recovered = CountDownLatch(1)
+        val fakeHw = object : AudioHardware {
+            override fun openTrack(sampleRate: Int, framesPer10ms: Int): PlaybackSink =
+                object : PlaybackSink {
+                    private var playing = false
+                    private var calls = 0
+                    override fun play() { playing = true }
+                    override fun isPlaying(): Boolean = playing
+                    override fun write(buffer: ShortArray, offset: Int, samples: Int): Int {
+                        calls += 1
+                        writes += Triple(offset, samples, buffer[offset].toInt())
+                        return when (calls) {
+                            1 -> 100
+                            2 -> 0
+                            else -> {
+                                recovered.countDown()
+                                samples
+                            }
+                        }
+                    }
+                    override fun pauseAndFlush() { playing = false }
+                    override fun release() = Unit
+                }
+
+            override fun openRecord(sampleRate: Int, framesPer10ms: Int): CaptureSource =
+                object : CaptureSource {
+                    override fun start() = Unit
+                    override fun read(buffer: ShortArray, samples: Int): Int = samples
+                    override fun release() = Unit
+                }
+        }
+        val pump = SessionAudioPump(
+            pullPlaybackPcm16 = { _, out, frames ->
+                if (pulls.incrementAndGet() == 1) {
+                    for (i in 0 until frames * 2) out[i] = (i + 1).toShort()
+                    frames
+                } else {
+                    0
+                }
+            },
+            pushMicPcm16 = { _, _, _ -> false },
+            hardware = fakeHw,
+        )
+        pump.setPlaybackActive(305L, true)
+        assertTrue(recovered.await(2, TimeUnit.SECONDS))
+        pump.shutdown()
+        assertEquals(Triple(0, 960, 1), writes[0])
+        assertEquals(Triple(100, 860, 101), writes[1])
+        assertEquals(Triple(100, 860, 101), writes[2])
+    }
+
+    @Test
+    fun `audio pump recreates dead AudioTrack without losing the pending offset`() {
+        val openCount = AtomicInteger(0)
+        val firstReleased = AtomicBoolean(false)
+        val recovered = CountDownLatch(1)
+        val secondWrite = AtomicInteger(-1)
+        val fakeHw = object : AudioHardware {
+            override fun openTrack(sampleRate: Int, framesPer10ms: Int): PlaybackSink {
+                val index = openCount.incrementAndGet()
+                return object : PlaybackSink {
+                    private var playing = false
+                    private var calls = 0
+                    override fun play() { playing = true }
+                    override fun isPlaying(): Boolean = playing
+                    override fun write(buffer: ShortArray, offset: Int, samples: Int): Int {
+                        if (index == 1) {
+                            calls += 1
+                            return if (calls == 1) 100 else -6
+                        }
+                        secondWrite.compareAndSet(-1, offset)
+                        recovered.countDown()
+                        return samples
+                    }
+                    override fun pauseAndFlush() { playing = false }
+                    override fun release() {
+                        if (index == 1) firstReleased.set(true)
+                    }
+                }
+            }
+
+            override fun openRecord(sampleRate: Int, framesPer10ms: Int): CaptureSource =
+                object : CaptureSource {
+                    override fun start() = Unit
+                    override fun read(buffer: ShortArray, samples: Int): Int = samples
+                    override fun release() = Unit
+                }
+        }
+        val pump = SessionAudioPump(
+            pullPlaybackPcm16 = { _, out, frames ->
+                out[0] = 7
+                frames
+            },
+            pushMicPcm16 = { _, _, _ -> false },
+            hardware = fakeHw,
+        )
+        pump.setPlaybackActive(306L, true)
+        assertTrue(recovered.await(2, TimeUnit.SECONDS))
+        pump.shutdown()
+        assertTrue(firstReleased.get())
+        assertEquals(2, openCount.get())
+        assertEquals(100, secondWrite.get())
+    }
+
+    @Test
+    fun `microphone partial reads are carried into complete blocks without losing remainder`() {
+        val chunkSizes = listOf(200, 300, 400, 400, 160)
+        val readIndex = AtomicInteger(0)
+        val nextSample = AtomicInteger(0)
+        val releaseCount = AtomicInteger(0)
+        val record = object : CaptureSource {
+            override fun start() = Unit
+            override fun read(buffer: ShortArray, samples: Int): Int {
+                val index = readIndex.getAndIncrement()
+                if (index >= chunkSizes.size) return -1
+                val count = chunkSizes[index]
+                for (i in 0 until count) buffer[i] = nextSample.getAndIncrement().toShort()
+                return count
+            }
+            override fun release() { releaseCount.incrementAndGet() }
+        }
+        val pushed = CopyOnWriteArrayList<ShortArray>()
+        val completed = CountDownLatch(3)
+        val hardware = object : AudioHardware {
+            override fun openTrack(sampleRate: Int, framesPer10ms: Int): PlaybackSink? = null
+            override fun openRecord(sampleRate: Int, framesPer10ms: Int): CaptureSource = record
+        }
+        val pump = SessionAudioPump(
+            pullPlaybackPcm16 = { _, _, _ -> 0 },
+            pushMicPcm16 = { _, buffer, samples ->
+                pushed += buffer.copyOf(samples)
+                completed.countDown()
+                true
+            },
+            hardware = hardware,
+        )
+
+        pump.setMicCaptureActive(77L, true)
+        assertTrue("partial reads must produce three complete blocks", completed.await(2, TimeUnit.SECONDS))
+        pump.shutdown()
+        assertEquals(3, pushed.size)
+        assertEquals((0 until 1440).map { it.toShort() }, pushed.flatMap { it.toList() })
+        assertEquals(1, releaseCount.get())
+    }
+
+    @Test
+    fun `shutdown releases blocking playback and never replaces a live old worker`() {
+        val writeStarted = CountDownLatch(1)
+        val allowWriteReturn = CountDownLatch(1)
+        val secondOpen = CountDownLatch(1)
+        val openCount = AtomicInteger(0)
+        val releaseCount = AtomicInteger(0)
+        val sink = object : PlaybackSink {
+            @Volatile private var playing = false
+            override fun play() { playing = true }
+            override fun isPlaying(): Boolean = playing
+            override fun write(buffer: ShortArray, offset: Int, samples: Int): Int {
+                writeStarted.countDown()
+                // 模拟不受线程 interrupt 影响的底层阻塞写，验证 join 超时后也不重叠替换。
+                while (allowWriteReturn.getCount() > 0L) {
+                    try {
+                        allowWriteReturn.await(100, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        // 硬件释放才是真正的唤醒路径，中断不能代替旧 worker 退出。
+                    }
+                }
+                return samples
+            }
+            override fun pauseAndFlush() { playing = false }
+            override fun release() { releaseCount.incrementAndGet() }
+        }
+        val hardware = object : AudioHardware {
+            override fun openTrack(sampleRate: Int, framesPer10ms: Int): PlaybackSink {
+                if (openCount.incrementAndGet() == 2) secondOpen.countDown()
+                return sink
+            }
+            override fun openRecord(sampleRate: Int, framesPer10ms: Int): CaptureSource? = null
+        }
+        val pump = SessionAudioPump(
+            pullPlaybackPcm16 = { _, out, _ -> out.fill(1); 480 },
+            pushMicPcm16 = { _, _, _ -> false },
+            hardware = hardware,
+        )
+
+        pump.setPlaybackActive(1L, true)
+        assertTrue(writeStarted.await(2, TimeUnit.SECONDS))
+        // release 是在线程 join 前调用的；但 fake write 仍阻塞时，绝不能开放第二实例。
+        pump.setPlaybackActive(2L, true)
+        assertEquals(1, releaseCount.get())
+        assertEquals(1, openCount.get())
+
+        allowWriteReturn.countDown()
+        pump.setPlaybackActive(2L, true)
+        assertTrue("old worker exit must precede replacement", secondOpen.await(2, TimeUnit.SECONDS))
+        pump.shutdown()
     }
 
     @Test

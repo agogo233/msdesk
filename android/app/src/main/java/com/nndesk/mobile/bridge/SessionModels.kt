@@ -259,6 +259,14 @@ data class RemoteSessionUiState(
     val mobileWindowFitDetail: String? = null,
     /** 累计注入的远端字号缩放步数（`0` 表示 `100%`）。 */
     val remoteFontZoomSteps: Int = 0,
+    /** 视频解码恢复阶段：0 标准、1 最小配置、2 软件解码、3 H.264 降级、4 自动恢复耗尽。 */
+    val videoRecoveryStage: Int = 0,
+    /** 当前真实解码器组件名（Android MediaCodecList 探测名或 iOS VideoToolbox）。 */
+    val activeDecoderName: String? = null,
+    /** 持续零输出时显示的可操作恢复告警；正常出帧后自动清除。 */
+    val videoStallWarning: String? = null,
+    /** 兼容模式重试是否仍在执行；用于按钮单飞置灰，避免重复解码器重置。 */
+    val isRetryingVideoRecovery: Boolean = false,
     /** 会话实时白话链路诊断结果。 */
     val linkDiagnosis: LinkDiagnosisUi? = null,
     /** 是否正在执行会话链路诊断。 */

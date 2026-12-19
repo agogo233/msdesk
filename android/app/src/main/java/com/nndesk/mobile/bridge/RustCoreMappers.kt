@@ -49,6 +49,8 @@ internal object RustCoreMappers {
         when (err) {
             is MobileException.InvalidArgument -> err.reason
             is MobileException.AuthFailed -> err.reason
+            is MobileException.InviteCodeInvalid -> err.reason
+            is MobileException.RegistrationClosed -> err.reason
             is MobileException.PermissionDenied -> err.reason
             is MobileException.NotFound -> err.reason
             is MobileException.Conflict -> err.reason
@@ -144,10 +146,17 @@ internal object RustCoreMappers {
             validTarget = valid,
         )
 
-    fun MobileAccountSnapshot.toUiAccount(prev: AccountStateUi): AccountStateUi =
-        prev.copy(
+    fun MobileAccountSnapshot.toUiAccount(prev: AccountStateUi): AccountStateUi {
+        val resolvedUrl = serverUrl.ifBlank { prev.serverUrl }
+        val normalizedUrl = normalizeServerUrl(resolvedUrl)
+        val registration = if (prev.registration.matches(normalizedUrl)) {
+            prev.registration.copy(normalizedUrl = normalizedUrl, errorCode = null)
+        } else {
+            RegistrationPolicyStateUi(normalizedUrl = normalizedUrl)
+        }
+        return prev.copy(
             loggedIn = signedIn,
-            serverUrl = serverUrl.ifBlank { prev.serverUrl },
+            serverUrl = resolvedUrl,
             username = username.orEmpty(),
             syncedDeviceCount = syncedHostCount,
             syncSummary = syncSummary,
@@ -155,7 +164,9 @@ internal object RustCoreMappers {
             authenticating = false,
             syncing = false,
             errorMessage = null,
+            registration = registration,
         )
+    }
 
     fun SessionInteractionMode.toCoreMode(): MobileInteractionMode =
         when (this) {
@@ -292,6 +303,9 @@ internal object RustCoreMappers {
             mobileWindowFitUserOverridden = mobileWindowFitUserOverridden,
             mobileWindowFitDetail = mobileWindowFitDetail,
             remoteFontZoomSteps = remoteFontZoomSteps,
+            videoRecoveryStage = videoRecoveryStage,
+            activeDecoderName = activeDecoderName,
+            videoStallWarning = videoStallWarning,
             capabilities = HostCapabilityUi(
                 supportsVirtualDisplay = capabilities.supportsVirtualDisplay,
                 supportsPrivacyScreen = capabilities.supportsPrivacyScreen,

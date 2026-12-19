@@ -4,6 +4,8 @@ package com.nndesk.mobile.bridge
 import com.nndesk.mobile.bridge.RustCoreMappers.readableError
 import com.nndesk.mobile.bridge.RustCoreMappers.toUiAccount
 import com.nndesk.mobile.core.MobileCoreRuntime
+import com.nndesk.mobile.core.MobileException
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -21,61 +23,181 @@ internal class RustAccountCoordinator(
     private val emitBanner: (message: String, isError: Boolean) -> Unit,
 ) {
 
+    /** 探测、登录、注册共用同一代次；任一新操作都使之前的异步结果失效。 */
+    private val accountOpGeneration = AtomicLong(0L)
+    @Volatile
+    private var serverDraftUrl: String = ""
+
+    /** 草稿 URL 一变化就使旧探测/认证失效，并原子清除旧 URL 的策略与错误。 */
+    fun onServerUrlDraftChanged(serverUrl: String) {
+        val clean = normalizeServerUrl(serverUrl)
+        if (clean == serverDraftUrl) return
+        serverDraftUrl = clean
+        val generation = accountOpGeneration.incrementAndGet()
+        state.update {
+            it.copy(
+                account = it.account.copy(
+                    serverUrl = clean,
+                    probing = false,
+                    probeLatencyMs = null,
+                    probeRelayReady = null,
+                    probeMessage = null,
+                    authenticating = false,
+                    errorMessage = null,
+                    registration = RegistrationPolicyStateUi(
+                        normalizedUrl = clean,
+                        generation = generation,
+                    ),
+                ),
+            )
+        }
+    }
+
     /** 异步探测自建服务器延迟与中继服务就绪状态。 */
     fun probeServer(serverUrl: String) {
-        val clean = serverUrl.trim()
+        val clean = normalizeServerUrl(serverUrl)
+        val generation = accountOpGeneration.incrementAndGet()
+        serverDraftUrl = clean
         if (clean.isEmpty()) {
             state.update {
-                it.copy(account = it.account.copy(probeMessage = "请输入服务器地址", probeLatencyMs = null))
+                it.copy(
+                    account = it.account.copy(
+                        probing = false,
+                        authenticating = false,
+                        probeMessage = "请输入服务器地址",
+                        probeLatencyMs = null,
+                        errorMessage = null,
+                        registration = RegistrationPolicyStateUi(generation = generation),
+                    ),
+                )
             }
             return
         }
-        state.update { it.copy(account = it.account.copy(probing = true, probeMessage = null)) }
+        state.update {
+            it.copy(
+                account = it.account.copy(
+                    serverUrl = clean,
+                    probing = true,
+                    authenticating = false,
+                    probeMessage = null,
+                    errorMessage = null,
+                    registration = RegistrationPolicyStateUi(
+                        normalizedUrl = clean,
+                        generation = generation,
+                    ),
+                ),
+            )
+        }
         scope.launch {
-            runCatching { runtime.probeServer(clean) }
-                .onSuccess { probe ->
-                    state.update {
-                        it.copy(
-                            account = it.account.copy(
-                                serverUrl = clean,
-                                probing = false,
-                                probeLatencyMs = probe.latencyMs,
-                                probeRelayReady = probe.relayUrl != null,
-                                probeMessage = "连通正常 · ${probe.latencyMs} ms（${probe.relayStatus}）",
-                                errorMessage = null,
-                            ),
-                        )
-                    }
+            val result = runCatching { runtime.probeServer(clean) }
+            state.update { current ->
+                val account = current.account
+                val superseded = !account.canApplyRegistrationProbe(
+                    clean,
+                    generation,
+                    accountOpGeneration.get(),
+                )
+                if (superseded) {
+                    current
+                } else {
+                    result.fold(
+                        onSuccess = { probe ->
+                            current.copy(
+                                account = account.copy(
+                                    probing = false,
+                                    probeLatencyMs = probe.latencyMs,
+                                    probeRelayReady = probe.relayUrl != null,
+                                    probeMessage = "连通正常 · ${probe.latencyMs} ms（${probe.relayStatus}）",
+                                    errorMessage = null,
+                                    registration = RegistrationPolicyStateUi(
+                                        normalizedUrl = clean,
+                                        mode = RegistrationModeUi.from(probe.registrationMode),
+                                        generation = generation,
+                                    ),
+                                ),
+                            )
+                        },
+                        onFailure = { err ->
+                            current.copy(
+                                account = account.copy(
+                                    probing = false,
+                                    probeLatencyMs = null,
+                                    probeMessage = "探测失败：${readableError(err)}",
+                                    registration = RegistrationPolicyStateUi(
+                                        normalizedUrl = clean,
+                                        generation = generation,
+                                    ),
+                                ),
+                            )
+                        },
+                    )
                 }
-                .onFailure { err ->
-                    state.update {
-                        it.copy(
-                            account = it.account.copy(
-                                probing = false,
-                                probeLatencyMs = null,
-                                probeMessage = "探测失败：${readableError(err)}",
-                            ),
-                        )
-                    }
-                }
+            }
         }
     }
 
     /** 登录自建服务器并同步受控主机列表。 */
     fun loginAccount(serverUrl: String, username: String, password: String) {
-        state.update { it.copy(account = it.account.copy(authenticating = true, errorMessage = null)) }
+        val cleanUrl = normalizeServerUrl(serverUrl)
+        serverDraftUrl = cleanUrl
+        val generation = accountOpGeneration.incrementAndGet()
+        state.update { current ->
+            val previous = current.account.registration
+            val base = if (previous.matches(cleanUrl)) {
+                previous
+            } else {
+                RegistrationPolicyStateUi(normalizedUrl = cleanUrl)
+            }
+            current.copy(
+                account = current.account.copy(
+                    serverUrl = cleanUrl,
+                    probing = false,
+                    authenticating = true,
+                    errorMessage = null,
+                    registration = base.copy(errorCode = null, generation = generation),
+                ),
+            )
+        }
         scope.launch {
-            runCatching { runtime.loginAccount(serverUrl.trim(), username.trim(), password) }
-                .onSuccess { snap ->
-                    state.update { it.copy(account = snap.toUiAccount(it.account)) }
+            val result = runCatching { runtime.loginAccount(cleanUrl, username.trim(), password) }
+            var applied = false
+            state.update { current ->
+                if (accountOpGeneration.get() != generation ||
+                    normalizeServerUrl(current.account.serverUrl) != cleanUrl
+                ) {
+                    current
+                } else {
+                    applied = true
+                    result.fold(
+                        onSuccess = { snap ->
+                            val mapped = snap.toUiAccount(current.account)
+                            current.copy(
+                                account = mapped.copy(
+                                    registration = mapped.registration.copy(
+                                        normalizedUrl = cleanUrl,
+                                        errorCode = null,
+                                        generation = generation,
+                                    ),
+                                ),
+                            )
+                        },
+                        onFailure = { err ->
+                            current.copy(
+                                account = current.account.copy(
+                                    authenticating = false,
+                                    errorMessage = readableError(err),
+                                ),
+                            )
+                        },
+                    )
+                }
+            }
+            if (applied) {
+                result.onSuccess {
                     reloadSnapshot(true)
-                    emitBanner("登录成功，已同步 ${snap.syncedHostCount} 台受控电脑", false)
+                    emitBanner("登录成功，已同步 ${it.syncedHostCount} 台受控电脑", false)
                 }
-                .onFailure { err ->
-                    state.update {
-                        it.copy(account = it.account.copy(authenticating = false, errorMessage = readableError(err)))
-                    }
-                }
+            }
         }
     }
 
@@ -86,17 +208,128 @@ internal class RustAccountCoordinator(
         password: String,
         inviteCode: String?,
     ) {
-        state.update { it.copy(account = it.account.copy(authenticating = true, errorMessage = null)) }
+        val cleanUrl = normalizeServerUrl(serverUrl)
+        serverDraftUrl = cleanUrl
+        val generation = accountOpGeneration.incrementAndGet()
+        val policy = state.value.account.registrationModeFor(cleanUrl)
+        if (policy == RegistrationModeUi.CLOSED) {
+            state.update {
+                it.copy(
+                    account = it.account.copy(
+                        serverUrl = cleanUrl,
+                        probing = false,
+                        authenticating = false,
+                        errorMessage = RegistrationPolicy.recoveryMessage(
+                            RegistrationPolicy.REGISTRATION_CLOSED,
+                            "服务端健康探测已声明关闭注册",
+                        ),
+                        registration = RegistrationPolicyStateUi(
+                            normalizedUrl = cleanUrl,
+                            mode = RegistrationModeUi.CLOSED,
+                            errorCode = RegistrationPolicy.REGISTRATION_CLOSED,
+                            generation = generation,
+                        ),
+                    ),
+                )
+            }
+            return
+        }
+        if (policy == RegistrationModeUi.INVITE && inviteCode.isNullOrBlank()) {
+            state.update { current ->
+                val previous = current.account.registration
+                val base = if (previous.matches(cleanUrl)) {
+                    previous
+                } else {
+                    RegistrationPolicyStateUi(normalizedUrl = cleanUrl)
+                }
+                current.copy(
+                    account = current.account.copy(
+                        serverUrl = cleanUrl,
+                        probing = false,
+                        authenticating = false,
+                        errorMessage = "该服务器要求邀请码，请输入后重试",
+                        registration = base.copy(errorCode = null, generation = generation),
+                    ),
+                )
+            }
+            return
+        }
+        val requestInvite = policy.sanitizeInviteCode(inviteCode)
+        state.update { current ->
+            val previous = current.account.registration
+            val base = if (previous.matches(cleanUrl)) {
+                previous
+            } else {
+                RegistrationPolicyStateUi(normalizedUrl = cleanUrl)
+            }
+            current.copy(
+                account = current.account.copy(
+                    serverUrl = cleanUrl,
+                    probing = false,
+                    authenticating = true,
+                    errorMessage = null,
+                    registration = base.copy(errorCode = null, generation = generation),
+                ),
+            )
+        }
         scope.launch {
-            runCatching {
-                runtime.registerAccount(serverUrl.trim(), username.trim(), password, inviteCode)
-            }.onSuccess { snap ->
-                state.update { it.copy(account = snap.toUiAccount(it.account)) }
-                reloadSnapshot(true)
-                emitBanner("注册并登录成功", false)
-            }.onFailure { err ->
-                state.update {
-                    it.copy(account = it.account.copy(authenticating = false, errorMessage = readableError(err)))
+            val result = runCatching {
+                runtime.registerAccount(cleanUrl, username.trim(), password, requestInvite)
+            }
+            var applied = false
+            state.update { current ->
+                if (accountOpGeneration.get() != generation ||
+                    normalizeServerUrl(current.account.serverUrl) != cleanUrl
+                ) {
+                    current
+                } else {
+                    applied = true
+                    result.fold(
+                        onSuccess = { snap ->
+                            val mapped = snap.toUiAccount(current.account)
+                            current.copy(
+                                account = mapped.copy(
+                                    registration = mapped.registration.copy(
+                                        normalizedUrl = cleanUrl,
+                                        errorCode = null,
+                                        generation = generation,
+                                    ),
+                                ),
+                            )
+                        },
+                        onFailure = { err ->
+                            val errorCode = when (err) {
+                                is MobileException.InviteCodeInvalid -> RegistrationPolicy.INVITE_CODE_INVALID
+                                is MobileException.RegistrationClosed -> RegistrationPolicy.REGISTRATION_CLOSED
+                                else -> null
+                            }
+                            val detail = readableError(err)
+                            val previous = current.account.registration
+                            val mode = when (errorCode) {
+                                RegistrationPolicy.INVITE_CODE_INVALID -> RegistrationModeUi.INVITE
+                                RegistrationPolicy.REGISTRATION_CLOSED -> RegistrationModeUi.CLOSED
+                                else -> if (previous.matches(cleanUrl)) previous.mode else RegistrationModeUi.UNKNOWN
+                            }
+                            current.copy(
+                                account = current.account.copy(
+                                    authenticating = false,
+                                    errorMessage = RegistrationPolicy.recoveryMessage(errorCode, detail),
+                                    registration = RegistrationPolicyStateUi(
+                                        normalizedUrl = cleanUrl,
+                                        mode = mode,
+                                        errorCode = errorCode,
+                                        generation = generation,
+                                    ),
+                                ),
+                            )
+                        },
+                    )
+                }
+            }
+            if (applied) {
+                result.onSuccess {
+                    reloadSnapshot(true)
+                    emitBanner("注册并登录成功", false)
                 }
             }
         }

@@ -280,7 +280,8 @@ fun VideoSurfaceCanvas(
 
                                 override fun surfaceDestroyed(h: SurfaceHolder) {
                                     presentationPump.stop()
-                                    latestController.value.detachSurface()
+                                    // 把回调自己的 Surface 传给槽位，旧 View 迟到的销毁不会误拆新 Surface。
+                                    latestController.value.detachSurface(h.surface)
                                 }
                             },
                         )

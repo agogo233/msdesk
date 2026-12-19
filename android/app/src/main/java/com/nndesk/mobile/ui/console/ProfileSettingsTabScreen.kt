@@ -36,7 +36,11 @@ import com.nndesk.mobile.BuildConfig
 import com.nndesk.mobile.bridge.ConsoleBridge
 import com.nndesk.mobile.bridge.ConsoleUiState
 import com.nndesk.mobile.bridge.RelayStrategyUi
+import com.nndesk.mobile.bridge.RegistrationModeUi
+import com.nndesk.mobile.bridge.RegistrationPolicy
 import com.nndesk.mobile.bridge.SessionInteractionMode
+import com.nndesk.mobile.bridge.registrationErrorCodeFor
+import com.nndesk.mobile.bridge.registrationModeFor
 import com.nndesk.mobile.bridge.shortenEndpointId
 import com.nndesk.mobile.theme.NnDeskTheme
 import com.nndesk.mobile.theme.NnDeskThemeMode
@@ -64,9 +68,20 @@ fun ProfileSettingsTabScreen(
     }
     var usernameDraft by rememberSaveable { mutableStateOf("") }
     var passwordDraft by rememberSaveable { mutableStateOf("") }
-    var inviteCodeDraft by rememberSaveable { mutableStateOf("") }
+    val cleanServerUrl = serverUrlDraft.trim().trimEnd('/')
+    // 以归一化 URL 为 saveable key：换服时邀请码草稿必须清空，同 URL 重组则保留。
+    var inviteCodeDraft by rememberSaveable(cleanServerUrl) { mutableStateOf("") }
     var registerMode by rememberSaveable { mutableStateOf(false) }
     var confirmLogout by remember { mutableStateOf(false) }
+    val registrationMode = account.registrationModeFor(cleanServerUrl)
+    val registrationErrorCode = account.registrationErrorCodeFor(cleanServerUrl)
+    val registrationClosed = registrationMode == RegistrationModeUi.CLOSED ||
+        registrationErrorCode == RegistrationPolicy.REGISTRATION_CLOSED
+    val inviteCodeRequired = registrationMode == RegistrationModeUi.INVITE ||
+        registrationErrorCode == RegistrationPolicy.INVITE_CODE_INVALID
+    val showInviteCodeField = registerMode && !registrationClosed &&
+        registrationMode != RegistrationModeUi.OPEN
+    val registrationSubmitBlocked = registerMode && registrationClosed
 
     Column(
         modifier = modifier
@@ -150,7 +165,10 @@ fun ProfileSettingsTabScreen(
                 ) {
                     OutlinedTextField(
                         value = serverUrlDraft,
-                        onValueChange = { serverUrlDraft = it },
+                        onValueChange = {
+                            serverUrlDraft = it
+                            bridge.onServerUrlDraftChanged(it)
+                        },
                         singleLine = true,
                         label = { Text("自建服务器地址") },
                         placeholder = { Text("http://192.168.1.10:8080") },
@@ -169,6 +187,19 @@ fun ProfileSettingsTabScreen(
                         text = account.probeMessage.orEmpty(),
                         style = NnDeskTheme.typography.xs,
                         color = if (account.probeLatencyMs != null) colors.success else colors.warning,
+                    )
+                }
+
+                if (registerMode && (registrationMode != RegistrationModeUi.UNKNOWN || registrationErrorCode != null)) {
+                    Text(
+                        text = when {
+                            registrationClosed -> "服务器已关闭注册，请切换为登录或联系管理员"
+                            inviteCodeRequired -> "服务器要求邀请码，注册前请先填写有效邀请码"
+                            registrationMode == RegistrationModeUi.OPEN -> "服务器开放注册，无需邀请码"
+                            else -> "未识别注册策略，邀请码可选；失败时会按服务端结构化错误提示"
+                        },
+                        style = NnDeskTheme.typography.xs,
+                        color = if (registrationClosed) colors.danger else colors.muted,
                     )
                 }
 
@@ -191,12 +222,12 @@ fun ProfileSettingsTabScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                if (registerMode) {
+                if (showInviteCodeField) {
                     OutlinedTextField(
                         value = inviteCodeDraft,
                         onValueChange = { inviteCodeDraft = it },
                         singleLine = true,
-                        label = { Text("邀请码（服务端未开启可留空）") },
+                        label = { Text(if (inviteCodeRequired) "邀请码（必填）" else "邀请码（可选，兼容旧版服务器）") },
                         textStyle = NnDeskTheme.typography.monoSm.copy(color = colors.foreground),
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -216,14 +247,18 @@ fun ProfileSettingsTabScreen(
                         registerMode -> "注册并同步电脑"
                         else -> "登录并同步电脑"
                     },
-                    enabled = !account.authenticating,
+                    enabled = !account.authenticating && !registrationSubmitBlocked &&
+                        cleanServerUrl.isNotBlank() && usernameDraft.isNotBlank() && passwordDraft.isNotEmpty() &&
+                        (!registerMode || !inviteCodeRequired || inviteCodeDraft.isNotBlank()),
                     onClick = {
+                        if (registrationSubmitBlocked) return@PrimaryActionButton
                         if (registerMode) {
                             bridge.registerAccount(
                                 serverUrlDraft,
                                 usernameDraft,
                                 passwordDraft,
-                                inviteCodeDraft.trim().ifEmpty { null },
+                                if (registrationMode == RegistrationModeUi.OPEN) null
+                                else inviteCodeDraft.trim().ifEmpty { null },
                             )
                         } else {
                             bridge.loginAccount(serverUrlDraft, usernameDraft, passwordDraft)
@@ -245,7 +280,10 @@ fun ProfileSettingsTabScreen(
                     Box(
                         modifier = Modifier
                             .defaultMinSize(minHeight = NnDeskTheme.spacing.minTouchTarget)
-                            .clickable(role = Role.Button) { registerMode = !registerMode }
+                            .clickable(
+                                enabled = !registrationClosed || registerMode,
+                                role = Role.Button,
+                            ) { registerMode = !registerMode }
                             .padding(horizontal = 6.dp),
                         contentAlignment = Alignment.Center,
                     ) {

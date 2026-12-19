@@ -158,6 +158,8 @@ public protocol RemoteSessionClientProtocol: Sendable {
     func setStreamQuality(preset: StreamQualityPreset, targetFps: Int32) async throws
     func setForceRelay(_ enabled: Bool) async throws
     func requestIdr() async throws
+    /// 持续零输出时一键切换 H.264 兼容软件解码并请求新关键帧。
+    func retryVideoCompatibility() async throws
     func setLocalAudioMuted(_ muted: Bool) async throws
     func setMicPassthrough(_ enabled: Bool) async throws
     func setHostAudioMuted(_ muted: Bool) async throws
@@ -177,6 +179,7 @@ public protocol RemoteSessionClientProtocol: Sendable {
 
 public extension RemoteSessionClientProtocol {
     func notifyVideoFrameRendered(displayId: Int32, frameSeq: UInt64, connectionGeneration: UInt64) {}
+    func retryVideoCompatibility() async throws {}
     func requestInputElevation() async throws {}
     func setMobileWindowFit(enabled: Bool, canvasWidthPt: Int32, canvasHeightPt: Int32, devicePixelRatioX100: Int32, isTablet: Bool) async throws {}
     func adjustRemoteFontZoom(delta: Int32) async throws {}

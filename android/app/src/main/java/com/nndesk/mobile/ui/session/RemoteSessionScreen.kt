@@ -7,6 +7,8 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -18,6 +20,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.Text
 import androidx.compose.ui.Alignment
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,16 +34,20 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nndesk.mobile.bridge.RemoteSessionController
+import com.nndesk.mobile.bridge.RemoteSessionUiState
 import com.nndesk.mobile.bridge.SessionInteractionMode
 import com.nndesk.mobile.bridge.SessionLifecyclePhase
 import com.nndesk.mobile.theme.NnDeskTheme
 import com.nndesk.mobile.ui.components.StableTopBanner
+import com.nndesk.mobile.ui.components.OutlineActionButton
 import kotlinx.coroutines.launch
 
 /**
@@ -336,6 +344,16 @@ fun RemoteSessionScreen(
                     )
                 }
 
+                if (uiState.videoStallWarning != null) {
+                    VideoRecoveryWarningBanner(
+                        state = uiState,
+                        onRetry = controller::retryVideoCompatibility,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                    )
+                }
+
                 // 第 3 层：顶缘状态胶囊（抽屉打开时自动隐藏，彻底消除背景重影）
                 SessionTopStatusOverlay(
                     showTelemetryPill = showTelemetryPill,
@@ -487,6 +505,53 @@ fun RemoteSessionScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .padding(cutout),
+        )
+    }
+}
+
+/** 持续零输出恢复横幅：显示真实阶段/组件名，并提供一键 H.264 兼容模式入口。 */
+@Composable
+private fun VideoRecoveryWarningBanner(
+    state: RemoteSessionUiState,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = NnDeskTheme.colors
+    val shapes = NnDeskTheme.shapes
+    val stageLabel = when (state.videoRecoveryStage) {
+        1 -> "最小安全配置"
+        2 -> "软件解码器"
+        3 -> "H.264 降级"
+        4 -> "自动恢复已耗尽"
+        else -> "标准低延迟"
+    }
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shapes.card)
+            .background(colors.warningSoft)
+            .border(1.dp, colors.warning, shapes.card)
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = state.videoStallWarning.orEmpty(),
+                style = NnDeskTheme.typography.smMedium,
+                color = colors.foreground,
+            )
+            Text(
+                text = "恢复阶段：$stageLabel" +
+                    (state.activeDecoderName?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()),
+                style = NnDeskTheme.typography.micro,
+                color = colors.muted,
+            )
+        }
+        OutlineActionButton(
+            text = if (state.isRetryingVideoRecovery) "正在重试…" else "兼容模式重试",
+            onClick = onRetry,
+            enabled = !state.isRetryingVideoRecovery,
         )
     }
 }

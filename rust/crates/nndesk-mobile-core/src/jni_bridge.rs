@@ -1,8 +1,9 @@
 //! Android 极薄 JNI 零拷贝媒体与底层系统上下文初始化入口（绑定 `com.nndesk.mobile.core.NnDeskNativeBridge`）：
 //! 1. `nativeInitAndroidRuntime`：一次性持有全局 `ApplicationContext` 引用并调用 `ndk_context::initialize_android_context`，
 //!    根除 `iroh 1.5` (`netdev`) 在 Android 上枚举网络接口失败的底层根因，同时注册 `rustls` `ring` 提供器；
-//! 2. `nativeAttachVideoSurface` / `nativeDetachVideoSurface`：通过整数句柄安全查询弱引用表，绑定/同步释放 `ANativeWindow`；
-//! 3. `nativePullPlaybackPcm16` / `nativePushMicPcm16`：零堆分配 JNI 数组区域拷贝驱动 48kHz 超低延迟双向音频。
+//! 2. `nativeAttachVideoSurface` / `nativeDetachVideoSurface`：通过整数句柄安全查询弱引用表，绑定/按代次同步释放 `ANativeWindow`；
+//! 3. `nativeSetAndroidVideoCodecCapabilities`：注入 Kotlin `MediaCodecList` 实测的编解码器能力，驱动 4 档降级与真实组件选择；
+//! 4. `nativePullPlaybackPcm16` / `nativePushMicPcm16`：零堆分配 JNI 数组区域拷贝驱动 48kHz 超低延迟双向音频。
 //!
 //! @author kongweiguang
 
@@ -34,12 +35,15 @@ mod android_exports {
 
     use jni::{
         JNIEnv,
-        objects::{GlobalRef, JClass, JObject, JShortArray},
+        objects::{GlobalRef, JClass, JObject, JShortArray, JString},
         sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong},
     };
     use ndk::native_window::NativeWindow;
 
-    use crate::{server_client::ensure_rustls_ring_provider, session::lookup_session_media_engine};
+    use crate::{
+        media::android_codec::set_android_video_codec_capabilities_json,
+        server_client::ensure_rustls_ring_provider, session::lookup_session_media_engine,
+    };
 
     /// 进程级永久保活的 `ApplicationContext` JNI `GlobalRef`，确保传给 `ndk_context` 的 `jobject` 永不失效悬垂。
     static ANDROID_CONTEXT_GLOBAL: OnceLock<GlobalRef> = OnceLock::new();
@@ -118,16 +122,44 @@ mod android_exports {
         -1
     }
 
-    /// 在 `surfaceDestroyed` 回调线程同步立即停机释放 `AMediaCodec` 与 `ANativeWindow`。
+    /// 在 `surfaceDestroyed` 回调线程按 Surface 代次同步立即停机释放 `AMediaCodec` 与 `ANativeWindow`。
+    /// 传入旧 Surface 的代次时直接忽略，防止异步销毁误拆刚重绑的新 Surface。
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_nndesk_mobile_core_NnDeskNativeBridge_nativeDetachVideoSurface(
         _env: JNIEnv<'_>,
         _class: JClass<'_>,
         session_handle: jlong,
+        surface_generation: jlong,
     ) {
         if let Some(engine) = lookup_session_media_engine(session_handle) {
-            engine.detach_surface();
+            let expected_generation = (surface_generation > 0).then_some(surface_generation as u64);
+            let _ = engine.detach_surface_for_generation(expected_generation);
         }
+    }
+
+    /// 注入 Kotlin `MediaCodecList` 真实探测得到的编解码器能力 JSON（HW/SW 候选名、尺寸与帧率上限）。
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_nndesk_mobile_core_NnDeskNativeBridge_nativeSetAndroidVideoCodecCapabilities(
+        mut env: JNIEnv<'_>,
+        _class: JClass<'_>,
+        capability_json: JString<'_>,
+    ) {
+        if capability_json.is_null() {
+            return;
+        }
+        let Ok(raw) = env.get_string(&capability_json) else {
+            return;
+        };
+        let raw: String = raw.into();
+        let capabilities = set_android_video_codec_capabilities_json(&raw);
+        tracing::debug!(
+            "已注入 Android 视频解码能力：h264={} hevc={} max={}x{}@{}",
+            capabilities.h264_supported,
+            capabilities.hevc_supported,
+            capabilities.max_width,
+            capabilities.max_height,
+            capabilities.max_fps
+        );
     }
 
     /// 在 Choreographer doFrame 内同步采样当前 Surface 的 pending release 水位。

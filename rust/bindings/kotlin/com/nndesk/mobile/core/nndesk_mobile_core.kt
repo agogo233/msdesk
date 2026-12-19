@@ -1044,6 +1044,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_restore_all_remote_windows(
     ): Int
+    external fun uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_retry_video_compatibility(
+    ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_send_clipboard_text(
     ): Int
     external fun uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_send_hid_key(
@@ -1317,7 +1319,7 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_nndesk_mobile_core_fn_method_mobileremotesession_native_handle(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_nndesk_mobile_core_fn_method_mobileremotesession_notify_video_frame_rendered(`ptr`: Long,`displayId`: Int,`frameSeq`: Long,`connectionGeneration`: Long,uniffi_out_err: Pointer,
+    external fun uniffi_nndesk_mobile_core_fn_method_mobileremotesession_notify_video_frame_rendered(`ptr`: Long,`displayId`: Int,`frameSeq`: Long,`connectionGeneration`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_nndesk_mobile_core_fn_method_mobileremotesession_reconnect(`ptr`: Long,
     ): Long
@@ -1330,6 +1332,8 @@ internal object UniffiLib {
     external fun uniffi_nndesk_mobile_core_fn_method_mobileremotesession_request_input_elevation(`ptr`: Long,
     ): Long
     external fun uniffi_nndesk_mobile_core_fn_method_mobileremotesession_restore_all_remote_windows(`ptr`: Long,
+    ): Long
+    external fun uniffi_nndesk_mobile_core_fn_method_mobileremotesession_retry_video_compatibility(`ptr`: Long,
     ): Long
     external fun uniffi_nndesk_mobile_core_fn_method_mobileremotesession_send_clipboard_text(`ptr`: Long,`text`: RustBuffer.ByValue,
     ): Long
@@ -1821,6 +1825,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_restore_all_remote_windows() and 0xFFFF) != 41598) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_retry_video_compatibility() and 0xFFFF) != 37229) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_send_clipboard_text() and 0xFFFF) != 18946) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1869,7 +1876,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_set_force_relay() and 0xFFFF) != 62629) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_set_host_audio_muted() and 0xFFFF) != 49431) {
+    if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_set_host_audio_muted() and 0xFFFF) != 37186) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_nndesk_mobile_core_checksum_method_mobileremotesession_set_local_audio_muted() and 0xFFFF) != 8918) {
@@ -5582,7 +5589,7 @@ public interface MobileRemoteSessionInterface {
      * 该回执与输入/触点反馈无关；无效显示器、已关闭会话及旧代次事件不会进入当前泵。
      */
     fun `notifyVideoFrameRendered`(`displayId`: kotlin.Int, `frameSeq`: kotlin.ULong, `connectionGeneration`: kotlin.ULong)
-
+    
     /**
      * 手动触发断线重连。
      */
@@ -5615,6 +5622,11 @@ public interface MobileRemoteSessionInterface {
      * 一键强制还原被控端全部被视口调整过的窗口几何尺寸、最大化态与字号缩放。
      */
     suspend fun `restoreAllRemoteWindows`()
+    
+    /**
+     * 一键切换到 H.264 兼容软件解码并请求新关键帧（用于硬件解码持续异常时人工兜底恢复）。
+     */
+    suspend fun `retryVideoCompatibility`()
     
     /**
      * 将手机剪贴板文本同步发送至远端电脑。
@@ -5697,7 +5709,7 @@ public interface MobileRemoteSessionInterface {
     suspend fun `setForceRelay`(`enabled`: kotlin.Boolean)
     
     /**
-     * 开关被控端电脑扬声器静音运行。
+     * 开关被控端电脑扬声器静音：同一连接仅允许一个待 ACK 请求，后续点击合并为最新目标。
      */
     suspend fun `setHostAudioMuted`(`muted`: kotlin.Boolean)
     
@@ -6093,21 +6105,21 @@ open class MobileRemoteSession: Disposable, AutoCloseable, MobileRemoteSessionIn
      * 接收宿主渲染器对已实际输出视频帧的确认，推进对应代次的光标呈现边界。
      * 该回执与输入/触点反馈无关；无效显示器、已关闭会话及旧代次事件不会进入当前泵。
      */override fun `notifyVideoFrameRendered`(`displayId`: kotlin.Int, `frameSeq`: kotlin.ULong, `connectionGeneration`: kotlin.ULong)
-        =
+        = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_nndesk_mobile_core_fn_method_mobileremotesession_notify_video_frame_rendered(
         it,
-
+        
         FfiConverterInt.lower(`displayId`),
         FfiConverterULong.lower(`frameSeq`),
         FfiConverterULong.lower(`connectionGeneration`),_status)
 }
     }
+    
+    
 
-
-
-
+    
     /**
      * 手动触发断线重连。
      */
@@ -6235,6 +6247,31 @@ open class MobileRemoteSession: Disposable, AutoCloseable, MobileRemoteSessionIn
         return uniffiRustCallAsync(
         callWithHandle { uniffiHandle ->
             UniffiLib.uniffi_nndesk_mobile_core_fn_method_mobileremotesession_restore_all_remote_windows(
+                uniffiHandle,
+                
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_nndesk_mobile_core_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_nndesk_mobile_core_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.ffi_nndesk_mobile_core_rust_future_free_void(future) },
+        // lift function
+        { },
+        
+        // Error FFI converter
+        MobileException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * 一键切换到 H.264 兼容软件解码并请求新关键帧（用于硬件解码持续异常时人工兜底恢复）。
+     */
+    @Throws(MobileException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `retryVideoCompatibility`() {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_nndesk_mobile_core_fn_method_mobileremotesession_retry_video_compatibility(
                 uniffiHandle,
                 
             )
@@ -6585,7 +6622,7 @@ open class MobileRemoteSession: Disposable, AutoCloseable, MobileRemoteSessionIn
 
     
     /**
-     * 开关被控端电脑扬声器静音运行。
+     * 开关被控端电脑扬声器静音：同一连接仅允许一个待 ACK 请求，后续点击合并为最新目标。
      */
     @Throws(MobileException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
@@ -9475,14 +9512,14 @@ data class MobileEncodedVideoFrame (
     var `timestampUs`: kotlin.ULong
     , 
     var `annexBData`: kotlin.ByteArray
-    ,
+    , 
     /**
      * 渲染回执所需的线缆帧身份；代次防止旧渲染器在重连后推进新光标状态。
      */
     var `displayId`: kotlin.Int
-    ,
+    , 
     var `frameSeq`: kotlin.ULong
-    ,
+    , 
     var `connectionGeneration`: kotlin.ULong
     
 ){
@@ -10614,6 +10651,21 @@ data class MobileSessionSnapshot (
      * 当前累计注入的远端字号缩放步数（`0` 表示 `100%`）。
      */
     var `remoteFontZoomSteps`: kotlin.Int = 0 
+    , 
+    /**
+     * 视频解码器恢复阶段：0 标准低延迟、1 最小安全配置、2 显式软件解码器、3 H.264 降级、4 自动恢复耗尽。
+     */
+    var `videoRecoveryStage`: kotlin.Int = 0 
+    , 
+    /**
+     * 当前活跃解码器组件名称（Android 真实组件名或 iOS `VideoToolbox`）。
+     */
+    var `activeDecoderName`: kotlin.String? = null 
+    , 
+    /**
+     * 持续无画面时暴露给 UI 的可操作恢复告警文案（正常出帧时为 `None`）。
+     */
+    var `videoStallWarning`: kotlin.String? = null 
     
 ){
     
@@ -10661,6 +10713,9 @@ public object FfiConverterTypeMobileSessionSnapshot: FfiConverterRustBuffer<Mobi
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterInt.read(buf),
+            FfiConverterInt.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -10695,7 +10750,10 @@ public object FfiConverterTypeMobileSessionSnapshot: FfiConverterRustBuffer<Mobi
             FfiConverterBoolean.allocationSize(value.`mobileWindowFitActive`) +
             FfiConverterBoolean.allocationSize(value.`mobileWindowFitUserOverridden`) +
             FfiConverterOptionalString.allocationSize(value.`mobileWindowFitDetail`) +
-            FfiConverterInt.allocationSize(value.`remoteFontZoomSteps`)
+            FfiConverterInt.allocationSize(value.`remoteFontZoomSteps`) +
+            FfiConverterInt.allocationSize(value.`videoRecoveryStage`) +
+            FfiConverterOptionalString.allocationSize(value.`activeDecoderName`) +
+            FfiConverterOptionalString.allocationSize(value.`videoStallWarning`)
     )
 
     override fun write(value: MobileSessionSnapshot, buf: ByteBuffer) {
@@ -10730,6 +10788,9 @@ public object FfiConverterTypeMobileSessionSnapshot: FfiConverterRustBuffer<Mobi
             FfiConverterBoolean.write(value.`mobileWindowFitUserOverridden`, buf)
             FfiConverterOptionalString.write(value.`mobileWindowFitDetail`, buf)
             FfiConverterInt.write(value.`remoteFontZoomSteps`, buf)
+            FfiConverterInt.write(value.`videoRecoveryStage`, buf)
+            FfiConverterOptionalString.write(value.`activeDecoderName`, buf)
+            FfiConverterOptionalString.write(value.`videoStallWarning`, buf)
     }
 }
 
@@ -11637,6 +11698,22 @@ sealed class MobileException: kotlin.Exception() {
             get() = "reason=${ `reason` }"
     }
     
+    class InviteCodeInvalid(
+        
+        val `reason`: kotlin.String
+        ) : MobileException() {
+        override val message
+            get() = "reason=${ `reason` }"
+    }
+    
+    class RegistrationClosed(
+        
+        val `reason`: kotlin.String
+        ) : MobileException() {
+        override val message
+            get() = "reason=${ `reason` }"
+    }
+    
     class PermissionDenied(
         
         val `reason`: kotlin.String
@@ -11750,37 +11827,43 @@ public object FfiConverterTypeMobileError : FfiConverterRustBuffer<MobileExcepti
             2 -> MobileException.AuthFailed(
                 FfiConverterString.read(buf),
                 )
-            3 -> MobileException.PermissionDenied(
+            3 -> MobileException.InviteCodeInvalid(
                 FfiConverterString.read(buf),
                 )
-            4 -> MobileException.NotFound(
+            4 -> MobileException.RegistrationClosed(
                 FfiConverterString.read(buf),
                 )
-            5 -> MobileException.Conflict(
+            5 -> MobileException.PermissionDenied(
                 FfiConverterString.read(buf),
                 )
-            6 -> MobileException.Network(
+            6 -> MobileException.NotFound(
                 FfiConverterString.read(buf),
                 )
-            7 -> MobileException.Protocol(
+            7 -> MobileException.Conflict(
                 FfiConverterString.read(buf),
                 )
-            8 -> MobileException.Storage(
+            8 -> MobileException.Network(
                 FfiConverterString.read(buf),
                 )
-            9 -> MobileException.Media(
+            9 -> MobileException.Protocol(
                 FfiConverterString.read(buf),
                 )
-            10 -> MobileException.Timeout(
+            10 -> MobileException.Storage(
                 FfiConverterString.read(buf),
                 )
-            11 -> MobileException.Cancelled(
+            11 -> MobileException.Media(
                 FfiConverterString.read(buf),
                 )
-            12 -> MobileException.Unsupported(
+            12 -> MobileException.Timeout(
                 FfiConverterString.read(buf),
                 )
-            13 -> MobileException.Internal(
+            13 -> MobileException.Cancelled(
+                FfiConverterString.read(buf),
+                )
+            14 -> MobileException.Unsupported(
+                FfiConverterString.read(buf),
+                )
+            15 -> MobileException.Internal(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -11795,6 +11878,16 @@ public object FfiConverterTypeMobileError : FfiConverterRustBuffer<MobileExcepti
                 + FfiConverterString.allocationSize(value.`reason`)
             )
             is MobileException.AuthFailed -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+            is MobileException.InviteCodeInvalid -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+            is MobileException.RegistrationClosed -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
                 + FfiConverterString.allocationSize(value.`reason`)
@@ -11869,58 +11962,68 @@ public object FfiConverterTypeMobileError : FfiConverterRustBuffer<MobileExcepti
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.PermissionDenied -> {
+            is MobileException.InviteCodeInvalid -> {
                 buf.putInt(3)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.NotFound -> {
+            is MobileException.RegistrationClosed -> {
                 buf.putInt(4)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Conflict -> {
+            is MobileException.PermissionDenied -> {
                 buf.putInt(5)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Network -> {
+            is MobileException.NotFound -> {
                 buf.putInt(6)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Protocol -> {
+            is MobileException.Conflict -> {
                 buf.putInt(7)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Storage -> {
+            is MobileException.Network -> {
                 buf.putInt(8)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Media -> {
+            is MobileException.Protocol -> {
                 buf.putInt(9)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Timeout -> {
+            is MobileException.Storage -> {
                 buf.putInt(10)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Cancelled -> {
+            is MobileException.Media -> {
                 buf.putInt(11)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Unsupported -> {
+            is MobileException.Timeout -> {
                 buf.putInt(12)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
-            is MobileException.Internal -> {
+            is MobileException.Cancelled -> {
                 buf.putInt(13)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+            is MobileException.Unsupported -> {
+                buf.putInt(14)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+            is MobileException.Internal -> {
+                buf.putInt(15)
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }

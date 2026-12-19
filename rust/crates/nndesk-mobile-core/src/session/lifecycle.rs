@@ -9,7 +9,7 @@ use std::{
         Arc, LazyLock, RwLock, Weak,
         atomic::{AtomicI64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nndesk_application::{
@@ -90,6 +90,184 @@ impl Drop for MobileRemoteSession {
     }
 }
 
+/// 被控端扬声器静音的单飞状态机。每个连接最多一个已发送且待 ACK 的请求；
+/// 在途期间的连续点击只更新 `target`，由当前 ACK 或一次有界失败重试触发后续发送。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HostAudioMuteTracker {
+    confirmed: bool,
+    in_flight: Option<bool>,
+    /// 仅保存比当前 in_flight 更新的用户点击；后续发送前会转移为 in_flight。
+    target: Option<bool>,
+    generation: u64,
+    /// 标记当前请求是否来自 ACK/重连/失败后续发送，用于失败时保留最新意图。
+    in_flight_follow_up: bool,
+    /// 每个新请求最多只有一次“发送失败后立即重试”，防止死传输无限循环。
+    failure_retry_used: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct HostMuteAckTransition {
+    pub(crate) changed: bool,
+    pub(crate) follow_up: Option<bool>,
+}
+
+impl Default for HostAudioMuteTracker {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl HostAudioMuteTracker {
+    pub(crate) fn new(generation: u64) -> Self {
+        Self {
+            confirmed: false,
+            in_flight: None,
+            target: None,
+            generation,
+            in_flight_follow_up: false,
+            failure_retry_used: false,
+        }
+    }
+
+    /// 返回当前应展示的静音值（最新用户目标优先，其次是在途值，最后是已确认值）。
+    pub(crate) fn displayed(&self) -> bool {
+        self.target.or(self.in_flight).unwrap_or(self.confirmed)
+    }
+
+    /// 返回需要立即发送的值；已有在途请求时仅合并目标并返回 `None`。
+    pub(crate) fn request(&mut self, generation: u64, muted: bool) -> Option<bool> {
+        if generation != self.generation {
+            return None;
+        }
+        if self.in_flight.is_some() {
+            self.target = Some(muted);
+            None
+        } else {
+            // 新的用户请求重新获得一次失败重试额度，不会继承上一个已耗尽请求的状态。
+            self.target = None;
+            self.in_flight = Some(muted);
+            self.in_flight_follow_up = false;
+            self.failure_retry_used = false;
+            Some(muted)
+        }
+    }
+
+    /// 发送失败时保留较新的用户意图，并最多武装一次立即后续发送。
+    pub(crate) fn mark_send_failed(&mut self, generation: u64) -> HostMuteAckTransition {
+        self.mark_send_failed_with_policy(generation, true)
+    }
+
+    /// `allow_follow_up=false` 用于有界循环的最后一次失败，只保留意图而不再武装发送。
+    pub(crate) fn mark_send_failed_with_policy(
+        &mut self,
+        generation: u64,
+        allow_follow_up: bool,
+    ) -> HostMuteAckTransition {
+        if generation != self.generation {
+            return HostMuteAckTransition::default();
+        }
+        let before_confirmed = self.confirmed;
+        let before_displayed = self.displayed();
+        let was_follow_up = self.in_flight_follow_up;
+        let retry_used = self.failure_retry_used;
+        let Some(failed) = self.in_flight.take() else {
+            return HostMuteAckTransition::default();
+        };
+        self.in_flight_follow_up = false;
+
+        // target 一定比 failed 更新；若 failed 本身就是后续请求，它也是尚未确认的用户意图。
+        let candidate = self
+            .target
+            .take()
+            .or(if was_follow_up { Some(failed) } else { None })
+            .filter(|next| *next != self.confirmed);
+        let mut follow_up = None;
+        if allow_follow_up && !retry_used {
+            if let Some(next) = candidate {
+                self.failure_retry_used = true;
+                self.in_flight = Some(next);
+                self.in_flight_follow_up = true;
+                follow_up = Some(next);
+            }
+        } else if let Some(next) = candidate {
+            // 不立即重发，但保留给真正的新连接；不会在死传输上形成重试风暴。
+            self.target = Some(next);
+        }
+
+        HostMuteAckTransition {
+            changed: before_confirmed != self.confirmed || before_displayed != self.displayed(),
+            follow_up,
+        }
+    }
+
+    /// 只消费当前连接、当前在途请求的 ACK；有合并目标时返回且仅返回一个后续发送值。
+    pub(crate) fn on_ack(&mut self, generation: u64, accepted: bool) -> HostMuteAckTransition {
+        if generation != self.generation {
+            return HostMuteAckTransition::default();
+        }
+        let before_confirmed = self.confirmed;
+        let before_displayed = self.displayed();
+        let Some(requested) = self.in_flight.take() else {
+            return HostMuteAckTransition::default();
+        };
+        self.in_flight_follow_up = false;
+        self.failure_retry_used = false;
+        if accepted {
+            self.confirmed = requested;
+        }
+        let follow_up = match self.target.take() {
+            Some(next) if next != self.confirmed => {
+                self.in_flight = Some(next);
+                self.in_flight_follow_up = true;
+                Some(next)
+            }
+            _ => None,
+        };
+        HostMuteAckTransition {
+            changed: before_confirmed != self.confirmed || before_displayed != self.displayed(),
+            follow_up,
+        }
+    }
+
+    /// 保留用户尚未确认的意图，只取消旧连接的在途发送；新连接就绪后再重新武装。
+    fn preserve_explicit_target(&mut self) {
+        let intended = self.target.or(self.in_flight);
+        self.in_flight = None;
+        self.in_flight_follow_up = false;
+        self.target = intended.filter(|next| *next != self.confirmed);
+    }
+
+    /// 连接代次变化时丢弃旧 ACK 的消费权，但保留尚未确认的用户静音意图。
+    pub(crate) fn reset_for_connection(&mut self, generation: u64) -> bool {
+        let before = self.displayed();
+        self.generation = generation;
+        self.failure_retry_used = false;
+        self.preserve_explicit_target();
+        before != self.displayed()
+    }
+
+    pub(crate) fn clear_pending(&mut self) -> bool {
+        let before = self.displayed();
+        self.preserve_explicit_target();
+        before != self.displayed()
+    }
+
+    /// 新控制通道就绪后，最多把一个保留目标重新武装为单飞请求。
+    pub(crate) fn rearm_pending_target(&mut self, generation: u64) -> Option<bool> {
+        if generation != self.generation || self.in_flight.is_some() {
+            return None;
+        }
+        let next = self.target.take().filter(|next| *next != self.confirmed)?;
+        self.in_flight = Some(next);
+        self.in_flight_follow_up = true;
+        Some(next)
+    }
+
+    pub(crate) fn can_send_follow_up(&self, generation: u64, muted: bool) -> bool {
+        generation == self.generation && self.in_flight == Some(muted)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct SessionUiMirrorState {
     pub(crate) interaction_mode: MobileInteractionMode,
@@ -97,7 +275,7 @@ pub(crate) struct SessionUiMirrorState {
     pub(crate) adaptive: AdaptiveDisplayState,
     pub(crate) window_fit: MobileWindowFitState,
     pub(crate) mic_passthrough_enabled: bool,
-    pub(crate) host_audio_muted: bool,
+    pub(crate) host_audio_mute: HostAudioMuteTracker,
     pub(crate) privacy_curtain_enabled: bool,
     pub(crate) auto_lock_on_disconnect: bool,
     pub(crate) connect_request: ViewerConnectRequest,
@@ -248,6 +426,8 @@ impl MobileRemoteSession {
             )
         };
         let (media_w, media_h, media_codec, _) = self.media_engine.video_telemetry_meta();
+        let (video_recovery_stage, active_decoder_name, video_stall_warning) =
+            self.media_engine.video_recovery_status(Instant::now());
         let (video_width, video_height, adjustment_reasons) = match &core.negotiated {
             Some(neg) => {
                 let w = if media_codec.is_some() && media_w > 0 {
@@ -325,7 +505,7 @@ impl MobileRemoteSession {
             force_relay: core.force_relay,
             local_audio_muted: self.media_engine.audio().is_local_muted(),
             mic_passthrough_enabled: mirror.mic_passthrough_enabled,
-            host_audio_muted: mirror.host_audio_muted,
+            host_audio_muted: mirror.host_audio_mute.displayed(),
             privacy_curtain_enabled: mirror.privacy_curtain_enabled,
             auto_lock_on_disconnect: mirror.auto_lock_on_disconnect,
             capabilities,
@@ -337,7 +517,20 @@ impl MobileRemoteSession {
             mobile_window_fit_user_overridden: mirror.window_fit.user_overridden,
             mobile_window_fit_detail: mirror.window_fit.detail,
             remote_font_zoom_steps: mirror.window_fit.font_zoom_steps,
+            video_recovery_stage,
+            active_decoder_name,
+            video_stall_warning,
         }
+    }
+
+    /// 处理当前连接的 `SystemControlAck(MuteHostAudio)`，返回状态变化及最多一个合并后续请求。
+    pub(crate) fn apply_host_audio_mute_ack(
+        &self,
+        accepted: bool,
+        generation: u64,
+    ) -> HostMuteAckTransition {
+        let mut guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
+        guard.host_audio_mute.on_ack(generation, accepted)
     }
 
     /// 发送任意 Plane 0 控制消息。
@@ -482,5 +675,108 @@ impl MobileRemoteSession {
     /// 返回当前会话的目标节点公钥标识。
     pub(crate) fn target_endpoint(&self) -> EndpointIdentity {
         self.orchestrator.snapshot().target_endpoint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HostAudioMuteTracker;
+
+    #[test]
+    fn host_audio_mute_ack_rejection_rolls_back_and_send_failure_restores_previous_value() {
+        let mut tracker = HostAudioMuteTracker::new(7);
+        assert_eq!(tracker.request(7, true), Some(true));
+        assert!(tracker.displayed());
+        let rejected = tracker.on_ack(7, false);
+        assert!(rejected.changed);
+        assert_eq!(rejected.follow_up, None);
+        assert!(!tracker.displayed());
+
+        assert_eq!(tracker.request(7, true), Some(true));
+        let failed = tracker.mark_send_failed(7);
+        assert!(failed.changed);
+        assert_eq!(failed.follow_up, None);
+        assert!(!tracker.displayed());
+        let duplicate = tracker.mark_send_failed(7);
+        assert!(!duplicate.changed);
+        assert_eq!(duplicate.follow_up, None);
+    }
+
+    #[test]
+    fn mute_taps_coalesce_into_one_follow_up_and_stale_generations_are_ignored() {
+        let mut tracker = HostAudioMuteTracker::new(7);
+        assert_eq!(tracker.request(7, true), Some(true));
+        assert_eq!(tracker.request(7, false), None);
+        assert_eq!(tracker.request(7, false), None);
+        assert!(!tracker.displayed());
+
+        let first = tracker.on_ack(7, true);
+        assert!(first.changed);
+        assert_eq!(first.follow_up, Some(false));
+        assert!(tracker.confirmed);
+        assert!(tracker.can_send_follow_up(7, false));
+        assert!(!tracker.can_send_follow_up(8, false));
+
+        let second = tracker.on_ack(7, false);
+        assert!(second.changed);
+        assert_eq!(second.follow_up, None);
+        assert!(tracker.displayed());
+        assert_eq!(tracker.on_ack(8, true), Default::default());
+
+        assert_eq!(tracker.request(8, true), None);
+        assert!(!tracker.reset_for_connection(8));
+        assert_eq!(tracker.request(8, false), Some(false));
+        assert!(!tracker.reset_for_connection(9));
+        assert_eq!(tracker.rearm_pending_target(9), Some(false));
+        assert_eq!(tracker.rearm_pending_target(9), None);
+        assert_eq!(tracker.on_ack(8, true), Default::default());
+        let reconnected_ack = tracker.on_ack(9, true);
+        assert_eq!(reconnected_ack.follow_up, None);
+        assert!(!tracker.displayed());
+    }
+
+    #[test]
+    fn rapid_taps_survive_send_failure_with_only_one_bounded_retry() {
+        let mut tracker = HostAudioMuteTracker::new(7);
+        assert_eq!(tracker.request(7, true), Some(true));
+        assert_eq!(tracker.on_ack(7, true).follow_up, None);
+        assert!(tracker.confirmed);
+
+        // 模拟 send_raw_control(true) 返回 Err，且失败前用户已快速点击 false。
+        assert_eq!(tracker.request(7, true), Some(true));
+        assert_eq!(tracker.request(7, false), None);
+        let first = tracker.mark_send_failed(7);
+        assert_eq!(first.follow_up, Some(false));
+        assert!(tracker.can_send_follow_up(7, false));
+        assert!(tracker.confirmed);
+        assert!(!tracker.displayed());
+
+        // 有界循环的最后一次失败不再武装发送，但保留目标供新连接重臂。
+        let second = tracker.mark_send_failed_with_policy(7, false);
+        assert_eq!(second.follow_up, None);
+        assert!(!tracker.can_send_follow_up(7, false));
+        assert!(tracker.confirmed);
+        assert!(!tracker.displayed());
+        assert_eq!(tracker.target, Some(false));
+        assert_eq!(tracker.rearm_pending_target(7), Some(false));
+        assert_eq!(tracker.rearm_pending_target(7), None);
+        let third = tracker.mark_send_failed_with_policy(7, false);
+        assert_eq!(third.follow_up, None);
+    }
+
+    #[test]
+    fn reconnect_preserves_lost_ack_intent_and_rearms_only_one_send() {
+        let mut tracker = HostAudioMuteTracker::new(3);
+        assert_eq!(tracker.request(3, true), Some(true));
+        assert!(!tracker.clear_pending());
+        assert!(tracker.displayed());
+
+        assert!(!tracker.reset_for_connection(4));
+        assert_eq!(tracker.rearm_pending_target(4), Some(true));
+        assert_eq!(tracker.rearm_pending_target(4), None);
+        assert_eq!(tracker.on_ack(3, true), Default::default());
+        let accepted = tracker.on_ack(4, true);
+        assert_eq!(accepted.follow_up, None);
+        assert!(tracker.displayed());
     }
 }

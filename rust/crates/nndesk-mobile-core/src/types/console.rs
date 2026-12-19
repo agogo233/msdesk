@@ -295,6 +295,22 @@ impl MobileQualityPreset {
         audio_enabled: bool,
         clipboard_sync: bool,
     ) -> StreamProfile {
+        self.into_stream_profile_with_preferred_codec(
+            target_fps,
+            audio_enabled,
+            clipboard_sync,
+            VideoCodecKind::Hevc,
+        )
+    }
+
+    /// 允许指定首选编码器的档位转换入口：设备不支持 HEVC 或会话已锁定 H.264 时不得回飘回 HEVC。
+    pub fn into_stream_profile_with_preferred_codec(
+        self,
+        target_fps: u16,
+        audio_enabled: bool,
+        clipboard_sync: bool,
+        preferred_codec: VideoCodecKind,
+    ) -> StreamProfile {
         let clamped_fps = target_fps.clamp(15, 120);
         let (quality_preset, min_kbps, max_kbps) = match self {
             Self::Auto => (QualityPreset::Balanced, 1_500, 20_000),
@@ -307,7 +323,7 @@ impl MobileQualityPreset {
             target_fps: clamped_fps,
             min_bitrate_kbps: min_kbps,
             max_bitrate_kbps: max_kbps,
-            preferred_codec: VideoCodecKind::Hevc,
+            preferred_codec,
             chroma: ChromaSubsampling::Yuv420,
             color_depth: ColorDepth::Bit8,
             cursor_mode: CursorMode::DesktopLocal,

@@ -12,7 +12,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use nndesk_application::ports::{storage::SecretVault, transport::PeerAddress};
+use nndesk_application::ports::{
+    storage::{DeviceRepository, SecretVault},
+    transport::PeerAddress,
+};
 use nndesk_domain::EndpointIdentity;
 use nndesk_infrastructure::{EncryptedSecretVault, SqliteDeviceRepository};
 use nndesk_transport::CustomRelayHint;
@@ -21,14 +24,14 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::MobileError,
     security_adapter::DiagnosticLogBuffer,
-    server_client::{MobileServerClient, parse_pem_certs_to_der},
+    server_client::{MobileServerClient, normalize_registration_mode, parse_pem_certs_to_der},
     types::{MobileAccountSnapshot, MobileServerProbe},
 };
 
 pub(super) const MOBILE_ACCOUNT_VAULT_KEY: &str = "nndesk/mobile/account/session/v1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct StoredMobileAccount {
+pub(crate) struct StoredMobileAccount {
     pub(super) server_url: String,
     pub(super) username: String,
     pub(super) token: String,
@@ -52,6 +55,8 @@ pub(super) struct StoredMobileAccount {
 #[derive(Default)]
 pub(super) struct AccountMemoryState {
     pub(super) session: Option<StoredMobileAccount>,
+    /// 健康元数据所属的自建服；禁止把另一台服务器的中继混入当前会话。
+    pub(super) discovered_server_url: Option<String>,
     pub(super) discovered_relay_url: Option<String>,
     pub(super) discovered_quic_port: Option<u16>,
     pub(super) discovered_stun_ports: Option<[u16; 2]>,
@@ -61,6 +66,24 @@ pub(super) struct AccountMemoryState {
     pub(super) legacy_server_mode: bool,
     pub(super) peer_hints: HashMap<String, PeerAddress>,
     pub(super) trusted_host_endpoints: HashSet<String>,
+}
+
+/// 比较自建服 URL 时忽略首尾空白及末尾斜杠，避免同服元数据被误判为跨服数据。
+pub(super) fn same_server_url(left: &str, right: &str) -> bool {
+    left.trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(right.trim().trim_end_matches('/'))
+}
+
+/// 只有健康元数据与当前会话属于同一自建服时，才允许它作为当前会话的补充中继提示。
+pub(super) fn discovered_matches_session(
+    state: &AccountMemoryState,
+    session: &StoredMobileAccount,
+) -> bool {
+    state
+        .discovered_server_url
+        .as_deref()
+        .is_some_and(|url| same_server_url(url, &session.server_url))
 }
 
 /// 旧版健康接口仅通告单一 QAD 端口，迁移为绑定当前中继 URL 的逐中继状态；
@@ -82,11 +105,13 @@ fn apply_legacy_qad(hint: &mut CustomRelayHint, relay_url: Option<&str>, port: O
 /// 移动端账号同步与云端节点寻址提示协调器。
 pub struct MobileAccountManager {
     pub(super) api: MobileServerClient,
-    pub(super) vault: Arc<EncryptedSecretVault>,
-    pub(super) device_repo: Arc<SqliteDeviceRepository>,
+    pub(super) vault: Arc<dyn SecretVault>,
+    pub(super) device_repo: Arc<dyn DeviceRepository>,
     pub(super) diagnostics: Arc<DiagnosticLogBuffer>,
     pub(super) local_endpoint: EndpointIdentity,
     pub(super) client_os: String,
+    /// 同一管理器内的设备/Vault 补偿事务串行执行，避免并发同步覆盖彼此的回滚快照。
+    pub(super) sync_lock: tokio::sync::Mutex<()>,
     pub(super) state: Mutex<AccountMemoryState>,
 }
 
@@ -106,6 +131,7 @@ impl MobileAccountManager {
             diagnostics,
             local_endpoint,
             client_os,
+            sync_lock: tokio::sync::Mutex::new(()),
             state: Mutex::new(AccountMemoryState::default()),
         })
     }
@@ -145,6 +171,7 @@ impl MobileAccountManager {
         };
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.discovered_relay_url = stored.relay_url.clone();
+        guard.discovered_server_url = Some(stored.server_url.clone());
         guard.discovered_quic_port = stored.relay_quic_port;
         guard.discovered_stun_ports = stored.relay_stun_ports;
         guard.discovered_cert_pem = stored.relay_quic_cert_pem.clone();
@@ -243,6 +270,19 @@ impl MobileAccountManager {
         } else {
             "同账号免密已就绪"
         };
+        let use_discovered = discovered_matches_session(&guard, sess);
+        let relay_url = sess.relay_url.clone().or_else(|| {
+            if use_discovered {
+                guard.discovered_relay_url.clone()
+            } else {
+                None
+            }
+        });
+        let relay_quic_port = sess.relay_quic_port.or(if use_discovered {
+            guard.discovered_quic_port
+        } else {
+            None
+        });
         MobileAccountSnapshot {
             signed_in: true,
             username: Some(sess.username.clone()),
@@ -250,14 +290,8 @@ impl MobileAccountManager {
             sync_summary: format!("已同步 {} 台电脑 · {}", guard.synced_host_count, mode_note),
             synced_host_count: guard.synced_host_count as i32,
             last_synced_unix_secs: guard.last_synced_unix_secs,
-            advertised_relay_url: sess
-                .relay_url
-                .clone()
-                .or_else(|| guard.discovered_relay_url.clone()),
-            relay_quic_port: sess
-                .relay_quic_port
-                .or(guard.discovered_quic_port)
-                .map(i32::from),
+            advertised_relay_url: relay_url,
+            relay_quic_port: relay_quic_port.map(i32::from),
         }
     }
 
@@ -273,22 +307,36 @@ impl MobileAccountManager {
     /// STUN 域名留给端点绑定时解析，避免在账号状态锁内等待 DNS。
     pub fn advertised_custom_relay(&self) -> (Option<String>, CustomRelayHint) {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let (relay_url, stun_ports) = if let Some(url) = &guard.discovered_relay_url {
-            (Some(url.clone()), guard.discovered_stun_ports)
-        } else if let Some(session) = &guard.session {
-            (session.relay_url.clone(), session.relay_stun_ports)
+        let (relay_url, stun_ports, quic_port, cert_pem) = if let Some(session) = &guard.session {
+            if discovered_matches_session(&guard, session) {
+                (
+                    session
+                        .relay_url
+                        .clone()
+                        .or_else(|| guard.discovered_relay_url.clone()),
+                    session.relay_stun_ports.or(guard.discovered_stun_ports),
+                    session.relay_quic_port.or(guard.discovered_quic_port),
+                    session
+                        .relay_quic_cert_pem
+                        .as_deref()
+                        .or(guard.discovered_cert_pem.as_deref()),
+                )
+            } else {
+                (
+                    session.relay_url.clone(),
+                    session.relay_stun_ports,
+                    session.relay_quic_port,
+                    session.relay_quic_cert_pem.as_deref(),
+                )
+            }
         } else {
-            (None, None)
+            (
+                guard.discovered_relay_url.clone(),
+                guard.discovered_stun_ports,
+                guard.discovered_quic_port,
+                guard.discovered_cert_pem.as_deref(),
+            )
         };
-        let quic_port = guard
-            .discovered_quic_port
-            .or_else(|| guard.session.as_ref().and_then(|s| s.relay_quic_port));
-        let cert_pem = guard.discovered_cert_pem.as_deref().or_else(|| {
-            guard
-                .session
-                .as_ref()
-                .and_then(|s| s.relay_quic_cert_pem.as_deref())
-        });
         let mut hint = CustomRelayHint::from_stun_ports(relay_url.as_deref(), stun_ports);
         hint.extra_root_certs_der = parse_pem_certs_to_der(cert_pem);
         apply_legacy_qad(&mut hint, relay_url.as_deref(), quic_port);
@@ -320,40 +368,40 @@ impl MobileAccountManager {
         Ok(MobileServerProbe {
             latency_ms: latency_ms.min(i32::MAX as u32) as i32,
             server_version: health.version,
-            registration_mode: health.registration_mode,
+            registration_mode: normalize_registration_mode(&health.registration_mode).to_owned(),
             relay_status,
             relay_url: health.relay_url,
             relay_quic_port: health.relay_quic_port.map(i32::from),
         })
     }
 
-    /// 登录自建服账号并持久化令牌与中继证书提示。
-    pub async fn authenticate_login(
+    /// 登录自建服账号并暂存凭据；只有后续注册、同步和 Vault 持久化全部成功才提交会话。
+    pub(crate) async fn authenticate_login(
         &self,
         server_url: &str,
         username: &str,
         password: &str,
-    ) -> Result<(), MobileError> {
+    ) -> Result<StoredMobileAccount, MobileError> {
         let clean_url = MobileServerClient::normalize_base_url(server_url)?;
         let client = self.client_for_current_certs();
         let auth = client.login_account(&clean_url, username, password).await?;
-        self.finish_authenticate_and_persist(&clean_url, auth).await
+        self.stage_authenticated_account(&clean_url, auth).await
     }
 
-    /// 注册自建服新账号并持久化令牌与中继证书提示。
-    pub async fn authenticate_register(
+    /// 注册自建服新账号并暂存凭据；提交时机与登录共用同一条事务边界。
+    pub(crate) async fn authenticate_register(
         &self,
         server_url: &str,
         username: &str,
         password: &str,
         invite_code: Option<&str>,
-    ) -> Result<(), MobileError> {
+    ) -> Result<StoredMobileAccount, MobileError> {
         let clean_url = MobileServerClient::normalize_base_url(server_url)?;
         let client = self.client_for_current_certs();
         let auth = client
             .register_account(&clean_url, username, password, invite_code)
             .await?;
-        self.finish_authenticate_and_persist(&clean_url, auth).await
+        self.stage_authenticated_account(&clean_url, auth).await
     }
 
     /// 退出账号登录：先调用 `DELETE /api/v1/devices/{local_endpoint}` 撤销服务端免密信任白名单，

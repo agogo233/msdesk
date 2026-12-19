@@ -270,6 +270,12 @@ public struct SessionSnapshot: Equatable, Sendable {
     public var mobileWindowFitUserOverridden: Bool
     public var mobileWindowFitDetail: String?
     public var remoteFontZoomSteps: Int32
+    /// 视频解码恢复阶段（0 标准、1 最小配置、2 软件解码、3 H.264 降级、4 耗尽）。
+    public var videoRecoveryStage: Int32
+    /// 当前真实解码器组件名。
+    public var activeDecoderName: String?
+    /// 持续零输出时的可操作恢复告警。
+    public var videoStallWarning: String?
 
     public init(
         sessionId: String = "",
@@ -302,7 +308,10 @@ public struct SessionSnapshot: Equatable, Sendable {
         mobileWindowFitActive: Bool = false,
         mobileWindowFitUserOverridden: Bool = false,
         mobileWindowFitDetail: String? = nil,
-        remoteFontZoomSteps: Int32 = 0
+        remoteFontZoomSteps: Int32 = 0,
+        videoRecoveryStage: Int32 = 0,
+        activeDecoderName: String? = nil,
+        videoStallWarning: String? = nil
     ) {
         self.sessionId = sessionId
         self.phase = phase
@@ -335,6 +344,14 @@ public struct SessionSnapshot: Equatable, Sendable {
         self.mobileWindowFitUserOverridden = mobileWindowFitUserOverridden
         self.mobileWindowFitDetail = mobileWindowFitDetail
         self.remoteFontZoomSteps = remoteFontZoomSteps
+        self.videoRecoveryStage = videoRecoveryStage
+        self.activeDecoderName = activeDecoderName
+        self.videoStallWarning = videoStallWarning
+    }
+
+    /// 与 Android `canMutateRemote` 同口径：完整授权且非本地观看模式才允许远端变更。
+    public var canMutateRemote: Bool {
+        grantedFullControl && interactionMode != .viewOnly
     }
 
     /// 控制中心头栏第 1 行网络与帧率摘要（零截断展示，如 `LAN P2P · 11ms · 60fps`）。

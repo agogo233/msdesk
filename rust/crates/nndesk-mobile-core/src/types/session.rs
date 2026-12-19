@@ -362,6 +362,15 @@ pub struct MobileSessionSnapshot {
     /// 当前累计注入的远端字号缩放步数（`0` 表示 `100%`）。
     #[uniffi(default = 0)]
     pub remote_font_zoom_steps: i32,
+    /// 视频解码器恢复阶段：0 标准低延迟、1 最小安全配置、2 显式软件解码器、3 H.264 降级、4 自动恢复耗尽。
+    #[uniffi(default = 0)]
+    pub video_recovery_stage: i32,
+    /// 当前活跃解码器组件名称（Android 真实组件名或 iOS `VideoToolbox`）。
+    #[uniffi(default = None)]
+    pub active_decoder_name: Option<String>,
+    /// 持续无画面时暴露给 UI 的可操作恢复告警文案（正常出帧时为 `None`）。
+    #[uniffi(default = None)]
+    pub video_stall_warning: Option<String>,
 }
 
 /// 远端硬件光标位图快照（RGBA8888 字节数组，供 Compose 0ms 绘制）。

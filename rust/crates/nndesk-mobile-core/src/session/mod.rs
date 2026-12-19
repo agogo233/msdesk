@@ -43,6 +43,14 @@ use crate::{
     },
 };
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingVideoRecovery {
+    pub(crate) action: crate::media::VideoRecoveryAction,
+    pub(crate) display_id: u16,
+    pub(crate) attempts: u32,
+    pub(crate) next_attempt_at: Instant,
+}
+
 /// 移动端活跃远控会话对象（UniFFI 导出）。
 #[derive(uniffi::Object)]
 pub struct MobileRemoteSession {
@@ -59,6 +67,12 @@ pub struct MobileRemoteSession {
     pub(crate) service_takeover_attempt: AtomicU32,
     pub(crate) service_takeover_in_flight: AtomicBool,
     pub(crate) reconnect_mutex: tokio::sync::Mutex<()>,
+    /// 质量档位与 H.264 降级共用同一 profile 更新锁，避免后写覆盖先写。
+    pub(crate) profile_update_mutex: tokio::sync::Mutex<()>,
+    /// 失败的降级协商在此保留有界退避重试，成功前不丢弃活动 HEVC。
+    pub(crate) pending_video_recovery: Mutex<Option<PendingVideoRecovery>>,
+    /// 底层 mute 发送串行化；用户意图由 mirror 中的单飞 tracker 合并，快速点击不会被发送锁阻塞。
+    pub(crate) host_audio_mute_send_mutex: tokio::sync::Mutex<()>,
     pub(crate) mirror: Mutex<SessionUiMirrorState>,
     pub(crate) input_tx: mpsc::UnboundedSender<NonBlockingInputCmd>,
     pub(crate) latest_rtt_ms: AtomicU32,
@@ -330,6 +344,14 @@ impl MobileRemoteSession {
             .await
     }
 
+    /// 一键切换到 H.264 兼容软件解码并请求新关键帧（用于硬件解码持续异常时人工兜底恢复）。
+    pub async fn retry_video_compatibility(self: Arc<Self>) -> Result<(), MobileError> {
+        let s = Arc::clone(&self);
+        self.runtime
+            .spawn_on_tokio(async move { s.trigger_video_compatibility_retry().await })
+            .await
+    }
+
     /// 切换手机本地播放静音。
     pub async fn set_local_audio_muted(self: Arc<Self>, muted: bool) -> Result<(), MobileError> {
         self.media_engine.audio().set_local_muted(muted);
@@ -355,18 +377,23 @@ impl MobileRemoteSession {
             .await
     }
 
-    /// 开关被控端电脑扬声器静音运行。
+    /// 开关被控端电脑扬声器静音：同一连接仅允许一个待 ACK 请求，后续点击合并为最新目标。
     pub async fn set_host_audio_muted(self: Arc<Self>, muted: bool) -> Result<(), MobileError> {
         let s = Arc::clone(&self);
         self.runtime
             .spawn_on_tokio(async move {
-                s.send_raw_control(ControlMessage::MuteHostAudio { muted })
-                    .await?;
-                s.mirror
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .host_audio_muted = muted;
+                let generation = s.orchestrator.snapshot().generation.0;
+                s.ensure_remote_mutation_permitted("切换被控端扬声器静音")?;
+                // 先登记用户意图，再串行化底层发送；快速后续点击才能在首个 ACK 前合并，而不是排队等发送完成。
+                let to_send = {
+                    let mut guard = s.mirror.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.host_audio_mute.request(generation, muted)
+                };
                 s.emit_snapshot_changed();
+                if let Some(value) = to_send {
+                    // 与 ACK 后续发送共用同一有界失败处理，避免初次发送路径绕过重试额度。
+                    s.send_host_audio_mute_follow_up(value, generation).await?;
+                }
                 Ok(())
             })
             .await

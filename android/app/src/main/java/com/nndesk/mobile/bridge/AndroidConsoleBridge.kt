@@ -30,6 +30,8 @@ interface MobileRuntimeBackend {
     val state: StateFlow<ConsoleUiState>
     fun syncPreferences(preferences: MobilePreferencesUi)
     fun onNetworkChanged()
+    /** 服务端输入草稿变化；默认无操作，生产后端用于作废旧探测代次。 */
+    fun onServerUrlDraftChanged(serverUrl: String) {}
     fun setLanDiscoveryEnabled(enabled: Boolean)
     fun refreshDevices()
     fun renameDevice(deviceId: String, newName: String)
@@ -270,6 +272,10 @@ class AndroidConsoleBridge(
     }
 
     override fun probeServer(serverUrl: String) = withBackendOrRetry { it.probeServer(serverUrl) }
+
+    override fun onServerUrlDraftChanged(serverUrl: String) {
+        backendRef?.onServerUrlDraftChanged(serverUrl)
+    }
 
     override fun loginAccount(serverUrl: String, username: String, password: String) {
         updatePreferences { it.copy(serverUrl = serverUrl.trim()) }

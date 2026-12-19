@@ -41,6 +41,8 @@ public final class RemoteSessionStore {
     public internal(set) var inputElevationRequired: Bool = false
     /// 是否正在等待被控端确认系统服务提权（防重复点击请求）。
     public internal(set) var inputElevationInFlight: Bool = false
+    /// 是否正在执行兼容模式重试；MainActor 单飞守卫防止快速连点重复重置解码器。
+    public internal(set) var isRetryingVideoRecovery: Bool = false
     /// 被控端高权限系统服务已就绪并触发平滑移交重连过渡标记。
     public internal(set) var serviceTakeoverReconnecting: Bool = false
     /// 最近一次从远端电脑同步到达的剪贴板文本。

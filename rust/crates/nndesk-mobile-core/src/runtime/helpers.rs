@@ -204,8 +204,7 @@ impl MobileCoreRuntime {
         Ok(self.directory.delete_device(id).await?)
     }
 
-    /// 登录自建服账号：先完成鉴权与 `/api/v1/health` 证书采集，立即重绑自定义中继，
-    /// 再采样重绑后的最新本地 UDP 端口与 QAD 公网地址执行设备注册与同步。
+    /// 登录自建服账号：健康元数据先暂存，注册、主机同步和 Vault 全部成功后才提交并重绑中继。
     pub(crate) async fn login_account_inner(
         &self,
         server_url: &str,
@@ -213,19 +212,20 @@ impl MobileCoreRuntime {
         password: &str,
     ) -> Result<MobileAccountSnapshot, MobileError> {
         let dev_name = self.current_device_name();
-        self.account
+        let staged = self
+            .account
             .authenticate_login(server_url, username, password)
             .await?;
-        self.reapply_custom_relay_if_needed().await;
         let local_addr = self.transport_hub.local_peer_address();
         self.account
-            .sync_devices_internal(&dev_name, &local_addr)
+            .sync_staged_devices_internal(staged, &dev_name, &local_addr)
             .await?;
+        // 只有完整提交成功后才允许新中继影响当前传输；失败路径保留原会话 A 的中继。
+        self.reapply_custom_relay_if_needed().await;
         Ok(self.account.snapshot())
     }
 
-    /// 注册自建服新账号：先完成鉴权与 `/api/v1/health` 证书采集，立即重绑自定义中继，
-    /// 再采样重绑后的最新本地 UDP 端口与 QAD 公网地址执行设备注册与同步。
+    /// 注册自建服新账号：与登录共用同一提交边界，同步和 Vault 成功后才应用新中继。
     pub(crate) async fn register_account_inner(
         &self,
         server_url: &str,
@@ -234,14 +234,15 @@ impl MobileCoreRuntime {
         invite_code: Option<&str>,
     ) -> Result<MobileAccountSnapshot, MobileError> {
         let dev_name = self.current_device_name();
-        self.account
+        let staged = self
+            .account
             .authenticate_register(server_url, username, password, invite_code)
             .await?;
-        self.reapply_custom_relay_if_needed().await;
         let local_addr = self.transport_hub.local_peer_address();
         self.account
-            .sync_devices_internal(&dev_name, &local_addr)
+            .sync_staged_devices_internal(staged, &dev_name, &local_addr)
             .await?;
+        self.reapply_custom_relay_if_needed().await;
         Ok(self.account.snapshot())
     }
 

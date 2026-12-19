@@ -124,20 +124,74 @@ extension ConsoleStore {
 
     // MARK: - 自建服账号与设置持久化
 
+    private func normalizedAccountUrl(_ raw: String) -> String {
+        normalizedRegistrationServerUrl(raw)
+    }
+
+    /// 当前输入 URL 对应的有效策略；草稿 URL 变化后自动回退 `.unknown`。
+    public var effectiveRegistrationMode: RegistrationMode {
+        let draft = normalizedAccountUrl(serverUrlDraft)
+        guard !draft.isEmpty, probedServerUrl == draft else { return .unknown }
+        if registrationErrorCode == RegistrationPolicy.registrationClosed { return .closed }
+        if registrationErrorCode == RegistrationPolicy.inviteCodeInvalid { return .invite }
+        return registrationMode
+    }
+
+    public var effectiveRegistrationErrorCode: String? {
+        let draft = normalizedAccountUrl(serverUrlDraft)
+        guard !draft.isEmpty, probedServerUrl == draft else { return nil }
+        return registrationErrorCode
+    }
+
     public func probeServer() async {
         guard let backend else { return }
-        let url = serverUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = normalizedAccountUrl(serverUrlDraft)
+        let generation = accountAuthGeneration &+ 1
+        accountAuthGeneration = generation
+        // 新探测使旧认证失效；旧认证的 defer 不能把新操作的忙碌状态卡住。
+        isAccountBusy = false
         guard !url.isEmpty else {
+            registrationState = RegistrationPolicyState(generation: generation)
+            isProbingServer = false
+            serverProbe = nil
             accountError = "请填写自建服务器地址"
             return
         }
+        registrationState = RegistrationPolicyState(
+            normalizedUrl: url,
+            generation: generation
+        )
         isProbingServer = true
         accountError = nil
-        defer { isProbingServer = false }
+        serverProbe = nil
+        defer {
+            if registrationState.generation == generation {
+                isProbingServer = false
+            }
+        }
         do {
-            serverProbe = try await backend.probeServer(serverUrl: url)
+            let probe = try await backend.probeServer(serverUrl: url)
+            // Generation + normalized URL + current draft 三重校验，迟到的旧探测不得污染新服状态。
+            guard accountAuthGeneration == generation,
+                  registrationState.generation == generation,
+                  registrationState.normalizedUrl == url,
+                  normalizedAccountUrl(serverUrlDraft) == url else { return }
+            serverProbe = probe
+            registrationState = RegistrationPolicyState(
+                normalizedUrl: url,
+                mode: RegistrationMode.from(probe.registrationMode),
+                generation: generation
+            )
         } catch {
+            guard accountAuthGeneration == generation,
+                  registrationState.generation == generation,
+                  registrationState.normalizedUrl == url,
+                  normalizedAccountUrl(serverUrlDraft) == url else { return }
             serverProbe = nil
+            registrationState = RegistrationPolicyState(
+                normalizedUrl: url,
+                generation: generation
+            )
             accountError = LiveRustTypeMappers.describeError(error)
         }
     }
@@ -221,33 +275,100 @@ extension ConsoleStore {
 
     private func performAccountAuth(isRegister: Bool) async -> Bool {
         guard let backend else { return false }
-        let url = serverUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = normalizedAccountUrl(serverUrlDraft)
         let user = usernameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !url.isEmpty, !user.isEmpty, !passwordDraft.isEmpty else {
             accountError = "请完整填写服务器地址、用户名与密码"
             return false
         }
+        let generation = accountAuthGeneration &+ 1
+        accountAuthGeneration = generation
+        let previousRegistration = registrationState
+        registrationState = RegistrationPolicyState(
+            normalizedUrl: url,
+            mode: previousRegistration.matches(url) ? previousRegistration.mode : .unknown,
+            errorCode: previousRegistration.matches(url) ? previousRegistration.errorCode : nil,
+            generation: generation
+        )
+        isProbingServer = false
+        serverProbe = nil
         isAccountBusy = true
         accountError = nil
-        defer { isAccountBusy = false }
+        defer {
+            if accountAuthGeneration == generation {
+                isAccountBusy = false
+            }
+        }
+        let policy = effectiveRegistrationMode
+        let invite = inviteCodeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isRegister {
+            if policy == .closed {
+                registrationState = RegistrationPolicyState(
+                    normalizedUrl: url,
+                    mode: .closed,
+                    errorCode: RegistrationPolicy.registrationClosed,
+                    generation: generation
+                )
+                accountError = RegistrationPolicy.recoveryMessage(
+                    code: RegistrationPolicy.registrationClosed,
+                    detail: "服务端健康探测已声明关闭注册"
+                )
+                return false
+            }
+            if policy == .invite && invite.isEmpty {
+                accountError = "该服务器要求邀请码，请输入后重试"
+                return false
+            }
+        }
+        // open 不上传邀请码；unknown/legacy 保留可选值，invite 则必填。
+        let requestInvite: String?
+        if policy == .open || invite.isEmpty {
+            requestInvite = nil
+        } else {
+            requestInvite = invite
+        }
         do {
+            let authenticated: AccountSnapshot
             if isRegister {
-                let invite = inviteCodeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                account = try await backend.registerAccount(
+                authenticated = try await backend.registerAccount(
                     serverUrl: url,
                     username: user,
                     password: passwordDraft,
-                    inviteCode: invite.isEmpty ? nil : invite
+                    inviteCode: requestInvite
                 )
             } else {
-                account = try await backend.loginAccount(serverUrl: url, username: user, password: passwordDraft)
+                authenticated = try await backend.loginAccount(serverUrl: url, username: user, password: passwordDraft)
             }
+            guard accountAuthGeneration == generation,
+                  registrationState.generation == generation,
+                  normalizedAccountUrl(serverUrlDraft) == url else { return false }
+            account = authenticated
+            registrationState = RegistrationPolicyState(
+                normalizedUrl: url,
+                mode: registrationState.matches(url) ? registrationState.mode : policy,
+                generation: generation
+            )
             devices = (try? backend.listDevices()) ?? []
             passwordDraft = ""
             onToast?("登录成功，已同步 \(account.syncedHostCount) 台受控电脑", .success)
             return true
         } catch {
-            accountError = LiveRustTypeMappers.describeError(error)
+            guard accountAuthGeneration == generation,
+                  registrationState.generation == generation,
+                  normalizedAccountUrl(serverUrlDraft) == url else { return false }
+            let code = LiveRustTypeMappers.registrationErrorCode(error)
+            if isRegister, let code {
+                registrationState = RegistrationPolicyState(
+                    normalizedUrl: url,
+                    mode: code == RegistrationPolicy.registrationClosed ? .closed : .invite,
+                    errorCode: code,
+                    generation: generation
+                )
+            }
+            let detail = LiveRustTypeMappers.describeError(error)
+            accountError = isRegister
+                ? RegistrationPolicy.recoveryMessage(code: code, detail: detail)
+                : detail
             return false
         }
     }

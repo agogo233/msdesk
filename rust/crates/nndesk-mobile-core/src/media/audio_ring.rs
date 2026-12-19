@@ -28,7 +28,7 @@ pub struct LockFreeStereoRingBuffer {
     acked_clear_gen: AtomicUsize,
 }
 
-// SAFETY: 生产者独占更新 `write_pos`（由 `MobileAudioEngine::playback` 互斥锁串行化），
+// SAFETY: 生产者独占更新 `write_pos`（由 MobileAudioEngine 的 playout worker 与静音控制共用 producer 锁串行化），
 // 实时音频消费者读取互不相交的已发布区间并更新 `read_pos`，通过 `Acquire/Release` 建立跨线程同步。
 unsafe impl Sync for LockFreeStereoRingBuffer {}
 unsafe impl Send for LockFreeStereoRingBuffer {}

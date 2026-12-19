@@ -273,7 +273,8 @@ fn c_abi_planar_f32_audio_deinterleaves_batches_zeros_underrun_and_survives_sess
         engine.audio().push_opus_packet(seq, 2, 10, &opus_buf);
     }
 
-    // 请求拉取 3000 帧（大于环形缓冲内的约 1920~2400 帧，同时验证跨 256 栈块拆分与尾部欠载补 0.0）
+    // 请求拉取 3000 帧（大于环形缓冲内的约 1920~2400 帧，同时验证跨 256 栈块拆分与尾部欠载淡出）。
+    // 及时 PLC 可以合法补满整次请求，因此返回数允许等于 3000；若仍欠载，则尾部先 5ms 淡出再归零。
     let mut out_left = vec![42.0_f32; 3_000];
     let mut out_right = vec![-42.0_f32; 3_000];
     let popped_frames = unsafe {
@@ -285,8 +286,8 @@ fn c_abi_planar_f32_audio_deinterleaves_batches_zeros_underrun_and_survives_sess
         )
     };
     assert!(
-        (960..3_000).contains(&popped_frames),
-        "expected multi-batch popped frames in 960..3000, got {popped_frames}"
+        (960..=3_000).contains(&popped_frames),
+        "expected multi-batch popped frames in 960..=3000 (PLC may fill the request), got {popped_frames}"
     );
     let left_peak = out_left[..popped_frames]
         .iter()
@@ -304,10 +305,11 @@ fn c_abi_planar_f32_audio_deinterleaves_batches_zeros_underrun_and_survives_sess
         right_peak < 0.08,
         "right channel must remain near silence without channel swap, peak={right_peak}"
     );
+    let fade_end = (popped_frames + 240).min(out_left.len());
     assert!(
-        out_left[popped_frames..].iter().all(|&v| v == 0.0)
-            && out_right[popped_frames..].iter().all(|&v| v == 0.0),
-        "underrun tail must be zero-filled"
+        out_left[fade_end..].iter().all(|&v| v == 0.0)
+            && out_right[fade_end..].iter().all(|&v| v == 0.0),
+        "underrun tail must finish its smooth fade and then be zero-filled"
     );
 
     // 验证麦克风 C-ABI 上行编码

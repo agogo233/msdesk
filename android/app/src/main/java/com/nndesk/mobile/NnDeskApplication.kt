@@ -26,6 +26,10 @@ class NnDeskApplication : Application() {
         runCatching {
             com.nndesk.mobile.core.NnDeskNativeBridge.ensureInitialized(this)
         }
+        // 在建立会话前探测真实 MediaCodecList 并注入 Rust，驱动四档降级与真实组件名选择。
+        runCatching {
+            com.nndesk.mobile.bridge.AndroidVideoCodecProbe.probeAndPublish()
+        }
 
         val keyProvider = KeystoreMasterKeyProvider(filesDir)
         val multicastLockGuard = MulticastLockGuard(this)

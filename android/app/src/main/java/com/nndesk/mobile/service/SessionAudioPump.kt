@@ -10,6 +10,7 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.os.Process
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 面向远控会话的低延迟 PCM16 双工音频泵（48kHz 双声道播放 + 48kHz 单声道 10ms 麦克风上行）。
@@ -19,7 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * 并发契约（根治切会话永久静音与快速开关麦克风争抢崩溃）：
  * 1. 每条硬件线程都持有自己的 [Worker]（含独立 `running` 标志与绑定句柄），旧线程的退出绝不会误清新线程的运行标志；
- * 2. 句柄变更（重连换代/切会话）时先停旧线程并 **`join` 等待其释放 `AudioTrack`/`AudioRecord`**，再启动新硬件实例；
+ * 2. 句柄变更（重连换代/切会话）时先释放旧硬件以解除 write/read 阻塞，再 **`join` 等待旧线程真正退出**；旧线程仍存活绝不启动替换实例；
  * 3. 播放侧连续静音（内核无数据或全零帧）达到阈值后暂停 `AudioTrack` 进入低功耗轮询，不再每秒 100 次阻塞写全零 PCM。
  */
 class SessionAudioPump(
@@ -27,10 +28,49 @@ class SessionAudioPump(
     private val pushMicPcm16: (sessionHandle: Long, inMono: ShortArray, samples: Int) -> Boolean,
     private val hardware: AudioHardware = AndroidAudioHardware,
 ) {
-    /** 单条音频硬件线程的句柄绑定与运行标志。 */
+    /** 单条音频硬件线程的句柄绑定、运行标志与可跨线程释放的硬件引用。 */
     private class Worker(val handle: Long) {
         val running = AtomicBoolean(true)
-        var thread: Thread? = null
+        @Volatile var thread: Thread? = null
+        private val closeRequested = AtomicBoolean(false)
+        private val playbackSink = AtomicReference<PlaybackSink?>(null)
+        private val captureSource = AtomicReference<CaptureSource?>(null)
+
+        fun attachPlayback(sink: PlaybackSink): Boolean {
+            playbackSink.set(sink)
+            if (!running.get() || closeRequested.get()) {
+                releasePlayback()
+                return false
+            }
+            return true
+        }
+
+        fun attachCapture(source: CaptureSource): Boolean {
+            captureSource.set(source)
+            if (!running.get() || closeRequested.get()) {
+                releaseCapture()
+                return false
+            }
+            return true
+        }
+
+        /** shutdown 先释放硬件，解除 write/read 阻塞；getAndSet 保证每实例只释放一次。 */
+        fun closeHardware() {
+            closeRequested.set(true)
+            releasePlayback()
+            releaseCapture()
+        }
+
+        fun releasePlayback() {
+            val sink = playbackSink.getAndSet(null) ?: return
+            runCatching { sink.pauseAndFlush() }
+            runCatching { sink.release() }
+        }
+
+        fun releaseCapture() {
+            val source = captureSource.getAndSet(null) ?: return
+            runCatching { source.release() }
+        }
     }
 
     private val lock = Any()
@@ -51,12 +91,11 @@ class SessionAudioPump(
     fun setPlaybackActive(sessionHandle: Long, active: Boolean) = synchronized(lock) {
         val cur = playback
         if (!active || sessionHandle == 0L) {
-            stopWorker(cur)
-            playback = null
+            if (stopWorker(cur)) playback = null
             return@synchronized
         }
         if (cur != null && cur.handle == sessionHandle && cur.running.get()) return@synchronized
-        stopWorker(cur)
+        if (!stopWorker(cur)) return@synchronized
         playback = startWorker(sessionHandle, "nndesk-audio-play") { w -> runPlaybackLoop(w) }
     }
 
@@ -68,12 +107,11 @@ class SessionAudioPump(
     fun setMicCaptureActive(sessionHandle: Long, active: Boolean) = synchronized(lock) {
         val cur = mic
         if (!active || sessionHandle == 0L) {
-            stopWorker(cur)
-            mic = null
+            if (stopWorker(cur)) mic = null
             return@synchronized
         }
         if (cur != null && cur.handle == sessionHandle && cur.running.get()) return@synchronized
-        stopWorker(cur)
+        if (!stopWorker(cur)) return@synchronized
         mic = startWorker(sessionHandle, "nndesk-audio-mic") { w -> runMicLoop(w) }
     }
 
@@ -83,10 +121,8 @@ class SessionAudioPump(
      * 约束：调用方随后可安全 `close()` Rust 句柄——返回时已无线程再通过 JNI 访问该句柄（有界等待防止 ANR）。
      */
     fun shutdown() = synchronized(lock) {
-        stopWorker(playback)
-        stopWorker(mic)
-        playback = null
-        mic = null
+        if (stopWorker(playback)) playback = null
+        if (stopWorker(mic)) mic = null
     }
 
     private fun startWorker(handle: Long, name: String, body: (Worker) -> Unit): Worker {
@@ -105,55 +141,107 @@ class SessionAudioPump(
         return worker
     }
 
-    /** 置停旧线程并有界 join，确保硬件实例已释放再允许新实例启动；在音频线程自身调用时跳过 join 防自锁。 */
-    private fun stopWorker(worker: Worker?) {
-        if (worker == null) return
+    /** 先释放硬件解除阻塞，再有界 join；旧线程仍存活时返回 false，调用方绝不能启动替换线程。 */
+    private fun stopWorker(worker: Worker?): Boolean {
+        if (worker == null) return true
         worker.running.set(false)
-        val t = worker.thread ?: return
-        if (t === Thread.currentThread()) return
+        worker.closeHardware()
+        val t = worker.thread ?: return true
+        if (t === Thread.currentThread()) return false
         t.interrupt()
         runCatching { t.join(JOIN_TIMEOUT_MS) }
+        return !t.isAlive
     }
 
     private fun runPlaybackLoop(worker: Worker) {
-        val track = hardware.openTrack(SAMPLE_RATE_HZ, FRAMES_PER_10MS) ?: return
-        val stereoBuffer = ShortArray(FRAMES_PER_10MS * 2)
+        val initialTrack = hardware.openTrack(SAMPLE_RATE_HZ, FRAMES_PER_10MS) ?: return
+        if (!worker.attachPlayback(initialTrack)) return
+        var track: PlaybackSink? = initialTrack
+        val pending = PendingPlaybackBlock(ShortArray(FRAMES_PER_10MS * 2))
         val gate = PlaybackSilenceGate()
         try {
-            track.play()
+            track?.play()
             while (worker.running.get() && !Thread.currentThread().isInterrupted) {
-                val pulledFrames = runCatching {
-                    pullPlaybackPcm16(worker.handle, stereoBuffer, FRAMES_PER_10MS)
-                }.getOrDefault(0)
-                val samples = (pulledFrames * 2).coerceIn(0, stereoBuffer.size)
-                when (gate.onBlock(stereoBuffer, samples)) {
-                    PlaybackSilenceGate.Decision.WRITE -> {
-                        if (!track.isPlaying()) track.play()
-                        track.write(stereoBuffer, samples)
+                // 一个 PCM 块在完整写完前不能再次 pull，否则重试会覆盖尚未写入的尾部。
+                if (pending.samples == 0) {
+                    val pulledFrames = runCatching {
+                        pullPlaybackPcm16(worker.handle, pending.buffer, FRAMES_PER_10MS)
+                    }.getOrDefault(0)
+                    val samples = (pulledFrames * 2).coerceIn(0, pending.buffer.size)
+                    val decision = gate.onBlock(pending.buffer, samples)
+                    if (decision != PlaybackSilenceGate.Decision.WRITE || samples == 0) {
+                        when (decision) {
+                            PlaybackSilenceGate.Decision.SKIP -> Thread.sleep(SHORT_WAIT_MS)
+                            PlaybackSilenceGate.Decision.IDLE -> {
+                                if (track?.isPlaying() == true) track?.pauseAndFlush()
+                                Thread.sleep(IDLE_POLL_MS)
+                            }
+                            PlaybackSilenceGate.Decision.WRITE -> Unit
+                        }
+                        continue
                     }
-                    PlaybackSilenceGate.Decision.SKIP -> Thread.sleep(SHORT_WAIT_MS)
-                    PlaybackSilenceGate.Decision.IDLE -> {
-                        if (track.isPlaying()) track.pauseAndFlush()
-                        Thread.sleep(IDLE_POLL_MS)
+                    pending.samples = samples
+                    pending.offset = 0
+                    pending.retries = 0
+                    pending.trackRecreations = 0
+                }
+
+                val activeTrack = track
+                if (activeTrack == null) {
+                    // 死设备或重试耗尽后重建 track，但保留当前块的 offset 与 PCM。
+                    if (pending.trackRecreations >= MAX_TRACK_RECREATIONS) return
+                    pending.trackRecreations += 1
+                    val newTrack = hardware.openTrack(SAMPLE_RATE_HZ, FRAMES_PER_10MS)
+                    if (newTrack == null) {
+                        Thread.sleep(SHORT_WAIT_MS)
+                        continue
+                    }
+                    if (!worker.attachPlayback(newTrack)) return
+                    track = newTrack
+                    newTrack.play()
+                    continue
+                }
+                if (!activeTrack.isPlaying()) activeTrack.play()
+                when (writeBlockFully(activeTrack, pending, worker)) {
+                    PlaybackWriteOutcome.COMPLETE -> pending.clear()
+                    PlaybackWriteOutcome.RETRY -> Thread.sleep(SHORT_WAIT_MS)
+                    PlaybackWriteOutcome.RECREATE_TRACK -> {
+                        worker.releasePlayback()
+                        track = null
+                        Thread.sleep(SHORT_WAIT_MS)
                     }
                 }
             }
         } catch (_: InterruptedException) {
             // 正常退出音频播放循环
         } finally {
-            track.release()
+            worker.releasePlayback()
         }
     }
 
     private fun runMicLoop(worker: Worker) {
         val record = hardware.openRecord(SAMPLE_RATE_HZ, FRAMES_PER_10MS) ?: return
-        val monoBuffer = ShortArray(FRAMES_PER_10MS)
+        if (!worker.attachCapture(record)) return
+        // 短读不丢样本：carry 最多保存一个不完整 10ms 块，chunk/compose 均复用预分配数组。
+        val carry = ShortArray(FRAMES_PER_10MS * 2)
+        val chunk = ShortArray(FRAMES_PER_10MS)
+        var carryCount = 0
         try {
             record.start()
             while (worker.running.get() && !Thread.currentThread().isInterrupted) {
-                val readSamples = record.read(monoBuffer, FRAMES_PER_10MS)
-                if (readSamples == FRAMES_PER_10MS) {
-                    runCatching { pushMicPcm16(worker.handle, monoBuffer, readSamples) }
+                val readSamples = record.read(chunk, chunk.size)
+                if (readSamples > 0) {
+                    val count = readSamples.coerceAtMost(chunk.size)
+                    System.arraycopy(chunk, 0, carry, carryCount, count)
+                    carryCount += count
+                    while (carryCount >= FRAMES_PER_10MS) {
+                        runCatching { pushMicPcm16(worker.handle, carry, FRAMES_PER_10MS) }
+                        val remainder = carryCount - FRAMES_PER_10MS
+                        if (remainder > 0) {
+                            System.arraycopy(carry, FRAMES_PER_10MS, carry, 0, remainder)
+                        }
+                        carryCount = remainder
+                    }
                 } else if (readSamples < 0) {
                     break
                 }
@@ -161,7 +249,54 @@ class SessionAudioPump(
         } catch (_: InterruptedException) {
             // 正常停止麦克风采集
         } finally {
-            record.release()
+            worker.releaseCapture()
+        }
+    }
+
+    /** 单个待写 PCM 块；offset/retry/track 重建次数跨外层循环保留，避免重试时丢尾。 */
+    private class PendingPlaybackBlock(val buffer: ShortArray) {
+        var samples: Int = 0
+        var offset: Int = 0
+        var retries: Int = 0
+        var trackRecreations: Int = 0
+
+        fun clear() {
+            samples = 0
+            offset = 0
+            retries = 0
+            trackRecreations = 0
+        }
+    }
+
+    private enum class PlaybackWriteOutcome { COMPLETE, RETRY, RECREATE_TRACK }
+
+    /**
+     * 推进 partial write offset；零进度/负错误码有界退避，ERROR_DEAD_OBJECT 立即要求重建。
+     * 返回时 `pending` 仍保留未写区间，调用方绝不能用下一个 pull 覆盖它。
+     */
+    private fun writeBlockFully(
+        track: PlaybackSink,
+        pending: PendingPlaybackBlock,
+        worker: Worker,
+    ): PlaybackWriteOutcome {
+        while (pending.offset < pending.samples && worker.running.get() && !Thread.currentThread().isInterrupted) {
+            val remaining = pending.samples - pending.offset
+            val written = runCatching {
+                track.write(pending.buffer, pending.offset, remaining)
+            }.getOrDefault(-1)
+            if (written > 0) {
+                pending.offset += written.coerceAtMost(remaining)
+                continue
+            }
+            if (written == ERROR_DEAD_OBJECT) return PlaybackWriteOutcome.RECREATE_TRACK
+            pending.retries += 1
+            if (pending.retries >= MAX_WRITE_RETRIES) return PlaybackWriteOutcome.RECREATE_TRACK
+            return PlaybackWriteOutcome.RETRY
+        }
+        return if (pending.offset >= pending.samples) {
+            PlaybackWriteOutcome.COMPLETE
+        } else {
+            PlaybackWriteOutcome.RETRY
         }
     }
 
@@ -171,6 +306,9 @@ class SessionAudioPump(
         private const val SHORT_WAIT_MS: Long = 5L
         private const val IDLE_POLL_MS: Long = 10L
         private const val JOIN_TIMEOUT_MS: Long = 500L
+        private const val ERROR_DEAD_OBJECT: Int = -6
+        private const val MAX_WRITE_RETRIES: Int = 4
+        private const val MAX_TRACK_RECREATIONS: Int = 3
     }
 }
 
@@ -226,7 +364,9 @@ interface AudioHardware {
 interface PlaybackSink {
     fun play()
     fun isPlaying(): Boolean
-    fun write(buffer: ShortArray, samples: Int)
+
+    /** 写入交错 PCM16 样本，返回实际写入样本数或负错误码（允许 partial write）。 */
+    fun write(buffer: ShortArray, offset: Int, samples: Int): Int
     fun pauseAndFlush()
     fun release()
 }
@@ -269,9 +409,8 @@ object AndroidAudioHardware : AudioHardware {
         return object : PlaybackSink {
             override fun play() { runCatching { track.play() } }
             override fun isPlaying(): Boolean = track.playState == AudioTrack.PLAYSTATE_PLAYING
-            override fun write(buffer: ShortArray, samples: Int) {
-                track.write(buffer, 0, samples, AudioTrack.WRITE_BLOCKING)
-            }
+            override fun write(buffer: ShortArray, offset: Int, samples: Int): Int =
+                track.write(buffer, offset, samples, AudioTrack.WRITE_BLOCKING)
             override fun pauseAndFlush() {
                 runCatching { track.pause() }
                 runCatching { track.flush() }

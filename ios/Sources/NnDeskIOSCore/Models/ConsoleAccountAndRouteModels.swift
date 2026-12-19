@@ -12,11 +12,85 @@ public enum AppScenePhase: String, Equatable, Sendable {
     case background
 }
 
+/// 自建服务器注册策略（与 Rust normalized `registration_mode` 一一对应）。
+public enum RegistrationMode: String, Equatable, Sendable {
+    case open
+    case invite
+    case closed
+    case unknown
+
+    public static func from(_ raw: String?) -> RegistrationMode {
+        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "open": .open
+        case "invite", "invite_code", "invite-only", "invite_only": .invite
+        case "closed", "disabled", "registration_closed", "registration_disabled": .closed
+        default: .unknown
+        }
+    }
+
+    public var requiresInviteCode: Bool { self == .invite }
+    public var isClosed: Bool { self == .closed }
+}
+
+/// 注册结构化错误码与恢复文案，供 Android/iOS 保持一致的可操作提示。
+public enum RegistrationPolicy {
+    public static let inviteCodeInvalid = "invite_code_invalid"
+    public static let registrationClosed = "registration_closed"
+
+    public static func recoveryMessage(code: String?, detail: String) -> String {
+        let suffix = detail.isEmpty ? "" : "（\(detail)）"
+        switch code {
+        case inviteCodeInvalid:
+            return "邀请码无效，请检查后重试，或联系管理员获取新邀请码。\(suffix)"
+        case registrationClosed:
+            return "该服务器已关闭注册，请登录已有账号或联系管理员。\(suffix)"
+        default:
+            return detail
+        }
+    }
+}
+
+/// 注册策略快照所属 URL 的唯一归一化入口（去除首尾空白和尾部斜杠）。
+public func normalizedRegistrationServerUrl(_ raw: String) -> String {
+    raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(
+        of: "/+$",
+        with: "",
+        options: .regularExpression
+    )
+}
+
+/// `(normalizedUrl, policy, error, generation)` 必须整体提交，禁止不同次探测的字段混搭。
+public struct RegistrationPolicyState: Equatable, Sendable {
+    public var normalizedUrl: String?
+    public var mode: RegistrationMode
+    public var errorCode: String?
+    public var generation: UInt64
+
+    public init(
+        normalizedUrl: String? = nil,
+        mode: RegistrationMode = .unknown,
+        errorCode: String? = nil,
+        generation: UInt64 = 0
+    ) {
+        self.normalizedUrl = normalizedUrl
+        self.mode = mode
+        self.errorCode = errorCode
+        self.generation = generation
+    }
+
+    public func matches(_ raw: String) -> Bool {
+        guard let normalizedUrl, !normalizedUrl.isEmpty else { return false }
+        return normalizedUrl == normalizedRegistrationServerUrl(raw)
+    }
+}
+
 /// 自建服务器连通测速探测结果。
 public struct ServerProbeSnapshot: Equatable, Sendable {
     public let latencyMs: Int
     public let serverVersion: String
     public let registrationMode: String
+    /// 归一化策略便捷访问，旧版或未知值安全回退 `.unknown`。
+    public var policy: RegistrationMode { RegistrationMode.from(registrationMode) }
     public let relayStatus: String
     public let relayUrl: String?
     public let relayQuicPort: Int?

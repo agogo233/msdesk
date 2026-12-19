@@ -42,11 +42,33 @@ public final class ConsoleStore {
             }
         }
     }
-    public var serverUrlDraft: String = ""
+    public var serverUrlDraft: String = "" {
+        didSet {
+            let oldUrl = normalizedRegistrationServerUrl(oldValue)
+            let newUrl = normalizedRegistrationServerUrl(serverUrlDraft)
+            guard oldUrl != newUrl else { return }
+            inviteCodeDraft = ""
+            accountAuthGeneration &+= 1
+            registrationState = RegistrationPolicyState(
+                normalizedUrl: newUrl.isEmpty ? nil : newUrl,
+                generation: accountAuthGeneration
+            )
+            serverProbe = nil
+            accountError = nil
+            isProbingServer = false
+            isAccountBusy = false
+        }
+    }
     public var usernameDraft: String = ""
     public var passwordDraft: String = ""
     public var inviteCodeDraft: String = ""
     public internal(set) var serverProbe: ServerProbeSnapshot?
+    /// 同一次探测/注册结果的 URL、策略、错误与代次；换 URL 时同步失效。
+    public internal(set) var registrationState = RegistrationPolicyState()
+    public var probedServerUrl: String? { registrationState.normalizedUrl }
+    public var registrationMode: RegistrationMode { registrationState.mode }
+    public var registrationErrorCode: String? { registrationState.errorCode }
+    @ObservationIgnored var accountAuthGeneration: UInt64 = 0
     public internal(set) var isProbingServer: Bool = false
     public internal(set) var isAccountBusy: Bool = false
     public internal(set) var accountError: String?

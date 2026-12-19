@@ -15,7 +15,7 @@ mod video_state;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -24,13 +24,17 @@ use nndesk_domain::{SessionGeneration, VideoCodecKind};
 use nndesk_protocol::{IdrReason, VideoFrameHeader};
 use tokio::sync::{Notify, broadcast};
 
+#[cfg(target_os = "android")]
+use crate::media::android_codec::AndroidVideoCodecCapabilities;
+pub use crate::media::android_codec::VideoRecoveryAction;
+use crate::media::android_codec::{DecoderRecoveryStep, android_video_codec_capabilities};
 use crate::{
     media::audio_engine::MobileAudioEngine,
     types::{MobileEncodedVideoFrame, MobileVideoCodec, MobileVideoFrameSink},
 };
 use video_state::VideoPipelineState;
-pub use video_state::VideoPushOutcome;
 pub(crate) use video_state::{PendingPresentationQueue, RenderedVideoFrame};
+pub use video_state::{VideoPushOutcome, VideoWatchdogOutcome};
 
 /// 单个远控会话持有的音视频媒体核心引擎。
 pub struct SessionMediaEngine {
@@ -43,6 +47,8 @@ pub struct SessionMediaEngine {
     /// 已释放但尚未获得 post-composition 确认的帧，禁止在 release 时直接推进 Ownership。
     pending_presentation: Mutex<PendingPresentationQueue>,
     presentation_connection_generation: AtomicU64,
+    /// 实际首帧回执使恢复横幅/首帧状态失效；视频泵收到事件后只因此标志刷新一次快照。
+    presentation_state_dirty: AtomicBool,
 }
 
 impl Default for SessionMediaEngine {
@@ -63,6 +69,7 @@ impl SessionMediaEngine {
             rendered_frame_tx,
             pending_presentation: Mutex::new(PendingPresentationQueue::default()),
             presentation_connection_generation: AtomicU64::new(0),
+            presentation_state_dirty: AtomicBool::new(false),
         }
     }
 
@@ -91,6 +98,32 @@ impl SessionMediaEngine {
         let _ = self.rendered_frame_tx.send(frame);
     }
 
+    /// 只有当前连接、当前 Surface 的实际呈现回执才能推进首帧与恢复状态。
+    fn record_actual_presentation(&self, frame: RenderedVideoFrame, now: Instant) -> bool {
+        let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
+        if frame.generation
+            != self
+                .presentation_connection_generation
+                .load(Ordering::Acquire)
+            || !guard.has_active_output()
+            || frame
+                .surface_generation
+                .is_some_and(|surface| surface != guard.sink_generation)
+        {
+            return false;
+        }
+        let first = guard.record_rendered_frame(now);
+        if first {
+            self.presentation_state_dirty.store(true, Ordering::Release);
+        }
+        true
+    }
+
+    /// 供视频泵在实际呈现事件后合并恢复横幅刷新，避免每帧全量 UI 快照。
+    pub(crate) fn take_presentation_state_dirty(&self) -> bool {
+        self.presentation_state_dirty.swap(false, Ordering::AcqRel)
+    }
+
     /// iOS 渲染器在真实显示进度确认后调用的既有 UniFFI 入口。
     pub(crate) fn notify_video_frame_rendered(
         &self,
@@ -98,13 +131,16 @@ impl SessionMediaEngine {
         frame_seq: u64,
         generation: u64,
     ) {
-        self.emit_rendered_frame(RenderedVideoFrame {
+        let frame = RenderedVideoFrame {
             display_id,
             frame_seq,
             generation,
             pts_us: 0,
             surface_generation: None,
-        });
+        };
+        if self.record_actual_presentation(frame, Instant::now()) {
+            self.emit_rendered_frame(frame);
+        }
     }
 
     /// 连接代次变化时清空上一代待呈现帧，避免旧 Surface 回调污染新连接。
@@ -127,7 +163,6 @@ impl SessionMediaEngine {
     }
 
     /// 只暂存 released-to-surface 帧并返回其单调水位；此方法绝不发送呈现事件。
-    #[cfg(any(target_os = "android", test))]
     fn stage_video_frame_for_presentation(&self, frame: RenderedVideoFrame) -> u64 {
         self.pending_presentation
             .lock()
@@ -180,32 +215,147 @@ impl SessionMediaEngine {
                     && frame.surface_generation == Some(surface_generation)
             })
             .collect::<Vec<_>>();
-        // drain 与发送之间若发生 detach/代次切换，宁可丢帧也绝不提前推进。
+        // 先释放 pending 锁再取 video 锁，避免与「video -> clear_pending」路径形成锁序反转。
+        drop(pending);
         if frames.is_empty() || surface_generation != self.sink_generation.load(Ordering::Acquire) {
             return false;
         }
-        // broadcast send 不调用接收方代码；持锁发送可保证并发 commit 也按水位顺序发射。
+        let mut committed = false;
         for frame in frames {
-            self.emit_rendered_frame(frame);
+            // release 不算呈现；只有当前代次的 doFrame 确认才清首帧/告警并推进 Ownership。
+            if self.record_actual_presentation(frame, Instant::now()) {
+                self.emit_rendered_frame(frame);
+                committed = true;
+            }
         }
-        true
+        committed
     }
 
     /// 更新协商确认的编码格式与流分辨率；发生切换且存在活跃输出时自动请求新流关键帧。
+    /// 会话级 HEVC 锁定生效时即使宿主回包仍为 HEVC 也按 H.264 处理，防止质量档位切换绕过降级。
     pub fn update_stream_params(&self, codec: VideoCodecKind, width: u32, height: u32) {
         let should_notify = {
             let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
-            let changed =
-                guard.codec != Some(codec) || guard.width != width || guard.height != height;
-            guard.codec = Some(codec);
-            guard.width = width.max(64);
-            guard.height = height.max(64);
-            changed && guard.reset_for_stream_switch()
+            let effective_codec = if guard.decoder_ladder.is_hevc_locked_out() {
+                VideoCodecKind::H264
+            } else {
+                codec
+            };
+            if !guard.decoder_ladder.can_apply_stream_codec(effective_codec) {
+                // 待确认或失败暂停期间，迟到的异编码协商不得覆盖活动流、CSD 和分辨率。
+                false
+            } else {
+                guard.decoder_ladder.set_stream_codec(effective_codec);
+                let changed = guard.codec != Some(effective_codec)
+                    || guard.width != width
+                    || guard.height != height;
+                guard.codec = Some(effective_codec);
+                guard.width = width.max(64);
+                guard.height = height.max(64);
+                changed && guard.reset_for_stream_switch()
+            }
         };
         if should_notify {
             self.clear_pending_presentation();
             self.idr_notify.notify_one();
         }
+    }
+
+    /// 会话级锁定 HEVC（降级阶梯或用户兼容模式触发，跨质量档位切换与 Surface 重绑保留）。
+    pub fn lock_out_hevc(&self) {
+        self.clear_pending_presentation();
+        {
+            let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
+            guard.decoder_ladder.lock_out_hevc();
+            // 降级是完整的流状态切换，不只是修改握手偏好；清空旧 HEVC CSD，
+            // 否则首个省略重复 SPS/PPS 的 H.264 IDR 会被严格 bootstrap 永久拒之门外。
+            guard.codec = Some(VideoCodecKind::H264);
+            guard.param_cache.clear();
+            guard.awaiting_idr = true;
+            guard.rendered_any_frame = false;
+            guard.pending_idr = Some(IdrReason::DecoderReset);
+            guard.watchdog.reset_for_new_decoder();
+            guard.active_decoder_name = None;
+            #[cfg(target_os = "android")]
+            guard.android_slot.reset_decoder();
+        }
+        self.idr_notify.notify_one();
+    }
+
+    /// 协商降级失败时保留活动 HEVC：只回滚 ladder 的待切换标记，不清 CSD、不解码器、不清首帧状态。
+    pub fn rollback_h264_downgrade(&self) {
+        let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
+        guard.decoder_ladder.rollback_h264_downgrade();
+        if !guard.decoder_ladder.is_hevc_locked_out() {
+            guard.codec = Some(VideoCodecKind::Hevc);
+            #[cfg(target_os = "android")]
+            {
+                guard.active_decoder_name = guard.android_slot.active_decoder_name();
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                guard.active_decoder_name = guard
+                    .video_sink
+                    .is_some()
+                    .then(|| "VideoToolbox".to_owned());
+            }
+        }
+    }
+
+    /// 返回当前会话是否已锁定禁止 HEVC。
+    pub fn is_hevc_locked_out(&self) -> bool {
+        self.video
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .decoder_ladder
+            .is_hevc_locked_out()
+    }
+
+    /// 返回当前视频恢复遥测三元组 `(stage, active_decoder_name, stall_warning)`。
+    pub fn video_recovery_status(&self, now: Instant) -> (i32, Option<String>, Option<String>) {
+        self.video
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recovery_telemetry(now)
+    }
+
+    /// 用户一键「兼容模式重试」：锁定 H.264；Android 跳转显式软件解码器，iOS 保留 VideoToolbox。
+    pub fn force_software_h264_recovery(&self) {
+        self.clear_pending_presentation();
+        let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
+        let caps = android_video_codec_capabilities();
+        let step = guard.decoder_ladder.force_compatibility_step(&caps);
+        if let DecoderRecoveryStep::Reconfigure { decoder_name, .. } = step {
+            #[cfg(target_os = "android")]
+            {
+                guard.active_decoder_name = decoder_name;
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                // 保留阶梯遥测，但 iOS 真实输出仍是 VideoToolbox，绝不虚报 Android 组件名。
+                let _ = decoder_name;
+                guard.active_decoder_name = guard
+                    .video_sink
+                    .is_some()
+                    .then(|| "VideoToolbox".to_owned());
+            }
+        }
+        guard.codec = Some(VideoCodecKind::H264);
+        guard.param_cache.clear();
+        guard.awaiting_idr = true;
+        guard.rendered_any_frame = false;
+        guard.pending_idr = Some(IdrReason::DecoderReset);
+        guard.watchdog.reset_for_new_decoder();
+        #[cfg(target_os = "android")]
+        guard.android_slot.reset_decoder();
+        drop(guard);
+        self.idr_notify.notify_one();
+    }
+
+    /// 当前是否处于「Surface 已挂载但尚未渲染出首帧」的引导期。
+    pub fn is_surface_attached_without_render(&self) -> bool {
+        let guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
+        guard.has_active_output() && !guard.watchdog.rendered_any_frame()
     }
 
     /// 切换显示器前预先标记解码器等待新流 IDR（仅在活跃输出已挂载时立即唤醒请求）。
@@ -233,6 +383,7 @@ impl SessionMediaEngine {
         {
             let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
             guard.android_slot.attach_window(window, w, h);
+            guard.active_decoder_name = None;
             guard.mark_output_attached(&self.sink_generation);
         }
         self.idr_notify.notify_one();
@@ -245,6 +396,7 @@ impl SessionMediaEngine {
         let old_sink = {
             let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
             guard.mark_output_attached(&self.sink_generation);
+            guard.active_decoder_name = Some("VideoToolbox".to_owned());
             guard.video_sink.replace(sink)
         };
         // 在互斥锁外释放旧外层回调引用，严防宿主 deinit 反调 Rust 引发死锁。
@@ -259,6 +411,9 @@ impl SessionMediaEngine {
             let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
             guard.bump_sink_generation(&self.sink_generation);
             let removed = guard.video_sink.take();
+            if removed.is_some() {
+                guard.active_decoder_name = None;
+            }
             #[cfg(target_os = "android")]
             let has_native_surface = guard.android_slot.has_surface();
             #[cfg(not(target_os = "android"))]
@@ -284,17 +439,35 @@ impl SessionMediaEngine {
 
     /// 同步立即解绑并停止硬解（`surfaceDestroyed` / 退后台 / 会话关闭时调用，递增代数并锁外释放回调）。
     pub fn detach_surface(&self) {
-        self.clear_pending_presentation();
+        let _ = self.detach_surface_for_generation(None);
+    }
+
+    /// 携带期望 Surface 代次的解绑入口：仅当代次仍为当前代次时执行，
+    /// 拦截旧 `SurfaceView` 迟到的 `surfaceDestroyed` 误拆刚挂载的新 Surface。
+    /// 返回 `true` 表示本次调用实际执行了解绑。
+    pub fn detach_surface_for_generation(&self, expected_generation: Option<u64>) -> bool {
         let old_sink = {
             let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(expected) = expected_generation
+                && expected != guard.sink_generation
+            {
+                return false;
+            }
+            // 代次检查、队列失效和解绑必须处于同一 video 临界区；否则旧回调可能在二次检查前
+            // 清掉新 Surface 刚暂存的呈现帧，即使最终返回 false 也已造成副作用。
+            self.clear_pending_presentation();
             guard.bump_sink_generation(&self.sink_generation);
             #[cfg(target_os = "android")]
             guard.android_slot.detach_window();
             let removed = guard.video_sink.take();
+            if removed.is_some() {
+                guard.active_decoder_name = None;
+            }
             guard.mark_all_outputs_detached();
             removed
         };
         drop(old_sink);
+        true
     }
 
     /// 返回当前渲染目标绑定代数（每次 `attach` / `detach` 单调递增）。
@@ -342,6 +515,98 @@ impl SessionMediaEngine {
         }
     }
 
+    /// 周期看门狗节拍：静止桌面期也排空延迟输出、检查零输出卡死等级并重挂待发 IDR 请求。
+    /// 在宿主机上无 Android 解码器时保持无副作用，仅更新告警可见性遥测。
+    pub fn tick_video_watchdog(
+        &self,
+        _generation: SessionGeneration,
+        now: Instant,
+    ) -> VideoWatchdogOutcome {
+        let mut outcome = VideoWatchdogOutcome::default();
+        #[allow(unused_mut)]
+        let mut staged_identities = Vec::new();
+        #[cfg(target_os = "android")]
+        let caps = android_video_codec_capabilities();
+        {
+            let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
+            if !guard.has_active_output() {
+                return outcome;
+            }
+
+            #[cfg(target_os = "android")]
+            if guard.android_slot.has_surface() {
+                let step = guard.android_slot.drain_outputs();
+                if step.fatal_codec_error {
+                    self.clear_pending_presentation();
+                    let (need_idr, action) = advance_decoder_ladder(&mut guard, &caps);
+                    if need_idr.is_some() {
+                        outcome.need_idr = need_idr;
+                    }
+                    if action.is_some() {
+                        outcome.recovery_action = action;
+                    }
+                    outcome.telemetry_changed = true;
+                } else {
+                    if step.released_frames > 0 {
+                        for identity in step.released_frame_identities {
+                            staged_identities.push(identity);
+                        }
+                    }
+                    if let Some((nw, nh)) = step.output_size
+                        && (nw != guard.width || nh != guard.height)
+                    {
+                        guard.width = nw;
+                        guard.height = nh;
+                        outcome.format_changed_size = Some((nw, nh));
+                    }
+                }
+            }
+
+            if guard.has_active_output()
+                && guard.watchdog.has_pending_zero_output()
+                && guard.watchdog.should_escalate(now)
+            {
+                self.clear_pending_presentation();
+                let stage_before = guard.decoder_ladder.telemetry_stage();
+                #[cfg(target_os = "android")]
+                {
+                    let (need_idr, action) = advance_decoder_ladder(&mut guard, &caps);
+                    if need_idr.is_some() {
+                        outcome.need_idr = need_idr;
+                    }
+                    if action.is_some() {
+                        outcome.recovery_action = action;
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    // iOS 没有 Android 软件组件阶梯；持续零输出只重请求 IDR，
+                    guard.watchdog.reset_for_new_decoder();
+                    // 用户需要时再通过兼容入口协商 H.264，绝不虚报 c2.android 解码器。
+                    outcome.need_idr = Some(IdrReason::DecoderReset);
+                }
+                outcome.telemetry_changed = outcome.need_idr.is_some()
+                    || outcome.recovery_action.is_some()
+                    || stage_before != guard.decoder_ladder.telemetry_stage();
+            }
+
+            // 首帧未出时持续保留待发 IDR 请求，交由视频泵按有界退避重试（失败发送也不会永久卡死）。
+            if guard.has_active_output() && !guard.rendered_any_frame && guard.pending_idr.is_none()
+            {
+                guard.pending_idr = Some(IdrReason::DecoderReset);
+            }
+
+            let (_, _, _, warning_changed) = guard.snapshot_recovery_fields(now);
+            if warning_changed {
+                outcome.telemetry_changed = true;
+            }
+        }
+        for identity in staged_identities {
+            self.stage_video_frame_for_presentation(identity);
+        }
+        outcome
+    }
+
     /// 读取当前视频遥测元数据 `(width, height, codec, hw_accelerated)`；
     /// 当 Android `AMediaCodec` Surface 已挂载**或**宿主 `video_sink`（如 iOS `VideoToolbox`）已挂载时上报 `hw_accelerated = true`。
     pub fn video_telemetry_meta(&self) -> (u32, u32, Option<VideoCodecKind>, bool) {
@@ -380,17 +645,41 @@ impl SessionMediaEngine {
         };
 
         let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.decoder_ladder.is_hevc_locked_out() && frame_codec == VideoCodecKind::Hevc {
+            // 会话级已锁定 H.264：宿主切档期间迟到的 HEVC 帧直接丢弃并催促刷新关键帧。
+            return VideoPushOutcome {
+                decode_time_us: started.elapsed().as_micros() as u32,
+                need_idr: Some(IdrReason::DecoderReset),
+                format_changed_size: None,
+                decoded_or_accepted: false,
+                recovery_action: None,
+            };
+        }
         if guard.codec != Some(frame_codec) {
+            if !guard.decoder_ladder.can_apply_stream_codec(frame_codec) {
+                // 保留旧活动流继续解码；拒收待确认/暂停期间迟到的异编码帧，不触发 IDR 风暴。
+                return VideoPushOutcome {
+                    decode_time_us: started.elapsed().as_micros() as u32,
+                    need_idr: None,
+                    format_changed_size: None,
+                    decoded_or_accepted: false,
+                    recovery_action: None,
+                };
+            }
             guard.codec = Some(frame_codec);
+            guard.decoder_ladder.set_stream_codec(frame_codec);
             guard.param_cache.clear();
             guard.awaiting_idr = true;
             guard.rendered_any_frame = false;
+            guard.watchdog.reset_for_new_decoder();
             #[cfg(target_os = "android")]
             {
                 self.clear_pending_presentation();
                 guard.android_slot.reset_decoder();
             }
         }
+        #[cfg(not(target_os = "android"))]
+        let _ = flags;
 
         let (summary, param_changed) = guard
             .param_cache
@@ -405,12 +694,18 @@ impl SessionMediaEngine {
                 need_idr: None,
                 format_changed_size: None,
                 decoded_or_accepted: false,
+                recovery_action: None,
             };
         }
 
-        if param_changed && guard.rendered_any_frame {
+        if param_changed {
+            // 参数集变化必须在首帧渲染前后都立即重置解码器，避免旧 CSD 与新流错配。
             guard.awaiting_idr = true;
             guard.rendered_any_frame = false;
+            guard.watchdog.reset_for_new_decoder();
+            if guard.pending_idr.is_none() {
+                guard.pending_idr = Some(IdrReason::DecoderReset);
+            }
             #[cfg(target_os = "android")]
             {
                 self.clear_pending_presentation();
@@ -418,15 +713,48 @@ impl SessionMediaEngine {
             }
         }
 
-        let is_key = flags.is_key_frame() || summary.has_idr;
-        let pending = guard.pending_idr.take();
+        let is_genuine_idr = summary.has_idr;
+        let params_complete = guard.param_cache.has_complete_sets(frame_codec);
+        // 严格 bootstrap：只有完整 CSD 且负载内真实含 IDR NAL 的帧才可作为首帧关键帧，绝不轻信 flags。
+        let is_key = is_genuine_idr && params_complete;
+        let pending = guard.pending_idr;
 
         if guard.awaiting_idr && !is_key {
+            guard.watchdog.record_input_failure(started, is_genuine_idr);
+            let retry = if guard.decoder_ladder.is_exhausted()
+                || guard.decoder_ladder.is_recovery_paused()
+                || guard.decoder_ladder.is_downgrade_pending()
+            {
+                None
+            } else {
+                Some(pending.unwrap_or(IdrReason::InitialSync))
+            };
             return VideoPushOutcome {
                 decode_time_us: started.elapsed().as_micros() as u32,
-                need_idr: Some(pending.unwrap_or(IdrReason::InitialSync)),
+                need_idr: retry,
                 format_changed_size: None,
                 decoded_or_accepted: false,
+                recovery_action: None,
+            };
+        }
+
+        #[cfg(target_os = "android")]
+        if guard.android_slot.has_surface() && !guard.android_slot.has_active_decoder() && !is_key {
+            guard.awaiting_idr = true;
+            guard.watchdog.record_input_failure(started, is_genuine_idr);
+            return VideoPushOutcome {
+                decode_time_us: started.elapsed().as_micros() as u32,
+                need_idr: if guard.decoder_ladder.is_exhausted()
+                    || guard.decoder_ladder.is_recovery_paused()
+                    || guard.decoder_ladder.is_downgrade_pending()
+                {
+                    None
+                } else {
+                    Some(pending.unwrap_or(IdrReason::InitialSync))
+                },
+                format_changed_size: None,
+                decoded_or_accepted: false,
+                recovery_action: None,
             };
         }
 
@@ -447,12 +775,14 @@ impl SessionMediaEngine {
         // 确保 IDR 帧前一定包含完整的 VPS/SPS/PPS，防止被控端编码器省略重复参数集导致硬解黑屏。
         let mut temp_buf = std::mem::take(&mut guard.frames_scratch);
         temp_buf.clear();
+        // `ensure_parameter_sets_on_idr` 会原地重排已有 Annex-B NAL，因此必须先放入当前负载，
+        // 再补齐缓存的 VPS/SPS/PPS；在空缓冲上调用会静默不处理，导致裸 IDR 缺少 CSD。
+        temp_buf.extend_from_slice(payload);
         if is_key {
             guard
                 .param_cache
                 .ensure_parameter_sets_on_idr(frame_codec, summary, &mut temp_buf);
         }
-        temp_buf.extend_from_slice(payload);
 
         let captured_gen = guard.sink_generation;
         let sink_dispatch = guard.video_sink.as_ref().map(|sink| {
@@ -473,36 +803,86 @@ impl SessionMediaEngine {
         });
 
         #[cfg(target_os = "android")]
-        let mut released_frames = Vec::new();
-        #[cfg(target_os = "android")]
-        let (mut format_changed_size, mut need_idr, mut accepted, mut accepted_by_native_surface) =
-            (None, if is_key { None } else { pending }, false, false);
+        let mut format_changed_size = None;
         #[cfg(not(target_os = "android"))]
-        let (format_changed_size, need_idr, mut accepted, accepted_by_native_surface) = (
-            sps_size_changed,
-            if is_key { None } else { pending },
-            true,
-            guard.surface_attached && sink_dispatch.is_none(),
-        );
+        let format_changed_size = sps_size_changed;
+        #[allow(unused_mut)]
+        let mut need_idr = None;
+        #[allow(unused_mut)]
+        let mut recovery_action = None;
+        let mut accepted = false;
+        #[cfg(target_os = "android")]
+        let mut accepted_by_native_surface = false;
+        #[cfg(not(target_os = "android"))]
+        let accepted_by_native_surface = guard.surface_attached && sink_dispatch.is_none();
+        #[cfg(target_os = "android")]
+        let mut released_frames = Vec::new();
 
         #[cfg(target_os = "android")]
         {
             if guard.android_slot.has_surface() {
                 let w = guard.width;
                 let h = guard.height;
-                let ensure_res = {
-                    let VideoPipelineState {
-                        param_cache,
-                        android_slot,
-                        ..
-                    } = &mut *guard;
-                    android_slot.ensure_started(frame_codec, w, h, param_cache)
-                };
-                if !matches!(&ensure_res, Ok(false)) {
-                    // 解码器重建或启动失败都使旧待呈现帧失效。
-                    self.clear_pending_presentation();
+                let caps = android_video_codec_capabilities();
+                let mut ensure_ok = false;
+                let mut last_decoder_name = None;
+                for _attempt in 0..4u32 {
+                    if guard.decoder_ladder.is_exhausted()
+                        || guard.decoder_ladder.is_downgrade_pending()
+                        || (guard.decoder_ladder.is_recovery_paused()
+                            && !guard.android_slot.has_active_decoder())
+                    {
+                        break;
+                    }
+                    let tier = guard.decoder_ladder.tier();
+                    let decoder_name = guard.decoder_ladder.decoder_name(&caps);
+                    let ensure_res = {
+                        let VideoPipelineState {
+                            param_cache,
+                            android_slot,
+                            ..
+                        } = &mut *guard;
+                        android_slot.ensure_started(
+                            frame_codec,
+                            w,
+                            h,
+                            param_cache,
+                            tier,
+                            decoder_name.as_deref(),
+                        )
+                    };
+                    match ensure_res {
+                        Ok(rebuilt) => {
+                            if rebuilt {
+                                // 解码器重建后旧待呈现帧失效，首帧观察窗口重新开始。
+                                self.clear_pending_presentation();
+                                guard.watchdog.reset_for_new_decoder();
+                            }
+                            last_decoder_name =
+                                guard.android_slot.active_decoder_name().or(decoder_name);
+                            ensure_ok = true;
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "AMediaCodec 配置/启动失败（tier={tier:?}, codec={frame_codec:?}），推进降级阶梯：{err}"
+                            );
+                            self.clear_pending_presentation();
+                            let (step_idr, step_action) = advance_decoder_ladder(&mut guard, &caps);
+                            need_idr = step_idr;
+                            recovery_action = step_action;
+                            if recovery_action.is_some()
+                                || guard.decoder_ladder.is_exhausted()
+                                || guard.decoder_ladder.active_codec() != frame_codec
+                            {
+                                break;
+                            }
+                        }
+                    }
                 }
-                if ensure_res.is_ok() {
+                if ensure_ok {
+                    guard.active_decoder_name =
+                        last_decoder_name.or_else(|| guard.android_slot.active_decoder_name());
                     let eager = !guard.rendered_any_frame || is_key || flags.is_still_keepalive();
                     let step = guard.android_slot.decode_annex_b(
                         &temp_buf,
@@ -519,24 +899,24 @@ impl SessionMediaEngine {
                         released_frames.extend(step.released_frame_identities.iter().copied());
                     }
                     if step.fatal_codec_error {
+                        guard.watchdog.record_input_failure(started, is_key);
                         self.clear_pending_presentation();
-                        guard.awaiting_idr = true;
-                        guard.rendered_any_frame = false;
-                        need_idr = Some(IdrReason::DecoderReset);
+                        let (step_idr, step_action) = advance_decoder_ladder(&mut guard, &caps);
+                        need_idr = step_idr;
+                        recovery_action = step_action;
                     } else {
                         if step.input_dropped {
+                            guard.watchdog.record_input_failure(started, is_key);
                             // 输入队列忙未送入解码器：绝不能清 `awaiting_idr`，丢掉的帧会让后续参考链全部花屏。
                             need_idr = Some(guard.mark_reference_chain_broken(pending));
                         } else {
-                            guard.awaiting_idr = false;
+                            guard.watchdog.record_valid_input_queued(started, is_key);
                             if is_key {
+                                guard.awaiting_idr = false;
                                 guard.pending_idr = None;
                             }
                             accepted = true;
                             accepted_by_native_surface = true;
-                        }
-                        if step.released_frames > 0 {
-                            guard.rendered_any_frame = true;
                         }
                         if let Some((nw, nh)) = step.output_size
                             && (nw != guard.width || nh != guard.height)
@@ -547,25 +927,41 @@ impl SessionMediaEngine {
                         }
                     }
                 } else {
-                    guard.awaiting_idr = true;
-                    need_idr = Some(IdrReason::DecoderReset);
+                    guard.active_decoder_name = guard.decoder_ladder.decoder_name(&caps);
+                    guard.watchdog.record_input_failure(started, is_key);
+                    // 降级协商中/暂停时保留活动 HEVC 的首帧与解码状态；真正耗尽才进入终态。
+                    if recovery_action.is_none()
+                        && !guard.decoder_ladder.is_recovery_paused()
+                        && !guard.decoder_ladder.is_downgrade_pending()
+                    {
+                        guard.awaiting_idr = true;
+                        guard.rendered_any_frame = false;
+                    }
+                    if need_idr.is_none()
+                        && !guard.decoder_ladder.is_exhausted()
+                        && !guard.decoder_ladder.is_recovery_paused()
+                        && !guard.decoder_ladder.is_downgrade_pending()
+                    {
+                        need_idr = Some(IdrReason::DecoderReset);
+                    }
                 }
             } else if sink_dispatch.is_some() {
-                guard.awaiting_idr = false;
-                guard.rendered_any_frame = true;
+                accepted = true;
                 if is_key {
+                    guard.awaiting_idr = false;
                     guard.pending_idr = None;
                 }
-                accepted = true;
             }
         }
 
         #[cfg(not(target_os = "android"))]
         {
-            guard.awaiting_idr = false;
-            guard.rendered_any_frame = true;
-            if is_key {
-                guard.pending_idr = None;
+            if sink_dispatch.is_some() || guard.surface_attached {
+                accepted = true;
+                if is_key {
+                    guard.awaiting_idr = false;
+                    guard.pending_idr = None;
+                }
             }
         }
 
@@ -593,6 +989,61 @@ impl SessionMediaEngine {
             need_idr,
             format_changed_size,
             decoded_or_accepted: accepted,
+            recovery_action,
+        }
+    }
+}
+
+/// 推进视频解码器降级阶梯并同步管线门控状态；返回本次需要发送的关键帧请求与编码恢复动作。
+#[cfg(target_os = "android")]
+fn advance_decoder_ladder(
+    guard: &mut VideoPipelineState,
+    caps: &AndroidVideoCodecCapabilities,
+) -> (Option<IdrReason>, Option<VideoRecoveryAction>) {
+    // 耗尽/协商暂停是终态；重复 tick 不得反复 reset 或靠 MIME 默认值偷偷复活解码器。
+    if guard.decoder_ladder.is_exhausted()
+        || guard.decoder_ladder.is_recovery_paused()
+        || guard.decoder_ladder.is_downgrade_pending()
+    {
+        guard.watchdog.acknowledge_escalation();
+        return (None, None);
+    }
+    let step = guard.decoder_ladder.next_recovery_step(caps);
+    match step {
+        DecoderRecoveryStep::DowngradeToH264 {
+            request_profile_update,
+            request_idr,
+        } => {
+            // 仅标记待协商，保留当前 HEVC 解码器、CSD 和已呈现状态直到 UpdateProfile 成功。
+            guard.active_decoder_name = guard.decoder_ladder.decoder_name(caps);
+            (
+                request_idr.then_some(IdrReason::DecoderReset),
+                request_profile_update.then_some(VideoRecoveryAction::SwitchToH264),
+            )
+        }
+        DecoderRecoveryStep::Reconfigure {
+            decoder_name,
+            request_idr,
+            request_profile_update,
+            ..
+        } => {
+            guard.awaiting_idr = true;
+            guard.rendered_any_frame = false;
+            guard.watchdog.reset_for_new_decoder();
+            guard.android_slot.reset_decoder();
+            guard.active_decoder_name = decoder_name;
+            (
+                request_idr.then_some(IdrReason::DecoderReset),
+                request_profile_update.then_some(VideoRecoveryAction::SwitchToH264),
+            )
+        }
+        DecoderRecoveryStep::Exhausted => {
+            guard.awaiting_idr = true;
+            guard.rendered_any_frame = false;
+            guard.watchdog.reset_for_new_decoder();
+            guard.android_slot.reset_decoder();
+            guard.active_decoder_name = None;
+            (Some(IdrReason::DecoderReset), None)
         }
     }
 }
@@ -624,7 +1075,8 @@ mod tests {
         let p_header =
             VideoFrameHeader::new(1, 1_000, 0, WireVideoCodec::H264, FrameFlags::empty(), 8);
         let p_nal = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x11];
-        let rejected = engine.push_video_frame(&p_header, &p_nal);
+        let rejected =
+            engine.push_video_frame_for_generation(&p_header, &p_nal, SessionGeneration(7));
         assert!(!rejected.decoded_or_accepted);
         assert!(matches!(rendered_rx.try_recv(), Err(TryRecvError::Empty)));
 
@@ -640,7 +1092,8 @@ mod tests {
             FrameFlags::empty().with(FrameFlags::KEY_FRAME),
             idr_nal.len() as u32,
         );
-        let accepted = engine.push_video_frame(&idr_header, &idr_nal);
+        let accepted =
+            engine.push_video_frame_for_generation(&idr_header, &idr_nal, SessionGeneration(7));
         assert!(accepted.decoded_or_accepted);
         assert!(
             matches!(rendered_rx.try_recv(), Err(TryRecvError::Empty)),
@@ -659,6 +1112,40 @@ mod tests {
                 surface_generation: None,
             }
         );
+    }
+
+    #[test]
+    fn pending_and_paused_downgrade_reject_late_codec_switch_at_media_boundary() {
+        let engine = SessionMediaEngine::new();
+        engine.update_stream_params(VideoCodecKind::Hevc, 1920, 1080);
+        {
+            let mut guard = engine.video.lock().unwrap_or_else(|p| p.into_inner());
+            let caps = android_video_codec_capabilities();
+            for _ in 0..8 {
+                if guard.decoder_ladder.is_downgrade_pending() {
+                    break;
+                }
+                let _ = guard.decoder_ladder.next_recovery_step(&caps);
+            }
+            assert!(guard.decoder_ladder.is_downgrade_pending());
+        }
+
+        // Profile 尚未确认时，迟到的 H.264 协商不能提前提交本地流状态。
+        engine.update_stream_params(VideoCodecKind::H264, 1280, 720);
+        {
+            let mut guard = engine.video.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(guard.codec, Some(VideoCodecKind::Hevc));
+            assert_eq!((guard.width, guard.height), (1920, 1080));
+            assert!(guard.decoder_ladder.is_downgrade_pending());
+            guard.decoder_ladder.rollback_h264_downgrade();
+        }
+
+        // 失败暂停同样拒绝异编码协商，保留活动 HEVC 和旧分辨率。
+        engine.update_stream_params(VideoCodecKind::H264, 1280, 720);
+        let guard = engine.video.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(guard.codec, Some(VideoCodecKind::Hevc));
+        assert_eq!((guard.width, guard.height), (1920, 1080));
+        assert!(guard.decoder_ladder.is_recovery_paused());
     }
 
     /// release 只暂存身份；错误代次、detach 都不能把待呈现帧变成 Ownership 事件。
@@ -714,6 +1201,32 @@ mod tests {
         assert_eq!(identity.frame_seq, 3);
         assert_eq!(identity.pts_us, 3_000);
         assert!(matches!(rendered_rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn actual_presentation_controls_first_frame_and_rejects_stale_surface() {
+        let engine = SessionMediaEngine::new();
+        engine.simulate_attach_surface_for_host();
+        engine.prepare_presentation_generation(7);
+        let surface_generation = engine.sink_generation();
+        let watermark = engine.stage_video_frame_for_presentation(RenderedVideoFrame {
+            display_id: 0,
+            frame_seq: 1,
+            generation: 7,
+            pts_us: 1_000,
+            surface_generation: Some(surface_generation),
+        });
+        assert!(engine.is_surface_attached_without_render());
+        assert!(!engine.commit_surface_presentation(surface_generation + 1, watermark));
+        assert!(engine.is_surface_attached_without_render());
+
+        assert!(engine.commit_surface_presentation(surface_generation, watermark));
+        assert!(!engine.is_surface_attached_without_render());
+
+        engine.simulate_attach_surface_for_host();
+        assert!(engine.is_surface_attached_without_render());
+        assert!(!engine.commit_surface_presentation(surface_generation, watermark));
+        assert!(engine.is_surface_attached_without_render());
     }
 
     /// 连接代次变化必须清空上一代队列，旧 commit 不能唤醒新连接的光标门限。

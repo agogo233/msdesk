@@ -94,6 +94,11 @@ public struct ProfileSettingsTabView: View {
     private var accountSyncCard: some View {
         let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let fieldShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let policy = store.effectiveRegistrationMode
+        let policyError = store.effectiveRegistrationErrorCode
+        let registrationClosed = policy == .closed || policyError == RegistrationPolicy.registrationClosed
+        let inviteRequired = policy == .invite || policyError == RegistrationPolicy.inviteCodeInvalid
+        let showInviteField = isRegisterMode && !registrationClosed && policy != .open
 
         return VStack(alignment: .leading, spacing: 12) {
             Text("自建服务器与账号同步")
@@ -190,6 +195,19 @@ public struct ProfileSettingsTabView: View {
                         .foregroundStyle(colors.success)
                 }
 
+                if isRegisterMode && (policy != .unknown || policyError != nil) {
+                    Text(
+                        registrationClosed
+                            ? "服务器已关闭注册，请切换为登录或联系管理员"
+                            : (inviteRequired
+                                ? "服务器要求邀请码，注册前请先填写有效邀请码"
+                                : (policy == .open ? "服务器开放注册，无需邀请码" : "未识别注册策略，邀请码可选；失败时会按服务端结构化错误提示"))
+                    )
+                    .font(.system(size: 12))
+                    .foregroundStyle(registrationClosed ? colors.danger : colors.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
                 TextField(
                     "账号用户名",
                     text: Binding(
@@ -220,9 +238,9 @@ public struct ProfileSettingsTabView: View {
                 .background(fieldShape.fill(colors.surfaceSubtle))
                 .overlay(fieldShape.strokeBorder(colors.borderStrong, lineWidth: 1))
 
-                if isRegisterMode {
+                if showInviteField {
                     TextField(
-                        "注册邀请码（服务端未开启可留空）",
+                        inviteRequired ? "注册邀请码（必填）" : "注册邀请码（可选，兼容旧版服务器）",
                         text: Binding(
                             get: { store.inviteCodeDraft },
                             set: { store.inviteCodeDraft = $0 }
@@ -251,9 +269,11 @@ public struct ProfileSettingsTabView: View {
                     isLoading: store.isAccountBusy,
                     isDisabled: store.serverUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                         store.usernameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                        store.passwordDraft.isEmpty
+                        store.passwordDraft.isEmpty || (isRegisterMode && registrationClosed) ||
+                        (isRegisterMode && inviteRequired && store.inviteCodeDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 ) {
                     Task {
+                        guard !(isRegisterMode && registrationClosed) else { return }
                         _ = isRegisterMode ? await store.registerAccount() : await store.loginAccount()
                     }
                 }
@@ -275,6 +295,7 @@ public struct ProfileSettingsTabView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(registrationClosed && !isRegisterMode)
                 }
             }
         }

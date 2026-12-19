@@ -319,6 +319,10 @@ final class LiveRustRemoteSessionAdapter: RemoteSessionClientProtocol {
         try await inner.requestIdr()
     }
 
+    func retryVideoCompatibility() async throws {
+        try await inner.retryVideoCompatibility()
+    }
+
     func setLocalAudioMuted(_ muted: Bool) async throws {
         try await inner.setLocalAudioMuted(muted: muted)
     }

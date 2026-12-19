@@ -67,6 +67,7 @@ pub struct ServerHealthDto {
     pub version: String,
     pub relay_url: Option<String>,
     pub embedded_relay_enabled: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub registration_mode: String,
     #[serde(default)]
     pub relay_quic_port: Option<u16>,
@@ -74,6 +75,14 @@ pub struct ServerHealthDto {
     pub relay_stun_ports: Option<[u16; 2]>,
     #[serde(default)]
     pub relay_quic_cert_pem: Option<String>,
+}
+
+/// 旧版/部分网关可能把未声明的 registration_mode 编码为 null；与缺失字段一样归为 unknown。
+fn deserialize_null_default<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// 用户概要信息。
@@ -442,6 +451,45 @@ pub(crate) fn is_legacy_controller_register_error(status: StatusCode, raw: &[u8]
     .any(|kw| haystack.contains(kw))
 }
 
+/// 将服务端 `registration_mode` 归一化为移动端策略枚举字符串（`open` / `invite` / `closed` / `unknown`）。
+/// 旧版服务端或未识别值返回 `unknown`，移动端据此保留邀请码可选输入并依赖结构化错误兜底。
+pub fn normalize_registration_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "open" => "open",
+        "invite" | "invite_code" | "invite-only" | "invite_only" => "invite",
+        "closed" | "disabled" | "registration_closed" | "registration_disabled" => "closed",
+        _ => "unknown",
+    }
+}
+
+/// 识别结构化注册错误码，以及旧版服务端仅返回中文 403 文本时的等价语义。
+fn classify_registration_error(code: &str, message: &str) -> Option<&'static str> {
+    let code = code.trim().to_ascii_lowercase();
+    if code == "invite_code_invalid"
+        || message.contains("邀请码无效")
+        || message.contains("邀请码缺失")
+    {
+        Some("invite_code_invalid")
+    } else if matches!(
+        code.as_str(),
+        "registration_closed" | "registration_disabled"
+    ) || message.contains("注册已关闭")
+        || message.contains("已关闭新账号注册")
+    {
+        Some("registration_closed")
+    } else {
+        None
+    }
+}
+
+fn registration_error(kind: &str, reason: String) -> MobileError {
+    if kind == "invite_code_invalid" {
+        MobileError::InviteCodeInvalid { reason }
+    } else {
+        MobileError::RegistrationClosed { reason }
+    }
+}
+
 /// 将服务端标准错误信封转换为语义明确的 `MobileError`。
 fn decode_api_error(status: StatusCode, raw: &[u8]) -> MobileError {
     if let Ok(env) = serde_json::from_slice::<ErrorEnvelope>(raw) {
@@ -449,6 +497,9 @@ fn decode_api_error(status: StatusCode, raw: &[u8]) -> MobileError {
             Some(secs) => format!("{}（请 {} 秒后重试）", env.error.message, secs),
             None => env.error.message,
         };
+        if let Some(kind) = classify_registration_error(&env.error.code, &detail) {
+            return registration_error(kind, detail);
+        }
         return match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 MobileError::AuthFailed { reason: detail }
@@ -461,7 +512,87 @@ fn decode_api_error(status: StatusCode, raw: &[u8]) -> MobileError {
             },
         };
     }
+    let raw_text = String::from_utf8_lossy(raw);
+    if status == StatusCode::FORBIDDEN
+        && let Some(kind) = classify_registration_error("", &raw_text)
+    {
+        return registration_error(kind, raw_text.into_owned());
+    }
     MobileError::Network {
         reason: format!("服务器返回 HTTP {}", status.as_u16()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_mode_normalization_covers_open_invite_closed_and_legacy_unknown() {
+        assert_eq!(normalize_registration_mode(" open "), "open");
+        assert_eq!(normalize_registration_mode("INVITE"), "invite");
+        assert_eq!(normalize_registration_mode("invite_only"), "invite");
+        assert_eq!(
+            normalize_registration_mode("registration_disabled"),
+            "closed"
+        );
+        assert_eq!(normalize_registration_mode("future-mode"), "unknown");
+        assert_eq!(normalize_registration_mode(""), "unknown");
+    }
+
+    #[test]
+    fn structured_registration_errors_keep_specific_recovery_variants() {
+        let invite = decode_api_error(
+            StatusCode::BAD_REQUEST,
+            br#"{"error":{"code":"invite_code_invalid","message":"bad invite"}}"#,
+        );
+        assert!(matches!(invite, MobileError::InviteCodeInvalid { .. }));
+
+        let closed = decode_api_error(
+            StatusCode::FORBIDDEN,
+            br#"{"error":{"code":"registration_closed","message":"registration closed","retry_after_secs":30}}"#,
+        );
+        match closed {
+            MobileError::RegistrationClosed { reason } => {
+                assert!(reason.contains("registration closed"));
+                assert!(reason.contains("30"));
+            }
+            other => panic!("expected registration closed, got {other:?}"),
+        }
+
+        let legacy_invite = decode_api_error(StatusCode::FORBIDDEN, "邀请码无效或缺失".as_bytes());
+        assert!(matches!(
+            legacy_invite,
+            MobileError::InviteCodeInvalid { .. }
+        ));
+        let legacy_closed = decode_api_error(
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"code":"forbidden","message":"已关闭新账号注册"}}"#.as_bytes(),
+        );
+        assert!(matches!(
+            legacy_closed,
+            MobileError::RegistrationClosed { .. }
+        ));
+    }
+
+    #[test]
+    fn health_without_registration_mode_is_legacy_unknown_instead_of_parse_failure() {
+        let dto: ServerHealthDto = serde_json::from_str(
+            r#"{"status":"ok","version":"0.1.0","relay_url":null,"embedded_relay_enabled":false}"#,
+        )
+        .expect("legacy health should deserialize");
+        assert_eq!(
+            normalize_registration_mode(&dto.registration_mode),
+            "unknown"
+        );
+
+        let null_dto: ServerHealthDto = serde_json::from_str(
+            r#"{"status":"ok","version":"0.1.0","relay_url":null,"embedded_relay_enabled":false,"registration_mode":null}"#,
+        )
+        .expect("null registration mode should be legacy-compatible");
+        assert_eq!(
+            normalize_registration_mode(&null_dto.registration_mode),
+            "unknown"
+        );
     }
 }

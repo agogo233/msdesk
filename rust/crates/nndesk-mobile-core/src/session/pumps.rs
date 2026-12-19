@@ -23,6 +23,9 @@ pub use crate::session::telemetry::{
     build_telemetry_snapshot_with_ext, is_service_takeover_ack,
 };
 use crate::{
+    media::android_codec::{
+        BOOTSTRAP_IDR_RETRY_INITIAL, BOOTSTRAP_IDR_RETRY_MAX, WATCHDOG_TICK_INTERVAL,
+    },
     session::{MobileRemoteSession, telemetry::refresh_session_telemetry},
     types::MobileCursorSnapshot,
 };
@@ -579,6 +582,22 @@ async fn handle_inbound_control(
             if action == SystemControlKind::LaunchApp {
                 session.rpc_hub.on_launch_app_ack(accepted, detail.clone());
             }
+            let mute_transition = if action == SystemControlKind::MuteHostAudio {
+                let transition = session.apply_host_audio_mute_ack(accepted, generation.0);
+                if transition.changed {
+                    session.emit_snapshot_changed();
+                }
+                transition.follow_up
+            } else {
+                None
+            };
+            if let Some(next) = mute_transition
+                && let Err(err) = session
+                    .send_host_audio_mute_follow_up(next, generation.0)
+                    .await
+            {
+                tracing::warn!("发送合并后的被控端静音请求失败：{err}");
+            }
             if !accepted
                 && matches!(
                     action,
@@ -641,7 +660,7 @@ async fn run_datagram_and_ping_pump(
             dgram = transport.recv_datagram() => {
                 match dgram {
                     Ok(Some(DatagramPacket::OpusAudio { seq, channels, frame_ms, payload, .. })) => {
-                        session.media_engine.audio().push_opus_packet(seq, channels, frame_ms, &payload);
+                        session.media_engine.audio().enqueue_opus_packet(seq, channels, frame_ms, &payload);
                     }
                     Ok(Some(DatagramPacket::TelemetryPong { client_ts_us, host_encode_us, .. })) => {
                         let now_us = now_unix_micros();
@@ -695,6 +714,24 @@ pub fn try_acquire_idr_dispatch(
     }
 }
 
+/// 帧到达触发的 IDR 不得把 `DecoderReset` 当作每次都免节流的紧急事件；
+/// attach/显示切换仍走上面的紧急入口，重复 bootstrap 失败只能通过此调度器限频。
+pub fn try_acquire_frame_idr_dispatch(
+    reason: IdrReason,
+    last_sent_at: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if reason != IdrReason::DecoderReset {
+        return try_acquire_idr_dispatch(reason, last_sent_at, now);
+    }
+    if last_sent_at.is_none_or(|prev| now.saturating_duration_since(prev) >= IDR_REQUEST_THROTTLE) {
+        *last_sent_at = Some(now);
+        true
+    } else {
+        false
+    }
+}
+
 async fn run_video_pump(
     session: Arc<MobileRemoteSession>,
     transport: Arc<dyn nndesk_application::ports::transport::PeerTransport>,
@@ -707,10 +744,116 @@ async fn run_video_pump(
     let mut frames_in_window = 0u32;
     let mut bytes_in_window = 0u64;
     let mut rendered_frame_rx = session.media_engine.subscribe_rendered_frames();
+    let mut watchdog_ticker = tokio::time::interval(WATCHDOG_TICK_INTERVAL);
+    watchdog_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_watchdog_surface_gen = session.media_engine.sink_generation();
+    let mut bootstrap_idr_backoff = BOOTSTRAP_IDR_RETRY_INITIAL;
+    let mut next_bootstrap_idr_at: Option<Instant> = None;
 
     loop {
         let next_frame = tokio::select! {
             _ = cancel.cancelled() => break,
+            _ = watchdog_ticker.tick() => {
+                let now = Instant::now();
+                let sink_gen = session.media_engine.sink_generation();
+                if sink_gen != last_watchdog_surface_gen {
+                    last_watchdog_surface_gen = sink_gen;
+                    bootstrap_idr_backoff = BOOTSTRAP_IDR_RETRY_INITIAL;
+                    next_bootstrap_idr_at = None;
+                }
+                if let Some((action, display_id)) = session.due_video_recovery_retry(now) {
+                    if let Err(err) = session.apply_video_recovery_action(action, display_id).await {
+                        tracing::warn!("视频降级重试失败，等待下一次有界退避：{err}");
+                    }
+                    // 同一 tick 不再叠加 ladder 动作，避免一次失败触发两次 Profile 更新。
+                    continue;
+                }
+                let outcome = session.media_engine.tick_video_watchdog(generation, now);
+                if let Some((w, h)) = outcome.format_changed_size {
+                    let display_id = session
+                        .orchestrator
+                        .snapshot()
+                        .active_display_id
+                        .unwrap_or(0);
+                    session.listener.on_video_size_changed(
+                        i32::from(display_id),
+                        w as i32,
+                        h as i32,
+                    );
+                    session.emit_snapshot_changed();
+                }
+                let mut dispatched_idr = false;
+                if let Some(action) = outcome.recovery_action {
+                    let display_id = session
+                        .orchestrator
+                        .snapshot()
+                        .active_display_id
+                        .unwrap_or(0);
+                    if let Err(err) = session
+                        .apply_video_recovery_action(action, display_id)
+                        .await
+                    {
+                        tracing::warn!("应用视频解码恢复动作失败：{err}");
+                    }
+                    dispatched_idr = true;
+                }
+                if let Some(reason) = outcome.need_idr {
+                    if try_acquire_idr_dispatch(reason, &mut last_idr_req_at, now) {
+                        let active_id = session
+                            .orchestrator
+                            .snapshot()
+                            .active_display_id
+                            .unwrap_or(0);
+                        if session
+                            .orchestrator
+                            .request_idr_for_display(active_id, reason)
+                            .await
+                            .is_err()
+                        {
+                            session.media_engine.restore_pending_idr(reason);
+                        }
+                    } else {
+                        session.media_engine.restore_pending_idr(reason);
+                    }
+                    dispatched_idr = true;
+                }
+                if outcome.telemetry_changed {
+                    session.emit_snapshot_changed();
+                }
+                if dispatched_idr {
+                    next_bootstrap_idr_at = Some(now + bootstrap_idr_backoff);
+                } else if session.media_engine.is_surface_attached_without_render() {
+                    if let Some(reason) = session.media_engine.peek_pending_idr() {
+                        let due = next_bootstrap_idr_at.is_none_or(|t| now >= t);
+                        if due {
+                            let active_id = session
+                                .orchestrator
+                                .snapshot()
+                                .active_display_id
+                                .unwrap_or(0);
+                            if session
+                                .orchestrator
+                                .request_idr_for_display(active_id, reason)
+                                .await
+                                .is_ok()
+                            {
+                                bootstrap_idr_backoff =
+                                    (bootstrap_idr_backoff * 2).min(BOOTSTRAP_IDR_RETRY_MAX);
+                                next_bootstrap_idr_at = Some(now + bootstrap_idr_backoff);
+                            } else {
+                                session.media_engine.restore_pending_idr(reason);
+                                next_bootstrap_idr_at = Some(now + BOOTSTRAP_IDR_RETRY_INITIAL);
+                            }
+                        }
+                    } else {
+                        next_bootstrap_idr_at = None;
+                    }
+                } else {
+                    bootstrap_idr_backoff = BOOTSTRAP_IDR_RETRY_INITIAL;
+                    next_bootstrap_idr_at = None;
+                }
+                continue;
+            }
             _ = session.media_engine.idr_notify().notified() => {
                 if let Some(urgent_reason) = session.media_engine.take_pending_idr() {
                     if try_acquire_idr_dispatch(urgent_reason, &mut last_idr_req_at, Instant::now())
@@ -747,6 +890,9 @@ async fn run_video_pump(
                             if presentation_changed {
                                 emit_cursor_snapshot(&session, &cursor_state, identity.display_id);
                             }
+                            if session.media_engine.take_presentation_state_dirty() {
+                                session.emit_snapshot_changed();
+                            }
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
@@ -776,6 +922,18 @@ async fn run_video_pump(
             .latest_decode_us
             .store(outcome.decode_time_us, Ordering::Relaxed);
 
+        // 配置/启动失败可能在有输入帧时就已确定需要降级，不能等 250ms 看门狗才处理；
+        // 与看门狗共用同一恢复入口，保证 UpdateProfile + DecoderReset 原子衔接。
+        if let Some(action) = outcome.recovery_action {
+            if let Err(err) = session
+                .apply_video_recovery_action(action, header.display_id)
+                .await
+            {
+                tracing::warn!("应用视频帧解码恢复动作失败：{err}");
+            }
+            session.emit_snapshot_changed();
+        }
+
         if let Some((w, h)) = outcome.format_changed_size {
             session.listener.on_video_size_changed(
                 i32::from(header.display_id),
@@ -788,7 +946,7 @@ async fn run_video_pump(
             .need_idr
             .or_else(|| session.media_engine.take_pending_idr());
         if let Some(reason) = candidate_idr {
-            if try_acquire_idr_dispatch(reason, &mut last_idr_req_at, Instant::now()) {
+            if try_acquire_frame_idr_dispatch(reason, &mut last_idr_req_at, Instant::now()) {
                 if session
                     .orchestrator
                     .request_idr_for_display(header.display_id, reason)

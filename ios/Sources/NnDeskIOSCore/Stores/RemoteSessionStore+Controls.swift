@@ -255,6 +255,18 @@ extension RemoteSessionStore {
         try? await client.requestIdr()
     }
 
+    /// 用户点击兼容模式重试：切到 H.264 显式软件解码并请求新 IDR。
+    public func retryVideoCompatibility() async {
+        guard !isRetryingVideoRecovery, let client else { return }
+        isRetryingVideoRecovery = true
+        defer { isRetryingVideoRecovery = false }
+        do {
+            try await client.retryVideoCompatibility()
+        } catch {
+            onToast?(LiveRustTypeMappers.describeError(error), .error)
+        }
+    }
+
     public func setLocalAudioMuted(_ muted: Bool) async {
         audioEngine.setPlaybackMuted(muted)
         snapshot.localAudioMuted = muted
@@ -284,7 +296,10 @@ extension RemoteSessionStore {
     }
 
     public func setHostAudioMuted(_ muted: Bool) async {
-        guard let client else { return }
+        guard snapshot.capabilities.supportsHostMute, snapshot.canMutateRemote, let client else {
+            onToast?("当前会话不允许变更被控端静音", .warning)
+            return
+        }
         do {
             try await client.setHostAudioMuted(muted)
         } catch {

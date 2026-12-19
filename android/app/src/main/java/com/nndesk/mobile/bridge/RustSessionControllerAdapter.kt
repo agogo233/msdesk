@@ -62,7 +62,7 @@ internal class RustSessionControllerAdapter(
     private val connectSessionFn: suspend (MobileConnectRequest, MobileSessionListener) -> MobileRemoteSessionInterface =
         { req, listener -> requireNotNull(runtime).connectSession(req, listener) },
     private val attachVideoSurfaceFn: (Long, Surface, Int, Int) -> Long = NnDeskNativeBridge::nativeAttachVideoSurface,
-    private val detachVideoSurfaceFn: (Long) -> Unit = NnDeskNativeBridge::nativeDetachVideoSurface,
+    private val detachVideoSurfaceFn: (Long, Long) -> Unit = NnDeskNativeBridge::nativeDetachVideoSurface,
     private val captureSurfaceReleaseWatermarkFn: (Long, Long) -> Long =
         NnDeskNativeBridge::nativeCaptureSurfaceReleaseWatermark,
     private val commitSurfacePresentationFn: (Long, Long, Long) -> Boolean =
@@ -83,6 +83,7 @@ internal class RustSessionControllerAdapter(
         commitSurfacePresentationFn,
     )
     private val closed = AtomicBoolean(false)
+    private val videoRecoveryRetryInFlight = AtomicBoolean(false)
     private val pendingInitialLaunchApp = AtomicReference(initialLaunchApp)
     private val connectGeneration = AtomicLong(0L)
 
@@ -205,7 +206,7 @@ internal class RustSessionControllerAdapter(
     private fun retireSession(session: MobileRemoteSessionInterface, reason: String) {
         audioPump.shutdown()
         val handle = runCatching { session.nativeHandle() }.getOrDefault(0L)
-        if (handle != 0L) runCatching { detachVideoSurfaceFn(handle) }
+        if (handle != 0L) runCatching { detachVideoSurfaceFn(handle, 0L) }
         CoroutineScope(Dispatchers.IO).launch {
             runCatching { session.releaseAllModifiers() }
             runCatching { session.disconnect(reason) }
@@ -228,6 +229,7 @@ internal class RustSessionControllerAdapter(
         if (!closed.get() && surfaceSlot.attach(surface, width, height)) requestIdr()
     }
     override fun detachSurface() = surfaceSlot.detach()
+    override fun detachSurface(destroyedSurface: Surface) = surfaceSlot.detach(destroyedSurface)
 
     /** doFrame 同步采样水位；release 输出缓冲不会调用这里。 */
     override fun captureSurfacePresentationCutoff(): SurfacePresentationCutoff? =
@@ -318,7 +320,7 @@ internal class RustSessionControllerAdapter(
         }
     }
 
-    override fun setHostMuted(muted: Boolean) = launchMutation { it.setHostAudioMuted(muted) }
+    override fun setHostMuted(muted: Boolean) = launchHostMute(muted)
     override fun setPrivacyScreen(enabled: Boolean) = launchMutation { it.setPrivacyCurtain(enabled) }
     override fun setLockOnDisconnect(enabled: Boolean) = launchMutation { it.setAutoLockOnDisconnect(enabled) }
     override fun setLandscapeLocked(landscape: Boolean) { _state.update { it.copy(landscapeLocked = landscape) } }
@@ -339,6 +341,28 @@ internal class RustSessionControllerAdapter(
     }
 
     override fun requestIdr() = launchControl { it.requestIdr() }
+    override fun retryVideoCompatibility() {
+        if (closed.get() || !videoRecoveryRetryInFlight.compareAndSet(false, true)) return
+        val gen = connectGeneration.get()
+        _state.update { it.copy(isRetryingVideoRecovery = true) }
+        scope.launch(Dispatchers.IO) {
+            try {
+                val session = rustSession ?: return@launch
+                if (closed.get() || gen != connectGeneration.get()) return@launch
+                runCatching { session.retryVideoCompatibility() }.onFailure { err ->
+                    if (closed.get() || gen != connectGeneration.get()) return@onFailure
+                    val fresh = runCatching { session.snapshot() }.getOrNull()
+                    _state.update { cur ->
+                        (fresh?.mergeIntoUiState(cur) ?: cur).copy(bannerMessage = readableError(err))
+                    }
+                }
+            } finally {
+                // 先更新 UI 再释放原子守卫，避免旧任务清掉新一次重试的状态。
+                _state.update { it.copy(isRetryingVideoRecovery = false) }
+                videoRecoveryRetryInFlight.set(false)
+            }
+        }
+    }
 
     override fun requestInputElevation() {
         val session = rustSession ?: return
@@ -520,6 +544,24 @@ internal class RustSessionControllerAdapter(
                 if (_state.value.phase == SessionLifecyclePhase.STREAMING) {
                     _state.update { it.copy(connectedElapsedSecs = it.connectedElapsedSecs + 1L) }
                 }
+            }
+        }
+    }
+
+    /** 被控端静音不进入单线程 controlQueue：快速点击必须立即进入 Rust 单飞 tracker 合并。 */
+    private fun launchHostMute(muted: Boolean) {
+        if (!_state.value.canMutateRemote) return
+        val gen = connectGeneration.get()
+        scope.launch(Dispatchers.IO) {
+            val session = rustSession ?: return@launch
+            if (closed.get() || gen != connectGeneration.get()) return@launch
+            runCatching { session.setHostAudioMuted(muted) }.onFailure { err ->
+                if (closed.get() || gen != connectGeneration.get()) return@onFailure
+                val fresh = runCatching { session.snapshot() }.getOrNull()
+                val msg = readableError(err)
+                _state.update { cur -> (fresh?.mergeIntoUiState(cur) ?: cur).copy(bannerMessage = msg) }
+                val handle = runCatching { session.nativeHandle() }.getOrDefault(0L)
+                if (handle != 0L) syncAudioAndForegroundService(handle)
             }
         }
     }

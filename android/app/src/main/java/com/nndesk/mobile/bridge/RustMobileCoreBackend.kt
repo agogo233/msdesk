@@ -248,6 +248,9 @@ class RustMobileCoreBackend(
     override fun probeServer(serverUrl: String) =
         accountCoordinator.probeServer(serverUrl)
 
+    override fun onServerUrlDraftChanged(serverUrl: String) =
+        accountCoordinator.onServerUrlDraftChanged(serverUrl)
+
     override fun loginAccount(serverUrl: String, username: String, password: String) =
         accountCoordinator.loginAccount(serverUrl, username, password)
 

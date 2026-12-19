@@ -2,12 +2,16 @@
 //!
 //! @author kongweiguang
 
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use nndesk_application::{ShutdownDeadline, ViewerConnectRequest, ViewerSessionOrchestrator};
-use nndesk_domain::{AccessMode, DeviceOs, PrivacyScreenMode};
+use nndesk_domain::{AccessMode, DeviceOs, PrivacyScreenMode, VideoCodecKind};
 use nndesk_protocol::{
-    ClipboardPayload, CodecCapabilities, ControlMessage, KeyState, NormalizedCoord,
+    ClipboardPayload, CodecCapabilities, ControlMessage, IdrReason, KeyState, NormalizedCoord,
     ReliableInputEvent, RemotePowerAction, hid::usage,
 };
 use tokio::sync::mpsc;
@@ -24,11 +28,11 @@ use crate::{
         helpers::parse_device_uuid,
     },
     session::{
-        MobileRemoteSession,
+        MobileRemoteSession, PendingVideoRecovery,
         adaptive::AdaptiveDisplayState,
         lifecycle::{
-            NonBlockingInputCmd, SessionUiMirrorState, register_session_media_engine,
-            spawn_input_pump,
+            HostAudioMuteTracker, NonBlockingInputCmd, SessionUiMirrorState,
+            register_session_media_engine, spawn_input_pump,
         },
         pumps::spawn_session_pumps,
         viewport_fit::MobileWindowFitState,
@@ -87,6 +91,60 @@ pub fn compute_adaptive_mobile_virtual_resolution(phone_w: i32, phone_h: i32) ->
 }
 
 impl MobileRemoteSession {
+    /// 串行发送 mute 请求；首次失败最多立即重试一次，旧代次或已变化请求直接丢弃。
+    pub(crate) async fn send_host_audio_mute_follow_up(
+        &self,
+        muted: bool,
+        generation: u64,
+    ) -> Result<(), MobileError> {
+        let mut next_value = muted;
+        // 发送锁覆盖失败状态迁移和唯一重试，避免另一个发送方插到重试之间；
+        // 用户点击只写 mirror，不会被这把锁阻塞。
+        let _send_guard = self.host_audio_mute_send_mutex.lock().await;
+        // 第二次失败只登记保留意图，绝不进入无界重试循环。
+        for attempt in 0..2 {
+            {
+                let guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
+                if !guard
+                    .host_audio_mute
+                    .can_send_follow_up(generation, next_value)
+                {
+                    return Ok(());
+                }
+            }
+            let result = self
+                .send_raw_control(ControlMessage::MuteHostAudio { muted: next_value })
+                .await;
+
+            match result {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let transition = {
+                        let mut guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
+                        if attempt == 0 {
+                            guard.host_audio_mute.mark_send_failed(generation)
+                        } else {
+                            guard
+                                .host_audio_mute
+                                .mark_send_failed_with_policy(generation, false)
+                        }
+                    };
+                    if transition.changed {
+                        self.emit_snapshot_changed();
+                    }
+                    if attempt == 0
+                        && let Some(follow_up) = transition.follow_up
+                    {
+                        next_value = follow_up;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 执行完整建链握手、注册媒体句柄并拉起三平面并发泵。
     pub(crate) async fn connect_new(
         runtime: Arc<MobileCoreRuntime>,
@@ -108,19 +166,25 @@ impl MobileRemoteSession {
         // 否则被控端会将整场会话定死为 granted_full_control = false，导致用户进场后永久无法点「解锁操控」。
         // 真实是否降级为只读会话完全由被控端凭据/宿主策略在握手回包 snap.access_mode 中权威裁决。
         let access_mode = AccessMode::FullControl;
-        let profile = req.quality_preset.into_stream_profile(
+        let caps_android = crate::media::android_codec::android_video_codec_capabilities();
+        let preferred_codec = caps_android.preferred_codec(false);
+        let profile = req.quality_preset.into_stream_profile_with_preferred_codec(
             req.target_fps.clamp(15, 120) as u16,
             req.audio_enabled,
             true,
+            preferred_codec,
         );
         let mut caps = CodecCapabilities::baseline();
+        caps.supported_codecs = caps_android.supported_codecs(false);
         caps.supports_yuv444 = false;
         caps.supports_hdr10 = false;
         caps.supports_opus_audio = true;
         caps.supports_true_opus = true;
-        caps.max_width = 3840;
-        caps.max_height = 2160;
-        caps.max_fps = req.max_screen_fps.clamp(30, 120) as u16;
+        caps.max_width = caps_android.max_width.clamp(640, 3840);
+        caps.max_height = caps_android.max_height.clamp(360, 2160);
+        caps.max_fps =
+            (req.max_screen_fps.clamp(30, 120) as u32).min(caps_android.max_fps.max(30)) as u16;
+        caps.prefers_constrained_baseline = true;
 
         let viewer_req = ViewerConnectRequest {
             target: target.clone(),
@@ -181,6 +245,9 @@ impl MobileRemoteSession {
             service_takeover_attempt: std::sync::atomic::AtomicU32::new(0),
             service_takeover_in_flight: std::sync::atomic::AtomicBool::new(false),
             reconnect_mutex: tokio::sync::Mutex::new(()),
+            profile_update_mutex: tokio::sync::Mutex::new(()),
+            pending_video_recovery: std::sync::Mutex::new(None),
+            host_audio_mute_send_mutex: tokio::sync::Mutex::new(()),
             mirror: std::sync::Mutex::new(SessionUiMirrorState {
                 interaction_mode: if crate::types::is_full_control(snap.access_mode) {
                     req.initial_interaction_mode
@@ -191,7 +258,7 @@ impl MobileRemoteSession {
                 adaptive: AdaptiveDisplayState::with_previous_display(snap.active_display_id),
                 window_fit: MobileWindowFitState::default(),
                 mic_passthrough_enabled: false,
-                host_audio_muted: false,
+                host_audio_mute: HostAudioMuteTracker::new(snap.generation.0),
                 privacy_curtain_enabled: false,
                 auto_lock_on_disconnect: false,
                 connect_request: viewer_req,
@@ -237,20 +304,148 @@ impl MobileRemoteSession {
         preset: MobileQualityPreset,
         target_fps: i32,
     ) -> Result<(), MobileError> {
+        // 与降级共用profile锁；失败时不提前修改 mirror，活动 HEVC/旧质量仍可继续使用。
+        let _profile_guard = self.profile_update_mutex.lock().await;
         let current = self.orchestrator.snapshot().profile;
-        let next_profile = preset.into_stream_profile(
+        let caps_android = crate::media::android_codec::android_video_codec_capabilities();
+        let prefer_h264 = self.media_engine.is_hevc_locked_out() || !caps_android.hevc_supported;
+        let preferred_codec = caps_android.preferred_codec(prefer_h264);
+        let next_profile = preset.into_stream_profile_with_preferred_codec(
             target_fps.clamp(15, 120) as u16,
             current.audio_enabled,
             current.clipboard_sync,
+            preferred_codec,
         );
+        self.orchestrator
+            .update_profile_hot(next_profile.clone())
+            .await?;
         {
             let mut guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
             guard.quality_preset = preset;
-            guard.connect_request.profile = next_profile.clone();
+            guard.connect_request.profile = next_profile;
         }
-        self.orchestrator.update_profile_hot(next_profile).await?;
         self.emit_snapshot_changed();
         Ok(())
+    }
+
+    /// 执行视频泵/用户触发的编码恢复动作；Profile 更新成功后才提交本地 codec切换。
+    pub(crate) async fn apply_video_recovery_action(
+        &self,
+        action: crate::media::VideoRecoveryAction,
+        display_id: u16,
+    ) -> Result<(), MobileError> {
+        let _profile_guard = self.profile_update_mutex.lock().await;
+        let result = self
+            .apply_video_recovery_action_locked(action, display_id)
+            .await;
+        match &result {
+            Ok(()) => self.clear_pending_video_recovery(),
+            Err(_) => {
+                // 更新失败前没有提交 lock_out，活动 HEVC 和旧 CSD 仍可继续解码。
+                self.media_engine.rollback_h264_downgrade();
+                self.remember_video_recovery_failure(action, display_id);
+            }
+        }
+        result
+    }
+
+    async fn apply_video_recovery_action_locked(
+        &self,
+        action: crate::media::VideoRecoveryAction,
+        display_id: u16,
+    ) -> Result<(), MobileError> {
+        let current = self.orchestrator.snapshot().profile;
+        let preset = self
+            .mirror
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .quality_preset;
+        let next_profile = preset.into_stream_profile_with_preferred_codec(
+            current.target_fps,
+            current.audio_enabled,
+            current.clipboard_sync,
+            VideoCodecKind::H264,
+        );
+        self.orchestrator
+            .update_profile_hot(next_profile.clone())
+            .await?;
+        match action {
+            crate::media::VideoRecoveryAction::SwitchToH264 => self.media_engine.lock_out_hevc(),
+            crate::media::VideoRecoveryAction::RetrySoftwareH264 => {
+                self.media_engine.force_software_h264_recovery();
+            }
+        }
+        {
+            let mut guard = self.mirror.lock().unwrap_or_else(|p| p.into_inner());
+            guard.connect_request.profile = next_profile;
+        }
+        let _ = self
+            .orchestrator
+            .request_idr_for_display(display_id, IdrReason::DecoderReset)
+            .await;
+        self.emit_snapshot_changed();
+        Ok(())
+    }
+
+    /// 返回到期但不移除的重试项；成功清除、失败递增次数，避免取出后把次数重置为 1。
+    pub(crate) fn due_video_recovery_retry(
+        &self,
+        now: Instant,
+    ) -> Option<(crate::media::VideoRecoveryAction, u16)> {
+        let guard = self
+            .pending_video_recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.as_ref().and_then(|pending| {
+            (pending.next_attempt_at <= now).then_some((pending.action, pending.display_id))
+        })
+    }
+
+    pub(crate) fn clear_pending_video_recovery(&self) {
+        *self
+            .pending_video_recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    fn remember_video_recovery_failure(
+        &self,
+        action: crate::media::VideoRecoveryAction,
+        display_id: u16,
+    ) {
+        const MAX_ATTEMPTS: u32 = 3;
+        let mut guard = self
+            .pending_video_recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let attempts = guard
+            .as_ref()
+            .filter(|pending| pending.action == action && pending.display_id == display_id)
+            .map_or(1, |pending| pending.attempts.saturating_add(1));
+        if attempts > MAX_ATTEMPTS {
+            *guard = None;
+            return;
+        }
+        let shift = attempts.saturating_sub(1).min(2);
+        let delay =
+            Duration::from_millis(500u64.saturating_mul(1u64 << shift)).min(Duration::from_secs(2));
+        *guard = Some(PendingVideoRecovery {
+            action,
+            display_id,
+            attempts,
+            next_attempt_at: Instant::now() + delay,
+        });
+    }
+
+    /// 用户点击「兼容模式重试」：一键切到 H.264 显式软件解码并刷新关键帧。
+    pub(crate) async fn trigger_video_compatibility_retry(&self) -> Result<(), MobileError> {
+        self.clear_pending_video_recovery();
+        let display_id = self.orchestrator.snapshot().active_display_id.unwrap_or(0);
+        self.apply_video_recovery_action(
+            crate::media::VideoRecoveryAction::RetrySoftwareH264,
+            display_id,
+        )
+        .await
     }
 
     pub(crate) async fn apply_privacy_curtain_inner(

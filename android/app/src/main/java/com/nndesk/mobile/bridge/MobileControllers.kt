@@ -25,6 +25,9 @@ interface RemoteSessionController {
     /** 在 `surfaceDestroyed` 同步立即停止硬解并释放 `ANativeWindow`，杜绝退后台/息屏崩溃。 */
     fun detachSurface()
 
+    /** 只释放回调携带的旧 Surface；已换绑新 Surface 时必须忽略，防止迟到回调误拆新解码器。 */
+    fun detachSurface(destroyedSurface: Surface) = detachSurface()
+
     /** 在 doFrame 内同步采样当前 Surface 的 release 水位；未挂载时返回 null。 */
     fun captureSurfacePresentationCutoff(): SurfacePresentationCutoff? = null
 
@@ -146,6 +149,9 @@ interface RemoteSessionController {
 
     /** 手动请求远端立即生成 IDR 关键帧刷新画面。 */
     fun requestIdr()
+
+    /** 硬件解码持续零输出时一键切换 H.264 兼容软件解码并刷新关键帧。 */
+    fun retryVideoCompatibility() {}
 
     /** 关闭顶部非破坏提示条。 */
     fun dismissBanner()
@@ -407,6 +413,7 @@ interface ConsoleBridge {
     fun copyTextToClipboard(label: String, text: String)
 
     /** 异步探测自建 `nndesk-server` 连通性与延迟。 */
+    fun onServerUrlDraftChanged(serverUrl: String) {}
     fun probeServer(serverUrl: String)
 
     /** 登录自建 `nndesk-server` 并注册本机为 `Controller` 节点以启用同账号免 PIN。 */

@@ -17,6 +17,12 @@ pub enum MobileError {
     #[error("认证或准入失败：{reason}")]
     AuthFailed { reason: String },
 
+    #[error("邀请码无效：{reason}")]
+    InviteCodeInvalid { reason: String },
+
+    #[error("服务端已关闭注册：{reason}")]
+    RegistrationClosed { reason: String },
+
     #[error("权限受限：{reason}")]
     PermissionDenied { reason: String },
 

@@ -227,7 +227,7 @@ struct ControlCenterSectionsView: View {
 
     private var audioAndSecuritySection: some View {
         let caps = store.snapshot.capabilities
-        let isControllable = store.snapshot.interactionMode != .viewOnly
+        let isControllable = store.snapshot.canMutateRemote
         let cadEnabled = caps.supportsCtrlAltDel && isControllable
         let cadShape = RoundedRectangle(cornerRadius: CGFloat(metrics.radiusCtrl), style: .continuous)
 
@@ -274,7 +274,7 @@ struct ControlCenterSectionsView: View {
                 title: "被控端静音运行",
                 subtitle: "静音远端电脑物理音箱，本机仍可正常收听",
                 isOn: store.snapshot.hostAudioMuted,
-                isEnabled: caps.supportsHostMute
+                isEnabled: caps.supportsHostMute && store.snapshot.canMutateRemote
             ) { muted in
                 Task { await store.setHostAudioMuted(muted) }
             }

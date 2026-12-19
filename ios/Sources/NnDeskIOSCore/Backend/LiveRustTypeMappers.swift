@@ -11,6 +11,8 @@ enum LiveRustTypeMappers {
             switch mobileErr {
             case .InvalidArgument(let reason),
                  .AuthFailed(let reason),
+                 .InviteCodeInvalid(let reason),
+                 .RegistrationClosed(let reason),
                  .PermissionDenied(let reason),
                  .NotFound(let reason),
                  .Conflict(let reason),
@@ -26,6 +28,18 @@ enum LiveRustTypeMappers {
             }
         }
         return error.localizedDescription
+    }
+
+    static func registrationErrorCode(_ error: any Error) -> String? {
+        guard let mobileErr = error as? MobileError else { return nil }
+        switch mobileErr {
+        case .InviteCodeInvalid:
+            return "invite_code_invalid"
+        case .RegistrationClosed:
+            return "registration_closed"
+        default:
+            return nil
+        }
     }
 
     static func toDeviceOs(_ os: MobileDeviceOs) -> DeviceOsKind {
@@ -353,7 +367,10 @@ enum LiveRustTypeMappers {
             mobileWindowFitActive: s.mobileWindowFitActive,
             mobileWindowFitUserOverridden: s.mobileWindowFitUserOverridden,
             mobileWindowFitDetail: s.mobileWindowFitDetail,
-            remoteFontZoomSteps: s.remoteFontZoomSteps
+            remoteFontZoomSteps: s.remoteFontZoomSteps,
+            videoRecoveryStage: s.videoRecoveryStage,
+            activeDecoderName: s.activeDecoderName,
+            videoStallWarning: s.videoStallWarning
         )
     }
 
