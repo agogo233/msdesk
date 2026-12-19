@@ -2310,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-mobile-core"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2395,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-uniffi-bindgen"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "uniffi",
 ]
