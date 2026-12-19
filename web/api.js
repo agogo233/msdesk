@@ -229,7 +229,19 @@ export function computeDiagProbeStats({
 }
 
 /**
+ * 将服务端健康检查的 `registration_mode` 规整为 UI 可判定的开放/邀请/关闭/未知四态。
+ * 旧版服务端缺少该字段或返回异常值时回退 `unknown`，确保兼容旧服务端而不误禁注册。
+ */
+export function normalizeRegistrationMode(raw) {
+  const mode = String(raw ?? "").trim().toLowerCase();
+  if (mode === "open" || mode === "invite" || mode === "closed") return mode;
+  return "unknown";
+}
+
+/**
  * 统一 HTTP JSON 请求封装，解析服务端结构化中文错误信息。
+ * 保留 `status`、`code`、`retryAfterSec` 等字段供调用方做策略分支与内联提示，
+ * 同时兼容旧服务端嵌套 `error.message` 与纯字符串 `error` 两种响应结构。
  */
 async function apiFetch(baseUrl, path, { method = "GET", token = "", body = null } = {}) {
   const base = normalizeServerBase(baseUrl);
@@ -244,13 +256,31 @@ async function apiFetch(baseUrl, path, { method = "GET", token = "", body = null
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
+    const errorObj = typeof data?.error === "object" && data.error ? data.error : null;
     const msg =
-      (typeof data?.error === "object" && data?.error?.message) ||
+      errorObj?.message ||
       data?.message ||
       (typeof data?.error === "string" ? data.error : "") ||
       `请求失败（HTTP ${resp.status}）`;
+    const rawCode = errorObj?.code || data?.code || "";
+    const retryHeader =
+      typeof resp.headers?.get === "function"
+        ? resp.headers.get("Retry-After") ?? resp.headers.get("retry-after")
+        : null;
+    const retryFromHeader = Number.parseInt(String(retryHeader ?? ""), 10);
+    const retryFromBody = Number(
+      errorObj?.retry_after_secs ?? data?.retry_after_secs ?? data?.retryAfterSec ?? NaN
+    );
+    const retryAfterSec =
+      Number.isFinite(retryFromHeader) && retryFromHeader >= 0
+        ? retryFromHeader
+        : Number.isFinite(retryFromBody) && retryFromBody >= 0
+          ? retryFromBody
+          : undefined;
     const err = new Error(msg);
     err.status = resp.status;
+    err.code = typeof rawCode === "string" ? rawCode : "";
+    err.retryAfterSec = retryAfterSec;
     throw err;
   }
   return data;
@@ -258,11 +288,21 @@ async function apiFetch(baseUrl, path, { method = "GET", token = "", body = null
 
 /**
  * 探测服务器健康状态（`/api/v1/health`），返回延迟毫秒与中继/版本信息。
+ * 仅做纯读取与字段归一化，绝不改写本地中继偏好或当前登录 Token，
+ * 避免切换服务器探测时污染现有会话配置。
  */
 export async function probeServerHealth(baseUrl) {
   const t0 = performance.now();
   const data = await apiFetch(baseUrl, "/api/v1/health");
-  return { ...data, rttMs: Math.max(1, Math.round(performance.now() - t0)) };
+  const embeddedRelay = data?.embedded_relay_enabled ?? data?.relay_enabled;
+  const relayUrl = typeof data?.relay_url === "string" ? data.relay_url.trim() : "";
+  return {
+    ...data,
+    registration_mode: normalizeRegistrationMode(data?.registration_mode),
+    embedded_relay_enabled: Boolean(embeddedRelay),
+    relay_url: relayUrl,
+    rttMs: Math.max(1, Math.round(performance.now() - t0)),
+  };
 }
 
 /**

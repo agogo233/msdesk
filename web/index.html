@@ -176,9 +176,11 @@
                 <div class="form-row"><label class="field-label" for="acc-password">密码</label><input id="acc-password" class="field" type="password" autocomplete="current-password" /></div>
               </div>
               <div id="acc-invite-row" class="form-row" hidden>
-                <label class="field-label" for="acc-invite">邀请码（如服务器开启邀请注册）</label>
-                <input id="acc-invite" class="field mono" />
+                <label class="field-label" id="acc-invite-label" for="acc-invite">邀请码（如服务器开启邀请注册请填写，未开启可留空）</label>
+                <input id="acc-invite" class="field mono" autocomplete="off" />
               </div>
+              <div id="acc-policy-hint" class="policy-hint" role="status" aria-live="polite" hidden></div>
+              <div id="acc-error" class="form-error" role="alert" aria-live="assertive" hidden></div>
               <div class="action-row">
                 <button type="submit" id="btn-acc-submit" class="btn btn-primary">登录</button>
                 <button type="button" id="btn-acc-toggle-mode" class="btn btn-ghost">切换为注册新账号</button>

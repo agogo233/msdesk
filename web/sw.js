@@ -12,6 +12,7 @@ const PRECACHE_URLS = [
   "./popup.js",
   "./styles.css",
   "./api.js",
+  "./auth_form.js",
   "./cursor.js",
   "./diag_probe.js",
   "./webrtc_bulk.js",

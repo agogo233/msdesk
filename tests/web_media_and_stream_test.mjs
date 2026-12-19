@@ -13,6 +13,7 @@ import {
 } from "../web/media_codec.js";
 import { STREAM_CHUNK_BYTES, readFileIn64KiBChunks } from "../web/files.js";
 import { computeDiagProbeStats, sanitizeRelayUrlsForPage } from "../web/api.js";
+import { AccountAuthController } from "../web/auth_form.js";
 import {
   CursorOwnershipPolicy,
   FEAT_CURSOR_PRESENTATION,
@@ -361,6 +362,806 @@ test("WebRtcP2pUpgrade 忽略已开通道时的迟到 soft_timeout 且音视频�
   assert.equal(up.closed, true);
   assert.equal(pcClosed, true);
 
+});
+
+/**
+ * 构造可记录请求/实际排程区间的假 AudioContext，支持在 connect 后推进时钟以复现 start 前竞态。
+ */
+function createFakeWebAudioEnv({
+  currentTime = 5,
+  duration = 0.01,
+  advanceOnConnectSec = 0,
+  advanceInsideStartSec = 0,
+} = {}) {
+  const scheduled = [];
+  const contexts = [];
+  const connectAdvances = Array.isArray(advanceOnConnectSec) ? advanceOnConnectSec : [advanceOnConnectSec];
+  let connectCount = 0;
+  class FakeAudioContext {
+    constructor() {
+      this.currentTime = currentTime;
+      this.state = "running";
+      this.destination = { name: "destination" };
+      contexts.push(this);
+    }
+    createGain() {
+      return { gain: { value: 1 }, connect() {} };
+    }
+    createBuffer(channels, frames, sampleRate) {
+      return { duration, numberOfChannels: channels, length: frames, sampleRate, copyToChannel() {} };
+    }
+    createBufferSource() {
+      const ctx = this;
+      const src = {
+        buffer: null,
+        onended: null,
+        stopped: false,
+        disconnected: 0,
+        connect() {
+          const advance =
+            connectAdvances[connectCount] ?? connectAdvances[connectAdvances.length - 1] ?? 0;
+          connectCount += 1;
+          ctx.currentTime += advance;
+        },
+        start(when) {
+          // 模拟 Chromium 在 start() 内部推进一个 render quantum，导致实际起播晚于请求点。
+          ctx.currentTime += advanceInsideStartSec;
+          const bufferDuration = src.buffer?.duration || 0;
+          const actualStart = Math.max(when, ctx.currentTime);
+          const naturalEnd = actualStart + bufferDuration;
+          const entry = {
+            src,
+            start: when,
+            end: when + bufferDuration,
+            actualStart,
+            naturalEnd,
+            actualEnd: naturalEnd,
+            stopAt: null,
+          };
+          src.entry = entry;
+          scheduled.push(entry);
+        },
+        stop(when) {
+          if (typeof when === "number") {
+            src.stopAt = when;
+            if (src.entry) {
+              src.entry.stopAt = when;
+              src.entry.actualEnd = Math.max(
+                src.entry.actualStart,
+                Math.min(src.entry.naturalEnd, when)
+              );
+            }
+          } else {
+            src.stopped = true;
+          }
+        },
+        disconnect() {
+          src.disconnected += 1;
+        },
+      };
+      return src;
+    }
+    resume() {
+      return Promise.resolve();
+    }
+    close() {
+      return Promise.resolve();
+    }
+  }
+  return { fakeWindow: { AudioContext: FakeAudioContext }, scheduled, contexts };
+}
+
+/** 构造可手动推进时间的假定时器，验证 429 倒计时、跨作用域恢复与销毁清理。 */
+function createFakeAuthTimers() {
+  let currentTime = 0;
+  let nextId = 1;
+  const timeouts = new Map();
+  const intervals = new Map();
+  const timers = {
+    setTimeout(fn, delay = 0) {
+      const id = nextId++;
+      timeouts.set(id, { fn, at: currentTime + delay });
+      return id;
+    },
+    clearTimeout(id) {
+      timeouts.delete(id);
+    },
+    setInterval(fn) {
+      const id = nextId++;
+      intervals.set(id, fn);
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+    },
+  };
+  return {
+    timers,
+    timeouts,
+    intervals,
+    now: () => currentTime,
+    advance(ms) {
+      currentTime += ms;
+      for (const [id, entry] of [...timeouts]) {
+        if (entry.at <= currentTime) {
+          timeouts.delete(id);
+          entry.fn();
+        }
+      }
+      for (const fn of [...intervals.values()]) fn();
+    },
+  };
+}
+
+/** 构造最小 DOM 形状的账号表单与控制器，测试无需真实浏览器即可覆盖异步竞态。 */
+function createAuthControllerHarness({
+  api,
+  registerMode = true,
+  policy = "unknown",
+  serverUrl = "https://desk.example/",
+  now = () => 0,
+  timers = globalThis,
+} = {}) {
+  const makeElement = (value = "") => {
+    const classes = new Set();
+    return {
+      value,
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      title: "",
+      className: "",
+      focused: false,
+      attributes: {},
+      classList: {
+        add: (...names) => names.forEach((name) => classes.add(name)),
+        remove: (...names) => names.forEach((name) => classes.delete(name)),
+        contains: (name) => classes.has(name),
+      },
+      setAttribute(name, attrValue) {
+        this.attributes[name] = String(attrValue);
+      },
+      removeAttribute(name) {
+        delete this.attributes[name];
+      },
+      focus() {
+        this.focused = true;
+      },
+    };
+  };
+  const elements = {
+    serverUrl: makeElement(serverUrl),
+    username: makeElement("alice"),
+    password: makeElement("pw"),
+    inviteRow: makeElement(),
+    inviteInput: makeElement(),
+    inviteLabel: makeElement(),
+    policyHint: makeElement(),
+    error: makeElement(),
+    submit: makeElement(),
+    toggle: makeElement(),
+    title: makeElement(),
+  };
+  elements.error.hidden = true;
+  const state = { registerMode, registerPolicy: policy };
+  const controller = new AccountAuthController({ state, elements, api, now, timers });
+  controller.applyPolicy(policy);
+  controller.renderMode();
+  return { controller, state, elements };
+}
+
+/** 构造可手动完成的 Promise，用于确定性地模拟乱序健康探测与登录/注册响应。 */
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test("apiFetch 保留结构化错误 status/code/retryAfterSec 且 probeServerHealth 归一化注册策略而不改写本地配置", async () => {
+  const { loginAccount, registerAccount, probeServerHealth } = await import("../web/api.js");
+  const storage = new Map();
+  globalThis.localStorage = {
+    getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, value) => storage.set(key, String(value)),
+    removeItem: (key) => storage.delete(key),
+  };
+
+  const readHeader = (headers, name) => {
+    if (!headers) return null;
+    const lower = name.toLowerCase();
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.toLowerCase() === lower) return value;
+    }
+    return null;
+  };
+  const makeResp = ({ status, body, headers = null }) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => readHeader(headers, name) },
+    json: async () => body,
+  });
+
+  let handler = async () => {
+    throw new Error("unexpected fetch");
+  };
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (url, init) => handler(url, init);
+  try {
+    handler = async () =>
+      makeResp({
+        status: 403,
+        body: { error: { code: "invite_code_invalid", message: "邀请码无效" } },
+      });
+    await assert.rejects(
+      () => registerAccount("https://desk.example", "alice", "pw", "bad"),
+      (err) =>
+        err instanceof Error &&
+        err.status === 403 &&
+        err.code === "invite_code_invalid" &&
+        err.message === "邀请码无效" &&
+        err.retryAfterSec === undefined
+    );
+
+    handler = async () =>
+      makeResp({
+        status: 403,
+        body: { error: { code: "registration_closed", message: "当前服务器已关闭新账号注册" } },
+      });
+    await assert.rejects(
+      () => registerAccount("https://desk.example", "alice", "pw", ""),
+      (err) => err.status === 403 && err.code === "registration_closed"
+    );
+
+    handler = async () =>
+      makeResp({
+        status: 429,
+        headers: { "Retry-After": "12" },
+        body: { error: { code: "too_many_requests", message: "请求过于频繁", retry_after_secs: 99 } },
+      });
+    await assert.rejects(
+      () => loginAccount("https://desk.example", "alice", "pw"),
+      (err) =>
+        err.status === 429 &&
+        err.code === "too_many_requests" &&
+        err.message === "请求过于频繁" &&
+        err.retryAfterSec === 12
+    );
+
+    // 响应正文中的 retry_after_secs 作为无 Retry-After 头时的兼容回退。
+    handler = async () =>
+      makeResp({
+        status: 429,
+        body: { error: { code: "too_many_requests", message: "请求过于频繁", retry_after_secs: 7 } },
+      });
+    await assert.rejects(
+      () => loginAccount("https://desk.example", "alice", "pw"),
+      (err) => err.status === 429 && err.retryAfterSec === 7
+    );
+
+    const settingsSnapshot = JSON.stringify({
+      serverUrl: "https://old.example",
+      relayUrl: "https://old.example/relay",
+      theme: "dark",
+    });
+    const authSnapshot = JSON.stringify({ token: "keep-token", serverUrl: "https://old.example" });
+    storage.set("nndesk_web_server_cfg_v1", settingsSnapshot);
+    storage.set("nndesk_web_auth_session_v1", authSnapshot);
+
+    handler = async (url) => {
+      assert.ok(url.endsWith("/api/v1/health"));
+      return makeResp({
+        status: 200,
+        body: {
+          status: "ok",
+          version: "0.2.0",
+          registration_mode: "invite",
+          embedded_relay_enabled: true,
+          relay_url: "https://desk.example/relay",
+        },
+      });
+    };
+    const health = await probeServerHealth("https://desk.example/");
+    assert.equal(health.registration_mode, "invite");
+    assert.equal(health.embedded_relay_enabled, true);
+    assert.equal(health.relay_url, "https://desk.example/relay");
+    assert.equal(health.version, "0.2.0");
+    assert.equal(typeof health.rttMs, "number");
+    assert.equal(storage.get("nndesk_web_server_cfg_v1"), settingsSnapshot);
+    assert.equal(storage.get("nndesk_web_auth_session_v1"), authSnapshot);
+
+    handler = async () =>
+      makeResp({
+        status: 200,
+        body: { status: "ok", relay_enabled: false, relay_url: null },
+      });
+    const legacy = await probeServerHealth("https://legacy.example");
+    assert.equal(legacy.registration_mode, "unknown");
+    assert.equal(legacy.embedded_relay_enabled, false);
+    assert.equal(legacy.relay_url, "");
+
+    handler = async () =>
+      makeResp({ status: 200, body: { status: "ok", registration_mode: "closed" } });
+    const closed = await probeServerHealth("https://desk.example");
+    assert.equal(closed.registration_mode, "closed");
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("AccountAuthController 防双重提交且 POST 期间迟到健康探测不能解禁或覆盖策略", async () => {
+  const health = createDeferred();
+  const registration = createDeferred();
+  const registerCalls = [];
+  const { controller, state, elements } = createAuthControllerHarness({
+    policy: "invite",
+    api: {
+      probeServerHealth: () => health.promise,
+      registerAccount: (...args) => {
+        registerCalls.push(args);
+        return registration.promise;
+      },
+      loginAccount: async () => {
+        throw new Error("unexpected login");
+      },
+    },
+  });
+  elements.inviteInput.value = "invite-1";
+
+  const probePromise = controller.probePolicy();
+  const first = controller.submit({ preventDefault() {} });
+  const second = controller.submit({ preventDefault() {} });
+  assert.equal(registerCalls.length, 1);
+  assert.equal(controller.authSubmitting, true);
+  assert.equal(elements.submit.disabled, true);
+  assert.equal(elements.toggle.disabled, true);
+  assert.equal(elements.serverUrl.disabled, true);
+
+  health.resolve({ registration_mode: "open" });
+  await probePromise;
+  assert.equal(state.registerPolicy, "invite");
+  assert.equal(elements.submit.disabled, true);
+  assert.equal(elements.inviteInput.value, "invite-1");
+
+  registration.resolve({});
+  await Promise.all([first, second]);
+  assert.equal(registerCalls.length, 1);
+  assert.equal(controller.authSubmitting, false);
+  assert.equal(elements.submit.disabled, false);
+  assert.equal(elements.toggle.disabled, false);
+  assert.equal(elements.serverUrl.disabled, false);
+  controller.destroy();
+});
+
+test("AccountAuthController 邀请码拒绝使旧 open 探测失效、open 策略清草稿且迟到错误不翻转模式", async () => {
+  const health = createDeferred();
+  const registration = createDeferred();
+  const { controller, state, elements } = createAuthControllerHarness({
+    policy: "unknown",
+    api: {
+      probeServerHealth: () => health.promise,
+      registerAccount: () => registration.promise,
+      loginAccount: async () => {},
+    },
+  });
+  elements.inviteInput.value = "bad";
+
+  const probePromise = controller.probePolicy();
+  const submitPromise = controller.submit({ preventDefault() {} });
+  registration.reject({ status: 403, code: "invite_code_invalid", message: "邀请码无效" });
+  await submitPromise;
+  assert.equal(state.registerPolicy, "invite");
+  assert.equal(elements.inviteRow.hidden, false);
+  assert.equal(elements.inviteInput.focused, true);
+  assert.equal(elements.inviteInput.classList.contains("field-invalid"), true);
+  assert.match(elements.error.textContent, /邀请码/);
+
+  health.resolve({ registration_mode: "open" });
+  await probePromise;
+  assert.equal(state.registerPolicy, "invite");
+  assert.equal(elements.inviteRow.hidden, false);
+  assert.equal(elements.inviteInput.value, "bad");
+
+  controller.applyPolicy("open");
+  assert.equal(elements.inviteInput.value, "");
+  elements.inviteInput.value = "hidden-draft";
+  let sentInvite = "unset";
+  controller.api.registerAccount = async (...args) => {
+    sentInvite = args[3];
+  };
+  await controller.submit({ preventDefault() {} });
+  assert.equal(sentInvite, "");
+  assert.equal(elements.inviteInput.value, "");
+  controller.destroy();
+
+  // 即使外部已把模式切回登录，迟到的注册拒绝也不得重新翻回 Register 或展示旧错误。
+  const lateRegistration = createDeferred();
+  const late = createAuthControllerHarness({
+    policy: "invite",
+    api: {
+      probeServerHealth: async () => ({ registration_mode: "invite" }),
+      registerAccount: () => lateRegistration.promise,
+      loginAccount: async () => {},
+    },
+  });
+  late.elements.inviteInput.value = "bad";
+  const lateSubmit = late.controller.submit({ preventDefault() {} });
+  late.state.registerMode = false;
+  lateRegistration.reject({ status: 403, code: "invite_code_invalid", message: "邀请码无效" });
+  await lateSubmit;
+  assert.equal(late.state.registerMode, false);
+  assert.equal(late.elements.error.hidden, true);
+  assert.equal(late.elements.inviteRow.hidden, true);
+  assert.equal(late.controller.authSubmitting, false);
+  late.controller.destroy();
+});
+
+test("AccountAuthController HTTP 429 倒计时逐秒刷新、到期解禁且换服保留后台作用域", async () => {
+  const clock = createFakeAuthTimers();
+  let retryAfterSec = 3;
+  const { controller, elements } = createAuthControllerHarness({
+    registerMode: false,
+    policy: "unknown",
+    now: clock.now,
+    timers: clock.timers,
+    api: {
+      probeServerHealth: async () => ({ registration_mode: "unknown" }),
+      registerAccount: async () => {},
+      loginAccount: async () => {
+        throw {
+          status: 429,
+          code: "too_many_requests",
+          message: `请求过于频繁，请在 ${retryAfterSec} 秒后重试`,
+          retryAfterSec,
+        };
+      },
+    },
+  });
+
+  await controller.submit({ preventDefault() {} });
+  assert.equal(elements.submit.disabled, true);
+  assert.match(elements.error.textContent, /3 秒后重试/);
+  assert.equal(clock.intervals.size, 1);
+
+  clock.advance(1000);
+  assert.match(elements.error.textContent, /2 秒后重试/);
+  assert.equal(elements.submit.disabled, true);
+  clock.advance(1000);
+  assert.match(elements.error.textContent, /1 秒后重试/);
+  assert.equal(elements.submit.disabled, true);
+  clock.advance(1000);
+  assert.match(elements.error.textContent, /已可重试/);
+  assert.equal(elements.submit.disabled, false);
+  assert.equal(clock.intervals.size, 0);
+  assert.equal(controller.cooldown, null);
+
+  retryAfterSec = 5;
+  await controller.submit({ preventDefault() {} });
+  assert.equal(elements.submit.disabled, true);
+  assert.equal(clock.intervals.size, 1);
+  elements.serverUrl.value = "https://other.example/";
+  controller.handleServerUrlChanged(0);
+  assert.equal(controller.cooldown, null);
+  assert.equal(controller.cooldowns.has("login:https://desk.example"), true);
+  assert.equal(clock.intervals.size, 1);
+  assert.equal(elements.error.hidden, true);
+  assert.equal(elements.submit.disabled, false);
+  controller.destroy();
+});
+
+test("AccountAuthController 冷却 Map 在模式切换及 URL 编辑后自动恢复当前作用域倒计时", async () => {
+  const clock = createFakeAuthTimers();
+  const { controller, state, elements } = createAuthControllerHarness({
+    registerMode: false,
+    now: clock.now,
+    timers: clock.timers,
+    api: {
+      probeServerHealth: async () => ({ registration_mode: "unknown" }),
+      registerAccount: async () => {},
+      loginAccount: async () => {
+        throw {
+          status: 429,
+          code: "too_many_requests",
+          message: "请求过于频繁，请在 5 秒后重试",
+          retryAfterSec: 5,
+        };
+      },
+    },
+  });
+  await controller.submit({ preventDefault() {} });
+  const loginKey = "login:https://desk.example";
+  assert.equal(controller.cooldowns.has(loginKey), true);
+  assert.equal(elements.submit.disabled, true);
+
+  controller.toggleMode();
+  await Promise.resolve();
+  assert.equal(state.registerMode, true);
+  assert.equal(controller.cooldowns.has(loginKey), true);
+  assert.equal(elements.submit.disabled, false);
+  assert.equal(clock.intervals.size, 1);
+
+  clock.advance(1000);
+  controller.toggleMode();
+  assert.equal(state.registerMode, false);
+  assert.equal(elements.submit.disabled, true);
+  assert.match(elements.error.textContent, /4 秒后重试/);
+  assert.equal(clock.intervals.size, 1);
+
+  clock.advance(1000);
+  elements.serverUrl.value = "https://desk.example";
+  controller.handleServerUrlChanged(0);
+  assert.equal(controller.cooldowns.has(loginKey), true);
+  assert.equal(elements.submit.disabled, true);
+  assert.match(elements.error.textContent, /3 秒后重试/);
+  assert.equal(clock.intervals.size, 1);
+
+  elements.serverUrl.value = "https://other.example/";
+  controller.handleServerUrlChanged(0);
+  assert.equal(controller.cooldowns.has(loginKey), true);
+  assert.equal(elements.submit.disabled, false);
+  assert.equal(clock.intervals.size, 1);
+  elements.serverUrl.value = "https://desk.example/";
+  controller.handleServerUrlChanged(0);
+  assert.equal(elements.submit.disabled, true);
+  assert.match(elements.error.textContent, /3 秒后重试/);
+  assert.equal(clock.intervals.size, 1);
+  controller.destroy();
+  assert.equal(controller.cooldowns.size, 0);
+});
+
+test("OpusAudioPlayer 突发 16 帧 10ms 排程严格单调且永不重叠", async () => {
+  const { OpusAudioPlayer } = await import("../web/media.js");
+  const prevWindow = globalThis.window;
+  const { fakeWindow, scheduled } = createFakeWebAudioEnv({ currentTime: 5, duration: 0.01 });
+  globalThis.window = fakeWindow;
+  try {
+    const player = new OpusAudioPlayer();
+    const frame = {
+      numberOfChannels: 2,
+      numberOfFrames: 480,
+      sampleRate: 48000,
+      copyTo(plane) {
+        plane.fill(0.1);
+      },
+    };
+    for (let i = 0; i < 16; i++) player.scheduleAudioData(frame);
+
+    // 20ms 目标提前量 + 150ms 积压上限，按 10ms/帧确定性保留 14 帧，其余 2 帧被干净丢弃。
+    assert.equal(scheduled.length, 14);
+    let prevEnd = -Infinity;
+    for (const item of scheduled) {
+      assert.ok(item.start >= 5, `start ${item.start} should not be in the past`);
+      assert.ok(item.start >= prevEnd - 1e-9, `interval overlap: ${item.start} < ${prevEnd}`);
+      assert.ok(item.end > item.start, "interval duration should be positive");
+      prevEnd = item.end;
+    }
+    assert.ok(scheduled[scheduled.length - 1].end - 5 <= 0.15 + 0.01 + 1e-9);
+    assert.equal(player.activeSources.size, scheduled.length);
+
+    scheduled[0].src.onended?.();
+    assert.equal(player.activeSources.size, scheduled.length - 1);
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
+
+test("OpusAudioPlayer 剩余 4ms 时零静音缝隙续接且真正欠流后按 currentTime 恢复", async () => {
+  const { OpusAudioPlayer } = await import("../web/media.js");
+  const prevWindow = globalThis.window;
+  const { fakeWindow, scheduled, contexts } = createFakeWebAudioEnv({ currentTime: 10, duration: 0.01 });
+  globalThis.window = fakeWindow;
+  try {
+    const player = new OpusAudioPlayer();
+    const frame = {
+      numberOfChannels: 2,
+      numberOfFrames: 480,
+      sampleRate: 48000,
+      copyTo(plane) {
+        plane.fill(0.1);
+      },
+    };
+
+    player.nextPlayAt = 10.004;
+    player.scheduleAudioData(frame);
+    assert.equal(scheduled.length, 1);
+    assert.ok(Math.abs(scheduled[0].start - 10.004) < 1e-9);
+    assert.ok(Math.abs(scheduled[0].start - 10 - 0.004) < 1e-9);
+
+    // currentTime 越过 cursor 后才是真正欠流，此时才允许重新缓冲到 now + 20ms。
+    contexts[0].currentTime = 10.02;
+    player.scheduleAudioData(frame);
+    assert.equal(scheduled.length, 2);
+    assert.ok(Math.abs(scheduled[1].start - 10.04) < 1e-9);
+    assert.ok(scheduled[1].start >= scheduled[0].end);
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
+
+test("OpusAudioPlayer start 前时钟推进时按实际起点钳制且连续源零重叠", async () => {
+  const { OpusAudioPlayer } = await import("../web/media.js");
+  const prevWindow = globalThis.window;
+  const { fakeWindow, scheduled } = createFakeWebAudioEnv({
+    currentTime: 1,
+    duration: 0.01,
+    advanceOnConnectSec: [0.01, 0.006],
+  });
+  globalThis.window = fakeWindow;
+  try {
+    const player = new OpusAudioPlayer();
+    player.nextPlayAt = 1.004;
+    const frame = {
+      numberOfChannels: 2,
+      numberOfFrames: 480,
+      sampleRate: 48000,
+      copyTo(plane) {
+        plane.fill(0.1);
+      },
+    };
+    player.scheduleAudioData(frame);
+    player.scheduleAudioData(frame);
+
+    assert.equal(scheduled.length, 2);
+    assert.ok(Math.abs(scheduled[0].actualStart - 1.01) < 1e-9);
+    assert.ok(Math.abs(scheduled[1].actualStart - 1.02) < 1e-9);
+    assert.ok(scheduled[1].actualStart >= scheduled[0].actualEnd - 1e-9);
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
+
+test("OpusAudioPlayer start 内部时钟推进时 stop(endAt) 截断旧源防止重叠", async () => {
+  const { OpusAudioPlayer } = await import("../web/media.js");
+  const prevWindow = globalThis.window;
+  const { fakeWindow, scheduled } = createFakeWebAudioEnv({
+    currentTime: 1,
+    duration: 0.01,
+    advanceInsideStartSec: 0.00267,
+  });
+  globalThis.window = fakeWindow;
+  try {
+    const player = new OpusAudioPlayer();
+    player.nextPlayAt = 1.001;
+    const frame = {
+      numberOfChannels: 2,
+      numberOfFrames: 480,
+      sampleRate: 48000,
+      copyTo(plane) {
+        plane.fill(0.1);
+      },
+    };
+    player.scheduleAudioData(frame);
+    player.scheduleAudioData(frame);
+
+    assert.equal(scheduled.length, 2);
+    const [first, second] = scheduled;
+    assert.ok(Math.abs(first.stopAt - 1.011) < 1e-9);
+    assert.ok(Math.abs(second.stopAt - 1.021) < 1e-9);
+    // 不截断时旧源自然结束点会越过下一源起点；stop(endAt) 后实际区间必须零重叠。
+    assert.ok(first.naturalEnd > second.actualStart);
+    assert.ok(first.actualEnd <= second.actualStart + 1e-9);
+    assert.ok(Math.abs(player.nextPlayAt - second.stopAt) < 1e-9);
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
+
+test("OpusAudioPlayer stop 递增代次并关闭解码器，迟到 output 不再排程", async () => {
+  const { OpusAudioPlayer } = await import("../web/media.js");
+  const prevWindow = globalThis.window;
+  const prevAudioDecoder = globalThis.AudioDecoder;
+  const { fakeWindow, scheduled } = createFakeWebAudioEnv({ currentTime: 3, duration: 0.01 });
+  let outputCallback = null;
+  let decoderClosed = false;
+  class FakeAudioDecoder {
+    constructor({ output }) {
+      outputCallback = output;
+      this.state = "configured";
+      this.decodeQueueSize = 0;
+    }
+    configure() {
+      this.state = "configured";
+    }
+    close() {
+      decoderClosed = true;
+      this.state = "closed";
+    }
+  }
+  globalThis.window = fakeWindow;
+  globalThis.AudioDecoder = FakeAudioDecoder;
+  try {
+    const player = new OpusAudioPlayer();
+    assert.ok(player.ensureDecoder(2));
+    const frame = {
+      numberOfChannels: 2,
+      numberOfFrames: 480,
+      sampleRate: 48000,
+      copyTo(plane) {
+        plane.fill(0.1);
+      },
+    };
+    player.scheduleAudioData(frame);
+    assert.equal(scheduled.length, 1);
+    const epoch = player.epoch;
+
+    player.stop();
+    assert.equal(player.epoch, epoch + 1);
+    assert.equal(decoderClosed, true);
+    assert.equal(player.decoder, null);
+    assert.equal(scheduled[0].src.stopped, true);
+
+    let lateDataClosed = false;
+    outputCallback({
+      ...frame,
+      close() {
+        lateDataClosed = true;
+      },
+    });
+    assert.equal(lateDataClosed, true);
+    assert.equal(scheduled.length, 1);
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.AudioDecoder = prevAudioDecoder;
+  }
+});
+
+test("OpusAudioPlayer 静音与 reset 立即停止断开已排程源并清空排程防止残留播放", async () => {
+  const { OpusAudioPlayer } = await import("../web/media.js");
+  const prevWindow = globalThis.window;
+  const { fakeWindow, scheduled } = createFakeWebAudioEnv({ currentTime: 8, duration: 0.01 });
+  globalThis.window = fakeWindow;
+  try {
+    const frame = {
+      numberOfChannels: 2,
+      numberOfFrames: 480,
+      sampleRate: 48000,
+      copyTo(plane) {
+        plane.fill(0.1);
+      },
+    };
+    const player = new OpusAudioPlayer();
+    for (let i = 0; i < 4; i++) player.scheduleAudioData(frame);
+    assert.equal(scheduled.length, 4);
+
+    player.setEnabled(false);
+    assert.equal(player.enabled, false);
+    assert.equal(player.nextPlayAt, 0);
+    assert.equal(player.nextAudioPlayTime, 0);
+    assert.equal(player.activeSources.size, 0);
+    for (const { src } of scheduled) {
+      assert.equal(src.stopped, true);
+      assert.ok(src.disconnected >= 1);
+    }
+
+    scheduled.length = 0;
+    player.setEnabled(true);
+    for (let i = 0; i < 3; i++) player.scheduleAudioData(frame);
+    assert.equal(scheduled.length, 3);
+    let decoderClosed = false;
+    player.decoder = {
+      state: "configured",
+      close() {
+        decoderClosed = true;
+      },
+    };
+
+    player.reset();
+    assert.equal(decoderClosed, true);
+    assert.equal(player.decoder, null);
+    assert.equal(player.enabled, true);
+    assert.equal(player.nextPlayAt, 0);
+    assert.equal(player.nextAudioPlayTime, 0);
+    assert.equal(player.activeSources.size, 0);
+    for (const { src } of scheduled) {
+      assert.equal(src.stopped, true);
+      assert.ok(src.disconnected >= 1);
+    }
+  } finally {
+    globalThis.window = prevWindow;
+  }
 });
 
 test("apiFetch 正确提取服务端嵌套 error.message 且 logoutAccount 先解绑 controller 并轮换本地密钥", async () => {

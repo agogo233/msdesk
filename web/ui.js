@@ -354,6 +354,8 @@ async function startSession({
         updateSignalAndHud(state);
       },
       onDisconnected: (reason) => {
+        // 远端断连不等待用户点击返回：立即作废解码代次并停掉所有已排程音频，防止残留声音。
+        state.audio.stop();
         resetCursorOwnership();
         $("stage-banner-text").textContent = `连接已断开：${reason || "远端结束会话"}`;
         $("btn-banner-action").textContent = "返回控制台";

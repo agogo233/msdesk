@@ -6,14 +6,13 @@ import {
   fetchAccountDevices,
   heartbeatBrowserController,
   loadAuthSession,
-  loginAccount,
   logoutAccount,
   probeServerHealth,
-  registerAccount,
   registerBrowserController,
   resolveDefaultRelayUrl,
   saveServerSettings,
 } from "./api.js";
+import { AccountAuthController } from "./auth_form.js";
 import { detectBrowserClientName, ensureWasmLoaded } from "./transport.js";
 import { copyTextSafely, createOsBadgeElement, formatOsName } from "./ui_icons.js";
 
@@ -387,40 +386,42 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
     }
   };
 
-  $("btn-acc-toggle-mode").onclick = () => {
-    state.registerMode = !state.registerMode;
-    $("acc-invite-row").hidden = !state.registerMode;
-    $("acc-form-title").textContent = state.registerMode ? "注册 nnDesk Server 新账号" : "登录 nnDesk Server 账号";
-    $("btn-acc-submit").textContent = state.registerMode ? "注册并登录" : "登录";
-    $("btn-acc-toggle-mode").textContent = state.registerMode ? "已有账号？去登录" : "切换为注册新账号";
-  };
-  $("account-logged-out").onsubmit = (e) => {
-    e.preventDefault();
-    const user = $("acc-username").value.trim();
-    const pass = $("acc-password").value;
-    if (!user || !pass) {
-      showToast("请输入用户名和密码");
-      return;
-    }
-    withButtonBusy($("btn-acc-submit"), state.registerMode ? "注册中..." : "登录中...", async () => {
-      const server = $("acc-server-url").value.trim() || window.location.origin;
+  const authController = new AccountAuthController({
+    state,
+    elements: {
+      form: $("account-logged-out"),
+      serverUrl: $("acc-server-url"),
+      username: $("acc-username"),
+      password: $("acc-password"),
+      inviteRow: $("acc-invite-row"),
+      inviteInput: $("acc-invite"),
+      inviteLabel: $("acc-invite-label"),
+      policyHint: $("acc-policy-hint"),
+      error: $("acc-error"),
+      submit: $("btn-acc-submit"),
+      toggle: $("btn-acc-toggle-mode"),
+      title: $("acc-form-title"),
+    },
+    onServerChosen: (server) => {
       state.settings = saveServerSettings({ serverUrl: server });
       $("set-server-url").value = server;
-      try {
-        if (state.registerMode) {
-          await registerAccount(server, user, pass, $("acc-invite").value);
-        } else {
-          await loginAccount(server, user, pass);
-        }
-        state.auth = loadAuthSession();
-        await syncAccountAndDevices(state, showToast, false);
-        switchConsoleView(state, state.devices.length ? "devices" : "assist");
-        renderDevices(state);
-      } catch (err) {
-        showToast(err.message, 3500);
-      }
-    });
-  };
+    },
+    onAuthenticated: async () => {
+      state.auth = loadAuthSession();
+      await syncAccountAndDevices(state, showToast, false);
+      switchConsoleView(state, state.devices.length ? "devices" : "assist");
+      renderDevices(state);
+    },
+  });
+  authController.applyPolicy(state.registerPolicy);
+  authController.renderMode();
+  if (state.registerMode) authController.schedulePolicyProbe(0);
+
+  $("acc-server-url").addEventListener("input", () => authController.handleServerUrlChanged(250));
+  $("acc-server-url").addEventListener("change", () => authController.handleServerUrlChanged(0));
+  $("acc-invite")?.addEventListener("input", () => authController.clearInviteInvalid());
+  $("btn-acc-toggle-mode").onclick = () => authController.toggleMode();
+  $("account-logged-out").onsubmit = (e) => authController.submit(e);
   $("btn-acc-sync-now").onclick = () =>
     withButtonBusy($("btn-acc-sync-now"), "同步中...", () => syncAccountAndDevices(state, showToast, false));
   $("btn-sync-devices").onclick = () =>
