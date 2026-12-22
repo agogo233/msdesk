@@ -126,7 +126,10 @@ impl UpdateManager {
             )
         } else {
             (
-                UpdateStatusSnapshot::unavailable(current_version.as_str(), UPDATES_DISABLED_REASON),
+                UpdateStatusSnapshot::unavailable(
+                    current_version.as_str(),
+                    UPDATES_DISABLED_REASON,
+                ),
                 None,
             )
         };
