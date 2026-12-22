@@ -343,37 +343,8 @@ jobs:
             --tag "$RELEASE_TAG" \
             --version "$RELEASE_VERSION" \
             --extra-notes "$EXTRA_NOTES" \
-            --out release-notes.md \
-            --summary-out release-summary.txt
+            --out release-notes.md
           cat release-notes.md
-
-      - name: Generate and self-verify signed update manifest
-        shell: bash
-        env:
-          NNDESK_UPDATE_PRIVATE_KEY: ${{ secrets.NNDESK_UPDATE_PRIVATE_KEY }}
-          NNDESK_UPDATE_PUBLIC_KEY_BASE64: ${{ vars.NNDESK_UPDATE_PUBLIC_KEY_BASE64 }}
-          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
-          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$NNDESK_UPDATE_PRIVATE_KEY" ]]; then
-            echo "Secret NNDESK_UPDATE_PRIVATE_KEY is missing or empty" >&2
-            exit 1
-          fi
-          KEY_FILE="$RUNNER_TEMP/update-key.pem"
-          trap 'rm -f "$KEY_FILE"' EXIT
-          umask 077
-          printf '%s\n' "$NNDESK_UPDATE_PRIVATE_KEY" > "$KEY_FILE"
-          chmod 600 "$KEY_FILE"
-          python3 scripts/create-update-manifest.py \
-            --version "$RELEASE_VERSION" \
-            --release-tag "$RELEASE_TAG" \
-            --dist release-assets \
-            --private-key "$KEY_FILE" \
-            --public-key-base64 "$NNDESK_UPDATE_PUBLIC_KEY_BASE64" \
-            --require-installers \
-            --notes-file release-summary.txt \
-            --output release-assets/nndesk-update-manifest.json
 
       - name: Install 7-Zip for archive encryption
         run: |
@@ -401,20 +372,20 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          # 归一化密码：剔除 CR/LF（secret 若带尾随换行会导致交互解密对不上）。
+          PASSWORD="$(printf '%s' "$ARCHIVE_PASSWORD" | tr -d '\r\n')"
+          if [[ -z "$PASSWORD" ]]; then
+            echo "Secret NNDESK_ARCHIVE_PASSWORD is empty after normalization" >&2
+            exit 1
+          fi
           cd release-assets
           shopt -s nullglob
           for f in *; do
-            case "$f" in
-              SHA256SUMS.txt|release-notes.md|nndesk-update-manifest.json) continue ;;
-            esac
             [[ -f "$f" ]] || continue
             echo "==> 加密 $f"
-            7z a -t7z -mhe=on -mem=AES256 -p"$ARCHIVE_PASSWORD" "$f.7z" "$f" >/dev/null
+            7z a -t7z -mhe=on -mem=AES256 -p"$PASSWORD" "$f.7z" "$f" >/dev/null
             rm -f "$f"
           done
-          # 更新清单在加密前基于原始安装包生成，引用已被改名/删除的原始产物；
-          # 应用内自更新当前由构建禁用（UPDATES_ENABLED=false），故加密发布不随附该清单，避免发布断链引用。
-          rm -f nndesk-update-manifest.json
           ls -la
 
       - name: Append archive decryption guidance to release notes
@@ -423,16 +394,16 @@ jobs:
           set -euo pipefail
           cat >> release-notes.md <<'EOF'
 
-## 下载与解密说明
+          ## 下载与解密说明
 
-安装包已使用 AES-256 加密（7-Zip `.7z`，加密文件名）。请通过发布方提供的带外渠道获取解压密码，然后用 7-Zip / Keka / The Unarchiver / p7zip 执行：
+          安装包已使用 AES-256 加密（7-Zip `.7z`，加密文件名）。请通过发布方提供的带外渠道获取解压密码，然后用 7-Zip / Keka / The Unarchiver / p7zip 执行：
 
-```
-7z x nnDesk-...-setup.exe.7z
-```
+          ```
+          7z x nnDesk-...-setup.exe.7z
+          ```
 
-解密后即为原始安装归档。
-EOF
+          解密后即为原始安装归档。
+          EOF
           echo "已追加解密说明到 release-notes.md"
 
       - name: Generate SHA256SUMS.txt
@@ -441,7 +412,13 @@ EOF
           set -euo pipefail
           cd release-assets
           rm -f SHA256SUMS.txt
-          LC_ALL=C sha256sum $(ls -1 | LC_ALL=C sort) > SHA256SUMS.txt
+          # find+xargs 避免文件名含空格被 shell 分词；无文件时报错而非让 sha256sum 读 stdin 挂起。
+          mapfile -t FILES < <(find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | LC_ALL=C sort)
+          if [[ ${#FILES[@]} -eq 0 ]]; then
+            echo "release-assets contains no files to checksum" >&2
+            exit 1
+          fi
+          LC_ALL=C sha256sum "${FILES[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release

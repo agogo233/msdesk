@@ -414,15 +414,18 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          # 归一化密码：剔除 CR/LF（secret 若带尾随换行会导致交互解密对不上）。
+          PASSWORD="$(printf '%s' "$ARCHIVE_PASSWORD" | tr -d '\r\n')"
+          if [[ -z "$PASSWORD" ]]; then
+            echo "Secret NNDESK_ARCHIVE_PASSWORD is empty after normalization" >&2
+            exit 1
+          fi
           cd release-assets
           shopt -s nullglob
           for f in *; do
-            case "$f" in
-              SHA256SUMS.txt|release-notes.md|nndesk-update-manifest.json) continue ;;
-            esac
             [[ -f "$f" ]] || continue
             echo "==> 加密 $f"
-            7z a -t7z -mhe=on -mem=AES256 -p"$ARCHIVE_PASSWORD" "$f.7z" "$f" >/dev/null
+            7z a -t7z -mhe=on -mem=AES256 -p"$PASSWORD" "$f.7z" "$f" >/dev/null
             rm -f "$f"
           done
           ls -la
@@ -433,16 +436,16 @@ jobs:
           set -euo pipefail
           cat >> release-notes.md <<'EOF'
 
-## 下载与解密说明
+          ## 下载与解密说明
 
-安装包已使用 AES-256 加密（7-Zip `.7z`，加密文件名）。请通过发布方提供的带外渠道获取解压密码，然后用 7-Zip / Keka / The Unarchiver / p7zip 执行：
+          安装包已使用 AES-256 加密（7-Zip `.7z`，加密文件名）。请通过发布方提供的带外渠道获取解压密码，然后用 7-Zip / Keka / The Unarchiver / p7zip 执行：
 
-```
-7z x nnDesk-Mobile-...-android-arm64-v8a.apk.7z
-```
+          ```
+          7z x nnDesk-Mobile-...-android-arm64-v8a.apk.7z
+          ```
 
-解密后即为原始安装归档。
-EOF
+          解密后即为原始安装归档。
+          EOF
           echo "已追加解密说明到 release-notes.md"
 
       - name: Generate SHA256SUMS.txt
@@ -451,7 +454,13 @@ EOF
           set -euo pipefail
           cd release-assets
           rm -f SHA256SUMS.txt
-          LC_ALL=C sha256sum $(ls -1 | LC_ALL=C sort) > SHA256SUMS.txt
+          # find+xargs 避免文件名含空格被 shell 分词；无文件时报错而非让 sha256sum 读 stdin 挂起。
+          mapfile -t FILES < <(find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | LC_ALL=C sort)
+          if [[ ${#FILES[@]} -eq 0 ]]; then
+            echo "release-assets contains no files to checksum" >&2
+            exit 1
+          fi
+          LC_ALL=C sha256sum "${FILES[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
