@@ -2,9 +2,6 @@
 name: NNDesk Server Release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:
@@ -22,12 +19,15 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
-  IMAGE_NAME: kongweiguang/nndesk-server
+  IMAGE_NAME: agogo233/msdesk-server
 
 jobs:
   resolve-release:
     name: Resolve Release Metadata
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: server
     permissions:
       contents: read
     outputs:
@@ -152,6 +152,9 @@ jobs:
     name: Build Linux (${{ matrix.platform }})
     needs: resolve-release
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: server
     permissions:
       contents: read
       packages: write
@@ -186,11 +189,11 @@ jobs:
       - name: Build release binary export stage
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: Dockerfile
+          context: server
+          file: server/Dockerfile
           target: artifact
           platforms: ${{ matrix.docker_platform }}
-          outputs: type=local,dest=out-bin
+          outputs: type=local,dest=server/out-bin
           cache-from: type=gha,scope=nndesk-server-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=nndesk-server-${{ matrix.arch }}
 
@@ -219,14 +222,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
-          path: dist/*.tar.gz
+          path: server/dist/*.tar.gz
           if-no-files-found: error
 
       - name: Build runtime image for smoke test
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: Dockerfile
+          context: server
+          file: server/Dockerfile
           target: runtime
           platforms: ${{ matrix.docker_platform }}
           load: true
@@ -297,8 +300,8 @@ jobs:
         id: push
         uses: docker/build-push-action@v6
         with:
-          context: .
-          file: Dockerfile
+          context: server
+          file: server/Dockerfile
           target: runtime
           platforms: ${{ matrix.docker_platform }}
           outputs: "type=image,name=ghcr.io/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true"
@@ -328,13 +331,16 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: image-digest-${{ matrix.arch }}
-          path: dist/digest/${{ matrix.arch }}.digest
+          path: server/dist/digest/${{ matrix.arch }}.digest
           if-no-files-found: error
 
   build-other:
     name: Build Other (${{ matrix.platform }})
     needs: resolve-release
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: server
     permissions:
       contents: read
     strategy:
@@ -368,6 +374,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          workspaces: server
           key: release-${{ matrix.target }}
 
       - name: Build release binary
@@ -419,7 +426,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
-          path: dist/*
+          path: server/dist/*
           if-no-files-found: error
 
   merge-manifest:

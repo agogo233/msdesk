@@ -25,23 +25,14 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout nndesk-web
+      - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          path: nndesk-web
-
-      - name: Checkout companion nndesk shared crates
-        uses: actions/checkout@v4
-        with:
-          repository: kongweiguang/nndesk
-          ref: main
-          path: nndesk
 
       - name: Install Rust toolchain from rust-toolchain.toml
         shell: bash
         run: |
           set -euo pipefail
-          cd nndesk-web
+          cd web
           rustup toolchain install --no-self-update
           rustc -Vv
           cargo -V
@@ -54,21 +45,21 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: nndesk-web
+          workspaces: web
           key: web-ci
 
       - name: Check Rust formatting
         shell: bash
         run: |
           set -euo pipefail
-          cd nndesk-web
+          cd web
           cargo fmt --all -- --check
 
       - name: Run native & wasm32 Clippy
         shell: bash
         run: |
           set -euo pipefail
-          cd nndesk-web
+          cd web
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
 
@@ -76,14 +67,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd nndesk-web
+          cd web
           cargo test --locked
 
       - name: Syntax-check JS modules and run Node unit tests
         shell: bash
         run: |
           set -euo pipefail
-          cd nndesk-web
+          cd web
           for js in web/*.js; do
             node --check "$js"
           done
@@ -93,5 +84,5 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd nndesk-web
+          cd web
           python3 scripts/test-generate-release-notes.py

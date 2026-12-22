@@ -12,16 +12,16 @@ edition = "2024"
 rust-version = "1.98"
 authors = ["kongweiguang"]
 license = "GPL-3.0-or-later"
-repository = "https://github.com/kongweiguang/nndesk.git"
+repository = "https://github.com/agogo233/msdesk.git"
 
 [workspace.dependencies]
 # 共享真值源核心库（来自 code/nndesk/crates/*）
-nndesk-domain = { path = "../../nndesk/crates/domain" }
-nndesk-protocol = { path = "../../nndesk/crates/protocol" }
-nndesk-application = { path = "../../nndesk/crates/application" }
-nndesk-transport = { path = "../../nndesk/crates/transport" }
-nndesk-media = { path = "../../nndesk/crates/media", default-features = false }
-nndesk-infrastructure = { path = "../../nndesk/crates/infrastructure", default-features = false }
+nndesk-domain = { path = "../../crates/domain" }
+nndesk-protocol = { path = "../../crates/protocol" }
+nndesk-application = { path = "../../crates/application" }
+nndesk-transport = { path = "../../crates/transport" }
+nndesk-media = { path = "../../crates/media", default-features = false }
+nndesk-infrastructure = { path = "../../crates/infrastructure", default-features = false }
 
 # 基础与序列化（严格对齐 code/nndesk/Cargo.lock 版本线）
 anyhow = "=1.0.105"

@@ -2,6 +2,8 @@
 
 # NNDesk 工程规范与架构纪律
 
+> **单仓库结构（msdesk）**：本仓库合并自 nndesk 桌面 + server + mobile + web 四仓。桌面产物在仓库根（`crates/*`、`vendor`、`scripts`、`xtask`、`design.md`）；`server/`、`mobile/`、`web/` 为独立子 workspace（各自保留 `rust-toolchain.toml` 与 `Cargo.lock`），通过相对路径依赖根 `crates/*`（`web` 用 `../crates/*`，`mobile/rust` 用 `../../crates/*`）。发布 workflow 统一位于 `.github/workflows/`（`release-{desktop,server,mobile,web}.yml`，均为 `workflow_dispatch` 手动触发）；自动门禁为 `.github/workflows/ci.yml`（桌面）、`ci-server.yml`、`ci-web.yml`（push 触发），`mobile/` 无独立 push 门禁（其 Rust 核心门禁随桌面 `ci.yml` 的 `cargo xtask ci` 覆盖，发布走 `release-mobile.yml` 手动触发）。**禁止**在子项目内改动共享 `crates/{domain,protocol,application,transport,media,infrastructure}` 而不在 desktop 门禁（`cargo xtask ci`）验证。
+
 ## 1. 核心基线与工具链
 - **许可协议**：`GPL-3.0-or-later`（详见根目录 `LICENSE`）。
 - **工具链锁定**：Rust Edition `2024`、`rust-version = "1.98"`、`rust-toolchain.toml` 锁定 `1.98.1`。

@@ -2,9 +2,6 @@
 name: NNDesk Mobile Release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:
@@ -14,11 +11,6 @@ on:
       release_notes:
         description: "Optional extra Markdown release notes"
         required: false
-        type: string
-      nndesk_ref:
-        description: "Companion kongweiguang/nndesk ref used for shared Rust crates"
-        required: false
-        default: "main"
         type: string
 
 permissions:
@@ -32,10 +24,12 @@ jobs:
   preflight:
     name: Preflight release checks
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
-      nndesk_ref: ${{ steps.meta.outputs.nndesk_ref }}
 
     steps:
       - name: Resolve and validate release tag format
@@ -44,7 +38,6 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
-          INPUT_NNDESK_REF: ${{ inputs.nndesk_ref }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
@@ -58,10 +51,8 @@ jobs:
             exit 1
           fi
           VERSION="${TAG#v}"
-          NNDESK_REF="${INPUT_NNDESK_REF:-main}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "nndesk_ref=$NNDESK_REF" >> "$GITHUB_OUTPUT"
 
       - name: Checkout release tag
         uses: actions/checkout@v4
@@ -120,18 +111,10 @@ jobs:
     timeout-minutes: 90
 
     steps:
-      - name: Checkout nndesk-mobile release tag
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.preflight.outputs.tag }}
-          path: nndesk-mobile
-
-      - name: Checkout companion nndesk shared crates
-        uses: actions/checkout@v4
-        with:
-          repository: kongweiguang/nndesk
-          ref: ${{ needs.preflight.outputs.nndesk_ref }}
-          path: nndesk
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -173,23 +156,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd nndesk-mobile/rust
+          cd mobile/rust
           rustup toolchain install --no-self-update
-          rustup target add aarch64-linux-android x86_64-linux-android
+          rustup target add aarch64-linux-android
           rustc -Vv
           cargo -V
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: nndesk-mobile/rust
+          workspaces: mobile/rust
           key: mobile-android
 
       - name: Install pinned cargo-ndk
         shell: bash
         run: |
           set -euo pipefail
-          cd nndesk-mobile/rust
+          cd mobile/rust
           cargo install cargo-ndk --version 4.1.2 --locked
           cargo ndk --version
 
@@ -197,14 +180,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd nndesk-mobile/rust
+          cd mobile/rust
           rm -rf bindings/jniLibs
           cargo ndk \
             -t arm64-v8a \
-            -t x86_64 \
             -o bindings/jniLibs \
             build --release --locked -p nndesk-mobile-core --lib
-          for abi in arm64-v8a x86_64; do
+          for abi in arm64-v8a; do
             so="bindings/jniLibs/${abi}/libnndesk_mobile_core.so"
             test -s "$so"
             ls -lh "$so"
@@ -238,7 +220,7 @@ jobs:
           export NNDESK_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"
           export NNDESK_ANDROID_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
 
-          cd nndesk-mobile/android
+          cd mobile/android
           gradle :app:testDebugUnitTest :app:assembleRelease --no-daemon
 
           APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
@@ -248,7 +230,7 @@ jobs:
           fi
 
           mkdir -p "$GITHUB_WORKSPACE/dist"
-          for abi in arm64-v8a x86_64 universal; do
+          for abi in arm64-v8a; do
             APK_SRC="app/build/outputs/apk/release/app-${abi}-release.apk"
             if [[ ! -s "$APK_SRC" ]]; then
               echo "Signed release APK not found at $APK_SRC" >&2
@@ -275,24 +257,16 @@ jobs:
     timeout-minutes: 90
 
     steps:
-      - name: Checkout nndesk-mobile release tag
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.preflight.outputs.tag }}
-          path: nndesk-mobile
-
-      - name: Checkout companion nndesk shared crates
-        uses: actions/checkout@v4
-        with:
-          repository: kongweiguang/nndesk
-          ref: ${{ needs.preflight.outputs.nndesk_ref }}
-          path: nndesk
 
       - name: Install Rust toolchain and iOS targets
         shell: bash
         run: |
           set -euo pipefail
-          cd nndesk-mobile/rust
+          cd mobile/rust
           rustup toolchain install --no-self-update
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
           rustc -Vv
@@ -301,7 +275,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: nndesk-mobile/rust
+          workspaces: mobile/rust
           key: mobile-ios
 
       - name: Install pinned xtool 1.24.0
@@ -329,7 +303,7 @@ jobs:
           xcodebuild -version
           swift --version
           # 在 rust/ 目录下运行以确保 rustup 读取 rust-toolchain.toml 锁定的 1.98.1 工具链。
-          cd nndesk-mobile/rust
+          cd mobile/rust
           bash ../ios/scripts/build_xcframework_macos.sh --release
 
       - name: Build unsigned iOS IPA with xtool
@@ -338,13 +312,13 @@ jobs:
           RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
         run: |
           set -euo pipefail
-          cd nndesk-mobile/ios
+          cd mobile/ios
           unset NNDESK_SWIFT_HOST_FFI
           xtool dev build -c release --ipa
 
           IPA_SRC="$(find xtool -maxdepth 3 -name '*.ipa' -type f | head -n 1)"
           if [[ -z "$IPA_SRC" || ! -s "$IPA_SRC" ]]; then
-            echo "Built IPA not found under nndesk-mobile/ios/xtool" >&2
+            echo "Built IPA not found under mobile/ios/xtool" >&2
             find xtool -maxdepth 3 || true
             exit 1
           fi

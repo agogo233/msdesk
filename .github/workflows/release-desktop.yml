@@ -2,9 +2,6 @@
 name: NNDesk Release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag:
@@ -286,6 +283,19 @@ jobs:
             "dist/nnDesk-v${RELEASE_VERSION}-linux-x86_64.AppImage" \
             "dist/nnDesk-v${RELEASE_VERSION}-linux-x86_64.deb" \
             "$RELEASE_VERSION"
+
+      - name: Package Windows x64 portable zip
+        if: matrix.platform == 'windows-x86_64'
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -File scripts/package-windows-portable.ps1 `
+            -Version $env:RELEASE_VERSION `
+            -Target '${{ matrix.target }}' `
+            -OutputDirectory 'dist'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload platform installer artifacts
         uses: actions/upload-artifact@v4
