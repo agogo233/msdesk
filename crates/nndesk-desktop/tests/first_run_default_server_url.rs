@@ -14,8 +14,7 @@ fn first_run_without_persisted_prefs_uses_compile_time_default_server_url() {
     let prefs = DesktopPrefsManager::load_with_isolation(dir.path(), true).ui_preferences();
     assert_eq!(prefs.server_url, DEFAULT_SERVER_URL);
     assert!(
-        !DesktopPrefsManager::load_with_isolation(dir.path(), true)
-            .has_explicit_ui_preferences(),
+        !DesktopPrefsManager::load_with_isolation(dir.path(), true).has_explicit_ui_preferences(),
         "首次启动（无持久化偏好文件）不应标记为已显式保存"
     );
 }
