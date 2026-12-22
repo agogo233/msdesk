@@ -13,7 +13,12 @@ members = [
     "crates/nndesk-desktop",
     "xtask",
 ]
-exclude = ["vendor/iroh-mdns-address-lookup"]
+exclude = [
+    "vendor/iroh-mdns-address-lookup",
+    "server",
+    "mobile",
+    "web",
+]
 
 [workspace.package]
 version = "0.1.37"
