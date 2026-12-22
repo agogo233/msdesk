@@ -38,7 +38,10 @@ const SLEEP_INHIBIT_REASON: &str = "nnDesk 远程协助防休眠保护";
 /// 未注入时为空串，等价于"无默认地址、由用户在首次启动时填写"；
 /// 仅在没有持久化偏好文件（真正首次启动）时作为 `server_url` 默认值，
 /// 已有持久化配置或显式清空（纯离线 LAN 模式）的用户保持原值，绝不被覆盖。
-pub const DEFAULT_SERVER_URL: &str = option_env!("NNDESK_DEFAULT_SERVER_URL").unwrap_or("");
+pub const DEFAULT_SERVER_URL: &str = match option_env!("NNDESK_DEFAULT_SERVER_URL") {
+    Some(v) => v,
+    None => "",
+};
 
 /// 返回编译期注入的官方托管云默认服务端地址（拥有权版本，供首次启动偏好注入使用）。
 fn default_server_url() -> String {
