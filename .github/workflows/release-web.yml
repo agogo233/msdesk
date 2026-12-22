@@ -200,6 +200,8 @@ jobs:
 
   publish:
     name: Publish GitHub Release
+    # TODO: 暂禁用 GitHub Release 发布（先只产出 artifact），恢复时删除下行 if
+    if: ${{ false }}
     needs: [preflight, build]
     runs-on: ubuntu-latest
 
