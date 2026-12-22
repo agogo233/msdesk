@@ -1,0 +1,434 @@
+# @author kongweiguang
+name: NNDesk Mobile Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+      release_notes:
+        description: "Optional extra Markdown release notes"
+        required: false
+        type: string
+      nndesk_ref:
+        description: "Companion kongweiguang/nndesk ref used for shared Rust crates"
+        required: false
+        default: "main"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  preflight:
+    name: Preflight release checks
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      nndesk_ref: ${{ steps.meta.outputs.nndesk_ref }}
+
+    steps:
+      - name: Resolve and validate release tag format
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_NNDESK_REF: ${{ inputs.nndesk_ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: '$TAG' (expected ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$)" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          NNDESK_REF="${INPUT_NNDESK_REF:-main}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "nndesk_ref=$NNDESK_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Verify Rust, Android, and iOS versions match release tag
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import plistlib
+          import re
+          import tomllib
+          from pathlib import Path
+
+          expected = os.environ["EXPECTED_VERSION"]
+
+          cargo_data = tomllib.loads(Path("rust/Cargo.toml").read_text(encoding="utf-8"))
+          rust_version = cargo_data.get("workspace", {}).get("package", {}).get("version")
+          if rust_version != expected:
+              raise SystemExit(
+                  f"rust/Cargo.toml [workspace.package].version ({rust_version!r}) != {expected!r}"
+              )
+
+          gradle_text = Path("android/app/build.gradle.kts").read_text(encoding="utf-8")
+          match = re.search(r'versionName\s*=\s*"([^"]+)"', gradle_text)
+          android_version = match.group(1) if match else None
+          if android_version != expected:
+              raise SystemExit(
+                  f"android/app/build.gradle.kts versionName ({android_version!r}) != {expected!r}"
+              )
+
+          with Path("ios/Resources/Info.plist").open("rb") as fh:
+              plist_data = plistlib.load(fh)
+          ios_version = plist_data.get("CFBundleShortVersionString")
+          if ios_version != expected:
+              raise SystemExit(
+                  f"ios/Resources/Info.plist CFBundleShortVersionString ({ios_version!r}) != {expected!r}"
+              )
+
+          print(f"Verified Rust, Android, and iOS versions all match release tag: {expected}")
+          PY
+
+      - name: Verify release notes generator self-tests
+        shell: bash
+        run: python3 scripts/test-generate-release-notes.py
+
+  android:
+    name: Build & Sign Android Release APK
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout nndesk-mobile release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.tag }}
+          path: nndesk-mobile
+
+      - name: Checkout companion nndesk shared crates
+        uses: actions/checkout@v4
+        with:
+          repository: kongweiguang/nndesk
+          ref: ${{ needs.preflight.outputs.nndesk_ref }}
+          path: nndesk
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.13
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+
+      - name: Resolve Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [[ ! -d "$SDK_ROOT" ]]; then
+            echo "Android SDK not found at $SDK_ROOT" >&2
+            exit 1
+          fi
+          NDK_ROOT="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [[ -z "$NDK_ROOT" || ! -d "$NDK_ROOT" ]]; then
+            if [[ -d "$SDK_ROOT/ndk" ]]; then
+              NDK_ROOT="$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+            fi
+          fi
+          if [[ -z "$NDK_ROOT" || ! -d "$NDK_ROOT" ]]; then
+            echo "Installing Android NDK via sdkmanager..."
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
+            NDK_ROOT="$SDK_ROOT/ndk/27.2.12479018"
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_ROOT" >> "$GITHUB_ENV"
+          echo "Resolved ANDROID_NDK_HOME=$NDK_ROOT"
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd nndesk-mobile/rust
+          rustup toolchain install --no-self-update
+          rustup target add aarch64-linux-android x86_64-linux-android
+          rustc -Vv
+          cargo -V
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: nndesk-mobile/rust
+          key: mobile-android
+
+      - name: Install pinned cargo-ndk
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd nndesk-mobile/rust
+          cargo install cargo-ndk --version 4.1.2 --locked
+          cargo ndk --version
+
+      - name: Build Android Rust JNI shared libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd nndesk-mobile/rust
+          rm -rf bindings/jniLibs
+          cargo ndk \
+            -t arm64-v8a \
+            -t x86_64 \
+            -o bindings/jniLibs \
+            build --release --locked -p nndesk-mobile-core --lib
+          for abi in arm64-v8a x86_64; do
+            so="bindings/jniLibs/${abi}/libnndesk_mobile_core.so"
+            test -s "$so"
+            ls -lh "$so"
+          done
+
+      - name: Run unit tests and assemble signed Release APK
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!var}" ]]; then
+              echo "Required signing secret $var is missing or empty" >&2
+              exit 1
+            fi
+          done
+
+          KEYSTORE_FILE="$RUNNER_TEMP/nndesk-mobile-release.keystore"
+          trap 'rm -f "$KEYSTORE_FILE"' EXIT
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+
+          export NNDESK_ANDROID_KEYSTORE_PATH="$KEYSTORE_FILE"
+          export NNDESK_ANDROID_KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+          export NNDESK_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"
+          export NNDESK_ANDROID_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
+
+          cd nndesk-mobile/android
+          gradle :app:testDebugUnitTest :app:assembleRelease --no-daemon
+
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          if [[ -z "$APKSIGNER" ]]; then
+            echo "apksigner not found under $ANDROID_HOME/build-tools" >&2
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          for abi in arm64-v8a x86_64 universal; do
+            APK_SRC="app/build/outputs/apk/release/app-${abi}-release.apk"
+            if [[ ! -s "$APK_SRC" ]]; then
+              echo "Signed release APK not found at $APK_SRC" >&2
+              ls -la app/build/outputs/apk/release/ || true
+              exit 1
+            fi
+            APK_DST="$GITHUB_WORKSPACE/dist/nnDesk-Mobile-${RELEASE_TAG}-android-${abi}.apk"
+            cp -f "$APK_SRC" "$APK_DST"
+            "$APKSIGNER" verify --print-certs "$APK_DST"
+            ls -lh "$APK_DST"
+          done
+
+      - name: Upload Android Release APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/nnDesk-Mobile-${{ needs.preflight.outputs.tag }}-android-*.apk
+          if-no-files-found: error
+
+  ios:
+    name: Build iOS Unsigned IPA (arm64)
+    needs: preflight
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout nndesk-mobile release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.tag }}
+          path: nndesk-mobile
+
+      - name: Checkout companion nndesk shared crates
+        uses: actions/checkout@v4
+        with:
+          repository: kongweiguang/nndesk
+          ref: ${{ needs.preflight.outputs.nndesk_ref }}
+          path: nndesk
+
+      - name: Install Rust toolchain and iOS targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd nndesk-mobile/rust
+          rustup toolchain install --no-self-update
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+          rustc -Vv
+          cargo -V
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: nndesk-mobile/rust
+          key: mobile-ios
+
+      - name: Install pinned xtool 1.24.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          XTOOL_DIR="$RUNNER_TEMP/xtool-1.24.0"
+          mkdir -p "$XTOOL_DIR"
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 180 \
+            -o "$XTOOL_DIR/xtool.app.zip" \
+            "https://github.com/xtool-org/xtool/releases/download/1.24.0/xtool.app.zip"
+          echo "a56e98d69dea02a97a17e609f0ae8771c57ffaab23f1d62513fd9ada222026b3  $XTOOL_DIR/xtool.app.zip" | shasum -a 256 -c -
+          ditto -xk "$XTOOL_DIR/xtool.app.zip" "$XTOOL_DIR"
+          # xtool.app/Contents/MacOS/xtool 为 macOS GUI 入口，CLI 位于 Contents/Resources/bin/xtool。
+          XTOOL_CLI="$XTOOL_DIR/xtool.app/Contents/Resources/bin/xtool"
+          test -x "$XTOOL_CLI"
+          ln -sf "$XTOOL_CLI" "$XTOOL_DIR/xtool"
+          echo "$XTOOL_DIR" >> "$GITHUB_PATH"
+          "$XTOOL_DIR/xtool" --version
+
+      - name: Build Rust iOS XCFramework (release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swift --version
+          # 在 rust/ 目录下运行以确保 rustup 读取 rust-toolchain.toml 锁定的 1.98.1 工具链。
+          cd nndesk-mobile/rust
+          bash ../ios/scripts/build_xcframework_macos.sh --release
+
+      - name: Build unsigned iOS IPA with xtool
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd nndesk-mobile/ios
+          unset NNDESK_SWIFT_HOST_FFI
+          xtool dev build -c release --ipa
+
+          IPA_SRC="$(find xtool -maxdepth 3 -name '*.ipa' -type f | head -n 1)"
+          if [[ -z "$IPA_SRC" || ! -s "$IPA_SRC" ]]; then
+            echo "Built IPA not found under nndesk-mobile/ios/xtool" >&2
+            find xtool -maxdepth 3 || true
+            exit 1
+          fi
+
+          unzip -l "$IPA_SRC" | grep -q 'Payload/NnDeskApp.app/Info.plist'
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          IPA_DST="$GITHUB_WORKSPACE/dist/nnDesk-Mobile-${RELEASE_TAG}-ios-arm64-unsigned.ipa"
+          cp -f "$IPA_SRC" "$IPA_DST"
+          ls -lh "$IPA_DST"
+
+      - name: Upload iOS Unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: dist/nnDesk-Mobile-${{ needs.preflight.outputs.tag }}-ios-arm64-unsigned.ipa
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [preflight, android, ios]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.tag }}
+          # 发布说明需要按上一个发布 tag 计算提交区间，必须拉取完整历史与 tags。
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download Android and iOS release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate release notes
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          EXTRA_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          python3 scripts/generate-release-notes.py \
+            --tag "$RELEASE_TAG" \
+            --version "$RELEASE_VERSION" \
+            --extra-notes "$EXTRA_NOTES" \
+            --out release-notes.md
+          cat release-notes.md
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS.txt
+          LC_ALL=C sha256sum $(ls -1 | LC_ALL=C sort) > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          EXTRA_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "${{ github.repository }}"
+            EXISTING_BODY="$(gh release view "$TAG" --repo "${{ github.repository }}" --json body --jq '.body')"
+            if [[ -n "${EXTRA_NOTES// /}" || -z "${EXISTING_BODY//[[:space:]]/}" || "$EXISTING_BODY" =~ ^\*\*Full\ Changelog\*\*: ]]; then
+              gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file release-notes.md
+            fi
+          else
+            RELEASE_ARGS=(
+              --repo "${{ github.repository }}"
+              --title "nnDesk Mobile ${TAG}"
+              --notes-file release-notes.md
+            )
+            if [[ "$TAG" == *-* ]]; then
+              RELEASE_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" release-assets/* "${RELEASE_ARGS[@]}"
+          fi

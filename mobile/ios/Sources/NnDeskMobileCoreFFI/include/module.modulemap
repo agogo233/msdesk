@@ -1,0 +1,6 @@
+// @author kongweiguang
+module NnDeskMobileCoreFFI {
+    header "nndesk_mobile_coreFFI.h"
+    header "c_media_bridge.h"
+    export *
+}

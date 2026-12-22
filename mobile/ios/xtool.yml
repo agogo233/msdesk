@@ -1,0 +1,7 @@
+# @author kongweiguang
+version: 1
+bundleID: com.nndesk.mobile
+product: NnDeskApp
+infoPath: Resources/Info.plist
+entitlementsPath: Resources/NnDeskApp.entitlements
+iconPath: Resources/AppIcon.png

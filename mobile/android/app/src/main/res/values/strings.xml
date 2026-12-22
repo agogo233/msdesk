@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- @author kongweiguang -->
+<resources>
+    <string name="app_name">nnDesk</string>
+    <string name="notif_channel_session_name">远程控制活跃会话</string>
+    <string name="notif_channel_session_desc">在远程桌面连接期间保持低延迟网络与音视频流稳定运行</string>
+    <string name="notif_action_return">返回远控</string>
+    <string name="notif_action_disconnect">立即断开</string>
+</resources>

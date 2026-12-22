@@ -1,0 +1,45 @@
+# @author kongweiguang
+
+# Rust 构建产物与绑定二进制库
+target/
+**/target/
+rust/bindings/jniLibs/
+**/jniLibs/
+*.so
+*.dylib
+*.dll
+*.pdb
+
+# Android / Gradle 构建与本地环境配置
+.gradle/
+**/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.jks
+*.keystore
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE 与操作系统临时文件
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# iOS / SwiftPM / xtool 构建与生成框架产物
+ios/.build/
+ios/.swiftpm/
+ios/xtool/
+ios/.xtool/
+ios/Frameworks/*.xcframework
+ios/Frameworks/*.xcframework/
+*.ipa
+*.xcarchive/
+*.dSYM/
+DerivedData/
+xcuserdata/

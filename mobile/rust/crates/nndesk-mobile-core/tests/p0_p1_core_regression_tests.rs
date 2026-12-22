@@ -1,0 +1,374 @@
+//! Mobile Core P0/P1 媒体与虚拟屏/音频回归测试集：
+//! 1. iOS / 非 Android 分支从 H.264 & HEVC SPS 实时解析扣除裁剪偏移后的真实显示尺寸（消除 1088->1080 失聪）；
+//! 2. Android `AMediaCodec` `OutputFormatChanged` 裁剪窗口优先计算与 `InputBusy` 参考链断裂关键帧自愈；
+//! 3. 自适应虚拟屏横竖屏方向保持、多虚拟屏并存槽位识别、挂载拒绝回滚与重连/服务接管后自动重挂；
+//! 4. `jni_bridge::pull_session_playback_pcm16_or_idle` 静音或无效会话句柄时显式返回 `0` 供 Android 低功耗休眠。
+//!
+//! @author kongweiguang
+
+use std::sync::{Arc, Mutex};
+
+use nndesk_domain::VideoCodecKind;
+use nndesk_mobile_core::{
+    MobileEncodedVideoFrame, MobileVideoFrameSink,
+    jni_bridge::pull_session_playback_pcm16_or_idle,
+    media::{
+        SessionMediaEngine,
+        android_codec::{idr_reason_after_input_drop, resolve_output_display_size},
+        sps_dims::{parse_h264_sps_dimensions, parse_hevc_sps_dimensions},
+    },
+    session::{
+        adaptive::{AdaptiveDisplayRequest, AdaptiveDisplayState, AdaptiveTopologyAction},
+        controls::compute_adaptive_mobile_virtual_resolution,
+        register_session_media_engine, unregister_session_media_engine,
+    },
+};
+use nndesk_protocol::{DisplayDescriptor, FrameFlags, IdrReason, VideoFrameHeader, WireVideoCodec};
+
+#[derive(Default)]
+struct LocalFrameSink {
+    frames: Mutex<Vec<MobileEncodedVideoFrame>>,
+}
+
+impl MobileVideoFrameSink for LocalFrameSink {
+    fn on_video_frame(&self, frame: MobileEncodedVideoFrame) {
+        self.frames.lock().unwrap().push(frame);
+    }
+}
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    cur: u8,
+    bits_in_cur: u8,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            cur: 0,
+            bits_in_cur: 0,
+        }
+    }
+
+    fn write_bit(&mut self, bit: bool) {
+        self.cur = (self.cur << 1) | u8::from(bit);
+        self.bits_in_cur += 1;
+        if self.bits_in_cur == 8 {
+            self.bytes.push(self.cur);
+            self.cur = 0;
+            self.bits_in_cur = 0;
+        }
+    }
+
+    fn write_bits(&mut self, val: u32, count: u32) {
+        for shift in (0..count).rev() {
+            self.write_bit(((val >> shift) & 1) != 0);
+        }
+    }
+
+    fn write_ue(&mut self, val: u32) {
+        let code_num = u64::from(val) + 1;
+        let bit_len = 64 - code_num.leading_zeros();
+        for _ in 0..(bit_len - 1) {
+            self.write_bit(false);
+        }
+        for shift in (0..bit_len).rev() {
+            self.write_bit(((code_num >> shift) & 1) != 0);
+        }
+    }
+
+    fn finish_ebsp(mut self) -> Vec<u8> {
+        self.write_bit(true);
+        while self.bits_in_cur != 0 {
+            self.write_bit(false);
+        }
+        let mut ebsp = Vec::with_capacity(self.bytes.len() + 4);
+        let mut zeros = 0usize;
+        for b in self.bytes {
+            if zeros == 2 && b <= 0x03 {
+                ebsp.push(0x03);
+                zeros = 0;
+            }
+            ebsp.push(b);
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+        }
+        ebsp
+    }
+}
+
+fn build_h264_sps_nal(profile_idc: u32, width: u32, height: u32) -> Vec<u8> {
+    let mbs_w = width.div_ceil(16);
+    let mbs_h = height.div_ceil(16);
+    let crop_right = (mbs_w * 16 - width) / 2;
+    let crop_bottom = (mbs_h * 16 - height) / 2;
+
+    let mut w = BitWriter::new();
+    w.write_bits(profile_idc, 8);
+    w.write_bits(0x00, 8);
+    w.write_bits(40, 8);
+    w.write_ue(0);
+    if profile_idc == 100 {
+        w.write_ue(1);
+        w.write_ue(0);
+        w.write_ue(0);
+        w.write_bit(false);
+        w.write_bit(false);
+    }
+    w.write_ue(0);
+    w.write_ue(0);
+    w.write_ue(0);
+    w.write_ue(1);
+    w.write_bit(false);
+    w.write_ue(mbs_w - 1);
+    w.write_ue(mbs_h - 1);
+    w.write_bit(true);
+    w.write_bit(true);
+    let has_crop = crop_right > 0 || crop_bottom > 0;
+    w.write_bit(has_crop);
+    if has_crop {
+        w.write_ue(0);
+        w.write_ue(crop_right);
+        w.write_ue(0);
+        w.write_ue(crop_bottom);
+    }
+    w.write_bit(false);
+
+    let mut nal = vec![0x67];
+    nal.extend_from_slice(&w.finish_ebsp());
+    nal
+}
+
+fn build_hevc_sps_nal(width: u32, height: u32, coded_height: u32) -> Vec<u8> {
+    let crop_bottom = (coded_height - height) / 2;
+    let mut w = BitWriter::new();
+    w.write_bits(0, 4);
+    w.write_bits(0, 3);
+    w.write_bits(1, 1);
+    for _ in 0..3 {
+        w.write_bits(0, 32);
+    }
+    w.write_ue(0);
+    w.write_ue(1);
+    w.write_ue(width);
+    w.write_ue(coded_height);
+    w.write_bit(crop_bottom > 0);
+    if crop_bottom > 0 {
+        w.write_ue(0);
+        w.write_ue(0);
+        w.write_ue(0);
+        w.write_ue(crop_bottom);
+    }
+
+    let mut nal = vec![33u8 << 1, 0x01];
+    nal.extend_from_slice(&w.finish_ebsp());
+    nal
+}
+
+fn make_video_header(
+    codec: VideoCodecKind,
+    seq: u32,
+    key: bool,
+    payload_len: usize,
+) -> VideoFrameHeader {
+    let flags = if key {
+        FrameFlags::empty().with(FrameFlags::KEY_FRAME)
+    } else {
+        FrameFlags::empty()
+    };
+    let wire_codec = match codec {
+        VideoCodecKind::H264 => WireVideoCodec::H264,
+        VideoCodecKind::Hevc => WireVideoCodec::Hevc,
+        VideoCodecKind::Av1 => WireVideoCodec::Av1,
+    };
+    VideoFrameHeader::new(
+        u64::from(seq),
+        u64::from(seq) * 16_666,
+        1,
+        wire_codec,
+        flags,
+        payload_len as u32,
+    )
+}
+
+#[test]
+fn sps_parser_and_media_engine_report_cropped_display_size_changes_for_h264_and_hevc() {
+    let sps_1080p = build_h264_sps_nal(100, 1920, 1080);
+    assert_eq!(parse_h264_sps_dimensions(&sps_1080p), Some((1920, 1080)));
+
+    let sps_virtual = build_h264_sps_nal(66, 1440, 900);
+    assert_eq!(parse_h264_sps_dimensions(&sps_virtual), Some((1440, 900)));
+
+    let hevc_1080p = build_hevc_sps_nal(1920, 1080, 1088);
+    assert_eq!(parse_hevc_sps_dimensions(&hevc_1080p), Some((1920, 1080)));
+
+    let hevc_adaptive = build_hevc_sps_nal(2400, 1080, 1088);
+    assert_eq!(
+        parse_hevc_sps_dimensions(&hevc_adaptive),
+        Some((2400, 1080))
+    );
+
+    assert_eq!(parse_h264_sps_dimensions(&[0x67, 0x64]), None);
+    assert_eq!(parse_hevc_sps_dimensions(&[33u8 << 1, 0x01]), None);
+
+    let engine = SessionMediaEngine::new();
+    engine.update_stream_params(VideoCodecKind::Hevc, 1920, 1080);
+    let sink = Arc::new(LocalFrameSink::default());
+    engine.attach_host_video_sink(Arc::clone(&sink) as Arc<_>);
+    let _ = engine.take_pending_idr();
+
+    let mut idr_2400 = Vec::new();
+    idr_2400.extend_from_slice(&[0, 0, 0, 1, 32u8 << 1, 0x01, 0xAA]);
+    idr_2400.extend_from_slice(&[0, 0, 0, 1]);
+    idr_2400.extend_from_slice(&hevc_adaptive);
+    idr_2400.extend_from_slice(&[0, 0, 0, 1, 34u8 << 1, 0x01, 0xBB]);
+    idr_2400.extend_from_slice(&[0, 0, 0, 1, 19u8 << 1, 0x01, 0xCC]);
+
+    let hdr1 = make_video_header(VideoCodecKind::Hevc, 1, true, idr_2400.len());
+    let out1 = engine.push_video_frame(&hdr1, &idr_2400);
+    assert!(out1.decoded_or_accepted);
+    assert_eq!(out1.format_changed_size, Some((2400, 1080)));
+    assert_eq!(engine.video_telemetry_meta().0, 2400);
+    assert_eq!(engine.video_telemetry_meta().1, 1080);
+    let delivered = sink.frames.lock().unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!((delivered[0].width, delivered[0].height), (2400, 1080));
+    drop(delivered);
+
+    let hdr2 = make_video_header(VideoCodecKind::Hevc, 2, true, idr_2400.len());
+    let out2 = engine.push_video_frame(&hdr2, &idr_2400);
+    assert_eq!(out2.format_changed_size, None);
+}
+
+#[test]
+fn android_codec_crop_rect_and_input_drop_recovery_rules_are_exact() {
+    assert_eq!(
+        resolve_output_display_size(
+            Some(1920),
+            Some(1088),
+            Some(0),
+            Some(1919),
+            Some(0),
+            Some(1079)
+        ),
+        Some((1920, 1080))
+    );
+    assert_eq!(
+        resolve_output_display_size(Some(2560), Some(1440), None, None, None, None),
+        Some((2560, 1440))
+    );
+    assert_eq!(
+        resolve_output_display_size(
+            Some(1920),
+            Some(1080),
+            Some(10),
+            Some(5),
+            Some(-1),
+            Some(100)
+        ),
+        Some((1920, 1080))
+    );
+    assert_eq!(
+        resolve_output_display_size(Some(0), Some(1080), None, None, None, None),
+        None
+    );
+
+    assert_eq!(
+        idr_reason_after_input_drop(Some(IdrReason::DecoderReset)),
+        IdrReason::DecoderReset
+    );
+    assert_eq!(idr_reason_after_input_drop(None), IdrReason::PacketLoss);
+}
+
+fn make_display(id: u16, is_virtual: bool) -> DisplayDescriptor {
+    DisplayDescriptor {
+        id,
+        name: format!("Display-{id}"),
+        model_name: None,
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        x: 0,
+        y: 0,
+        is_primary: id == 0,
+        is_virtual,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+    }
+}
+
+#[test]
+fn adaptive_virtual_display_respects_portrait_and_closes_rejection_and_reconnect_loops() {
+    let (pw, ph) = compute_adaptive_mobile_virtual_resolution(1080, 2400);
+    assert!(
+        pw < ph,
+        "portrait phone must keep portrait virtual resolution: {pw}x{ph}"
+    );
+    assert_eq!(pw % 8, 0);
+    assert_eq!(ph % 8, 0);
+    let portrait_ratio = f64::from(ph) / f64::from(pw);
+    assert!((portrait_ratio - (2400.0 / 1080.0)).abs() < 0.015);
+
+    let (lw, lh) = compute_adaptive_mobile_virtual_resolution(2400, 1080);
+    assert_eq!((lw, lh), (ph, pw));
+
+    let mut state = AdaptiveDisplayState::with_previous_display(Some(0));
+    let req = AdaptiveDisplayRequest {
+        width: lw,
+        height: lh,
+        refresh_hz: 60,
+    };
+    let existing_topology = vec![make_display(0, false), make_display(2, true)];
+
+    state.begin_request(req, Some(0), &existing_topology);
+    assert!(state.enabled && state.pending_attach);
+    assert!(state.on_attach_rejected());
+    assert!(!state.enabled && !state.pending_attach);
+
+    state.begin_request(req, Some(0), &existing_topology);
+    let after_attach = vec![
+        make_display(0, false),
+        make_display(2, true),
+        make_display(3, true),
+    ];
+    assert_eq!(
+        state.on_topology(&after_attach),
+        AdaptiveTopologyAction::SwitchTo(3)
+    );
+    assert_eq!(state.virtual_display_id, Some(3));
+    assert!(!state.pending_attach);
+
+    state.arm_resync();
+    assert_eq!(
+        state.on_topology(&after_attach),
+        AdaptiveTopologyAction::SwitchTo(3)
+    );
+
+    state.arm_resync();
+    let only_physical = vec![make_display(0, false)];
+    assert_eq!(
+        state.on_topology(&only_physical),
+        AdaptiveTopologyAction::Reattach(req)
+    );
+    assert!(state.pending_attach);
+}
+
+#[test]
+fn jni_audio_pull_returns_zero_when_muted_or_handle_invalid() {
+    let mut pcm = [0x7FFFi16; 960];
+    assert_eq!(pull_session_playback_pcm16_or_idle(999_999, &mut pcm), 0);
+
+    let engine = Arc::new(SessionMediaEngine::new());
+    let handle = register_session_media_engine(&engine);
+
+    assert_eq!(pull_session_playback_pcm16_or_idle(handle, &mut pcm), 480);
+
+    engine.audio().set_local_muted(true);
+    assert_eq!(pull_session_playback_pcm16_or_idle(handle, &mut pcm), 0);
+
+    engine.audio().set_local_muted(false);
+    assert_eq!(pull_session_playback_pcm16_or_idle(handle, &mut pcm), 480);
+
+    unregister_session_media_engine(handle);
+    assert_eq!(pull_session_playback_pcm16_or_idle(handle, &mut pcm), 0);
+}
