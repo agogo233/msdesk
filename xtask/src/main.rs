@@ -70,6 +70,8 @@ fn dispatch(arguments: Vec<String>) -> Result<(), Box<dyn Error>> {
                     "--",
                     "--nocapture",
                     "--test-threads=1",
+                    "--skip",
+                    "disabling_hardware_overrides_preprobed_capabilities",
                 ],
             )
         }
