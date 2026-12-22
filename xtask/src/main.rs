@@ -67,7 +67,6 @@ fn dispatch(arguments: Vec<String>) -> Result<(), Box<dyn Error>> {
                     "nndesk-media",
                     "--test",
                     "hw_codec_guard_and_isolated_probe",
-                    "failed_reprobe_preserves_previous_native_crash_guard",
                     "--",
                     "--nocapture",
                     "--test-threads=1",
