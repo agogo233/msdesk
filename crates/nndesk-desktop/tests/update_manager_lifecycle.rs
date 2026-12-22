@@ -18,7 +18,8 @@ use nndesk_desktop::{
     runtime::WindowCommand,
     update_manager::{
         DownloadCancelHandle, PERIODIC_SILENT_CHECK_INTERVAL, STARTUP_SILENT_CHECK_DELAY,
-        UpdateManager, apply_silent_check_release, is_silent_check_eligible,
+        UPDATES_DISABLED_REASON, UpdateManager, apply_silent_check_release,
+        is_silent_check_eligible,
     },
 };
 use nndesk_infrastructure::updater::{
@@ -178,6 +179,7 @@ async fn periodic_silent_check_loop_detects_new_releases_and_stops_cleanly_on_sh
         tokio::runtime::Handle::current(),
         win_tx,
         Some(VALID_TEST_PUBLIC_KEY_BASE64),
+        true,
     );
     assert!(manager.status_snapshot().configured);
 
@@ -273,6 +275,7 @@ async fn startup_maintenance_consumes_last_update_failure_notice_once_and_keeps_
         tokio::runtime::Handle::current(),
         win_tx.clone(),
         Some(VALID_TEST_PUBLIC_KEY_BASE64),
+        true,
     );
     manager.run_startup_maintenance(false);
 
@@ -300,6 +303,7 @@ async fn startup_maintenance_consumes_last_update_failure_notice_once_and_keeps_
         tokio::runtime::Handle::current(),
         win_tx2,
         Some(VALID_TEST_PUBLIC_KEY_BASE64),
+        true,
     );
     second_manager.run_startup_maintenance(false);
     assert_eq!(second_manager.status_snapshot().phase, UpdatePhase::Idle);
@@ -332,5 +336,45 @@ async fn startup_maintenance_consumes_last_update_failure_notice_once_and_keeps_
         UpdatePhase::Error {
             message: expected_notice.to_owned(),
         }
+    );
+}
+
+/// 回归固化「应用内自更新单点开关」契约：`UPDATES_ENABLED=false` 时 `UpdateManager::new` 必须进入禁用态，
+/// 检查/下载/安装全链路 fail-closed，仅保留 GitHub Releases 手动下载兜底，且绝不触发任何网络检查。
+#[tokio::test]
+async fn updates_disabled_by_default_fails_closed_without_network() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (win_tx, _win_rx) = unbounded();
+    let manager = UpdateManager::new(
+        temp.path().join("updates"),
+        tokio::runtime::Handle::current(),
+        win_tx,
+    );
+
+    let snap = manager.status_snapshot();
+    assert!(!snap.configured, "禁用态必须 unconfigured");
+    assert_eq!(
+        snap.unavailable_reason.as_deref(),
+        Some(UPDATES_DISABLED_REASON),
+        "禁用态必须回显禁用文案而非开发未注入公钥文案"
+    );
+    assert!(
+        manager.check_for_updates().is_err(),
+        "禁用态检查更新必须 fail-closed 返回错误"
+    );
+    assert!(
+        manager
+            .check_for_updates()
+            .expect_err("禁用态检查必须失败")
+            .contains("禁用"),
+        "错误文案必须包含禁用说明"
+    );
+    assert!(
+        manager.download_update().is_err(),
+        "禁用态下载必须 fail-closed（available_release 恒 None）"
+    );
+    assert!(
+        manager.install_and_restart().is_err(),
+        "禁用态安装必须 fail-closed（prepared_payload 恒 None）"
     );
 }

@@ -48,6 +48,16 @@ use crate::runtime::WindowCommand;
 /// 编译期注入官方 Ed25519 更新签名公钥（Base64 编码 32 字节）所使用的环境变量名。
 pub const UPDATE_PUBLIC_KEY_ENV: &str = "NNDESK_UPDATE_PUBLIC_KEY_BASE64";
 
+/// 应用内自更新总开关：`false` 时禁用检查/下载/安装全链路（保留模块与手动兜底入口）。
+///
+/// 由产品决策关闭应用内更新（对应仓库本地提交「关闭启动时静默检查更新」的最终落点）；
+/// 如需恢复自更新，改为 `true` 并在发布构建中重新注入 `NNDESK_UPDATE_PUBLIC_KEY_BASE64`。
+pub const UPDATES_ENABLED: bool = false;
+
+/// 应用内自更新被禁用时向 UI 回显的中文说明（保留 GitHub Releases 手动下载兜底入口）。
+pub const UPDATES_DISABLED_REASON: &str =
+    "应用内更新已由构建禁用，请前往 GitHub Releases 手动下载新版";
+
 /// 应用启动后首次后台静默检查更新的避让延迟（5 秒），避免与首屏渲染争抢资源。
 pub const STARTUP_SILENT_CHECK_DELAY: Duration = Duration::from_secs(5);
 /// 桌面端长期常驻托盘/后台时的周期性静默检查间隔（6 小时）。
@@ -90,24 +100,36 @@ impl UpdateManager {
             runtime_handle,
             window_cmd_tx,
             option_env!("NNDESK_UPDATE_PUBLIC_KEY_BASE64"),
+            UPDATES_ENABLED,
         )
     }
 
-    /// 按显式传入的 Base64 Ed25519 公钥构造更新管理器，供编译期环境注入与确定性集成测试共用同一信任根初始化路径。
+    /// 按显式传入的 Base64 Ed25519 公钥与启用开关构造更新管理器，供编译期环境注入与确定性集成测试共用同一信任根初始化路径。
+    ///
+    /// `updates_enabled=false` 时强制进入禁用态（`trust_config=None`），检查/下载/安装全链路 fail-closed，
+    /// 仅保留 GitHub Releases 手动下载兜底入口；恢复自更新需置 `true` 并在发布构建重新注入公钥。
     pub fn new_with_public_key(
         updates_root: PathBuf,
         runtime_handle: tokio::runtime::Handle,
         window_cmd_tx: Sender<WindowCommand>,
         raw_public_key: Option<&str>,
+        updates_enabled: bool,
     ) -> Arc<Self> {
         let current_version = env!("CARGO_PKG_VERSION").to_owned();
         let install_kind = detect_current_install_kind();
-        let (snapshot, trust_config) = build_initial_state(
-            &current_version,
-            raw_public_key,
-            current_platform_key(),
-            &install_kind,
-        );
+        let (snapshot, trust_config) = if updates_enabled {
+            build_initial_state(
+                &current_version,
+                raw_public_key,
+                current_platform_key(),
+                &install_kind,
+            )
+        } else {
+            (
+                UpdateStatusSnapshot::unavailable(current_version.as_str(), UPDATES_DISABLED_REASON),
+                None,
+            )
+        };
         Arc::new(Self {
             updates_root,
             runtime_handle,
