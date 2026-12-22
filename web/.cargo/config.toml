@@ -1,0 +1,5 @@
+# @author kongweiguang
+# getrandom 0.3 在 wasm32-unknown-unknown 上必须显式选择 `wasm_js` 后端（crypto.getRandomValues），
+# 写入工程级配置后 `cargo build --target wasm32-unknown-unknown --release` 无需额外 RUSTFLAGS 即可一键编译。
+[target.wasm32-unknown-unknown]
+rustflags = ['--cfg', 'getrandom_backend="wasm_js"']

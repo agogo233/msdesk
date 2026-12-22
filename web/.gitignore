@@ -1,0 +1,5 @@
+# @author kongweiguang
+/target/
+/dist/
+*.log
+.DS_Store

@@ -1,0 +1,97 @@
+# @author kongweiguang
+name: NNDesk Web CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  check:
+    name: Rust WASM & Web Frontend CI
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout nndesk-web
+        uses: actions/checkout@v4
+        with:
+          path: nndesk-web
+
+      - name: Checkout companion nndesk shared crates
+        uses: actions/checkout@v4
+        with:
+          repository: kongweiguang/nndesk
+          ref: main
+          path: nndesk
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd nndesk-web
+          rustup toolchain install --no-self-update
+          rustc -Vv
+          cargo -V
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: nndesk-web
+          key: web-ci
+
+      - name: Check Rust formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd nndesk-web
+          cargo fmt --all -- --check
+
+      - name: Run native & wasm32 Clippy
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd nndesk-web
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Run Rust unit & integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd nndesk-web
+          cargo test --locked
+
+      - name: Syntax-check JS modules and run Node unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd nndesk-web
+          for js in web/*.js; do
+            node --check "$js"
+          done
+          node --test tests/web_media_and_stream_test.mjs
+
+      - name: Verify release notes generator self-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd nndesk-web
+          python3 scripts/test-generate-release-notes.py

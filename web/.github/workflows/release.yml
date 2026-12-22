@@ -1,0 +1,285 @@
+# @author kongweiguang
+name: NNDesk Web Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.1.11)"
+        required: true
+        type: string
+      release_notes:
+        description: "Optional extra Markdown release notes"
+        required: false
+        type: string
+      nndesk_ref:
+        description: "Companion kongweiguang/nndesk ref used for shared Rust crates"
+        required: false
+        default: "main"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  preflight:
+    name: Preflight release checks
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      nndesk_ref: ${{ steps.meta.outputs.nndesk_ref }}
+
+    steps:
+      - name: Resolve and validate release tag format
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_NNDESK_REF: ${{ inputs.nndesk_ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: '$TAG' (expected ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$)" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          NNDESK_REF="${INPUT_NNDESK_REF:-main}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "nndesk_ref=$NNDESK_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Verify Cargo.toml version matches release tag
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          expected = os.environ["EXPECTED_VERSION"]
+          data = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          actual = data.get("package", {}).get("version")
+          if actual != expected:
+              raise SystemExit(
+                  f"Cargo.toml [package].version ({actual!r}) does not match release tag ({expected!r})"
+              )
+          print(f"Verified Cargo.toml version matches release tag: {actual}")
+          PY
+
+      - name: Verify release notes generator self-tests
+        shell: bash
+        run: python3 scripts/test-generate-release-notes.py
+
+  build:
+    name: Build & Package Static WASM Bundle
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout nndesk-web release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.tag }}
+          path: nndesk-web
+
+      - name: Checkout companion nndesk shared crates
+        uses: actions/checkout@v4
+        with:
+          repository: kongweiguang/nndesk
+          ref: ${{ needs.preflight.outputs.nndesk_ref }}
+          path: nndesk
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd nndesk-web
+          rustup toolchain install --no-self-update
+          rustc -Vv
+          cargo -V
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: nndesk-web
+          key: web-release
+
+      - name: Install pinned wasm-bindgen-cli matching Cargo.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+
+          data = tomllib.loads(Path("nndesk-web/Cargo.toml").read_text(encoding="utf-8"))
+          raw = data["target"]['cfg(target_arch = "wasm32")']["dependencies"]["wasm-bindgen"]
+          ver = raw.lstrip("=^~ ")
+          print(ver)
+          PY
+          )"
+          echo "Resolved wasm-bindgen version: $VER"
+          ARCHIVE="wasm-bindgen-${VER}-x86_64-unknown-linux-musl.tar.gz"
+          URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${VER}/${ARCHIVE}"
+          DEST="$RUNNER_TEMP/wasm-bindgen-${VER}"
+          mkdir -p "$DEST"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$DEST/$ARCHIVE" "$URL"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$DEST/${ARCHIVE}.sha256sum" "${URL}.sha256sum"
+          EXPECTED_SHA="$(awk '{print $1}' "$DEST/${ARCHIVE}.sha256sum")"
+          echo "${EXPECTED_SHA}  $DEST/${ARCHIVE}" | sha256sum -c -
+          tar -xzf "$DEST/$ARCHIVE" -C "$DEST" --strip-components=1
+          chmod +x "$DEST/wasm-bindgen"
+          echo "$DEST" >> "$GITHUB_PATH"
+          "$DEST/wasm-bindgen" --version
+
+      - name: Run pre-package Rust & JS verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd nndesk-web
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+          cargo test --locked
+          for js in web/*.js; do
+            node --check "$js"
+          done
+          node --test tests/web_media_and_stream_test.mjs
+
+      - name: Build WASM release bundle and smoke-test dist/
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd nndesk-web
+          bash build.sh
+          for required in dist/index.html dist/sw.js dist/transport.js dist/pkg/nndesk_web.js dist/pkg/nndesk_web_bg.wasm; do
+            test -s "$required"
+          done
+          if grep -q "__NNDESK_BUILD_ID__" dist/sw.js dist/transport.js; then
+            echo "ERROR: __NNDESK_BUILD_ID__ placeholder was not replaced in dist/" >&2
+            exit 1
+          fi
+          ls -lh dist/pkg/
+
+      - name: Package tar.gz and zip static distribution archives
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          BUNDLE_NAME="nndesk-web-${RELEASE_TAG}"
+          STAGE="$GITHUB_WORKSPACE/staging/${BUNDLE_NAME}"
+          OUT="$GITHUB_WORKSPACE/release-dist"
+          rm -rf "$STAGE" "$OUT"
+          mkdir -p "$STAGE" "$OUT"
+          cp -R nndesk-web/dist/. "$STAGE/"
+          cp nndesk-web/README.md "$STAGE/README.md"
+          cp nndesk-web/LICENSE "$STAGE/LICENSE"
+          tar -czf "$OUT/${BUNDLE_NAME}-dist.tar.gz" -C "$GITHUB_WORKSPACE/staging" "$BUNDLE_NAME"
+          (cd "$GITHUB_WORKSPACE/staging" && zip -rq "$OUT/${BUNDLE_NAME}-dist.zip" "$BUNDLE_NAME")
+          ls -lh "$OUT"
+
+      - name: Upload packaged static distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-web-dist
+          path: release-dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.tag }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download packaged build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate release notes
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+          EXTRA_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          python3 scripts/generate-release-notes.py \
+            --tag "$RELEASE_TAG" \
+            --version "$RELEASE_VERSION" \
+            --extra-notes "$EXTRA_NOTES" \
+            --out release-notes.md
+          cat release-notes.md
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS.txt
+          LC_ALL=C sha256sum $(ls -1 | LC_ALL=C sort) > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          EXTRA_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "${{ github.repository }}"
+            EXISTING_BODY="$(gh release view "$TAG" --repo "${{ github.repository }}" --json body --jq '.body')"
+            if [[ -n "${EXTRA_NOTES// /}" || -z "${EXISTING_BODY//[[:space:]]/}" || "$EXISTING_BODY" =~ ^\*\*Full\ Changelog\*\*: ]]; then
+              gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file release-notes.md
+            fi
+          else
+            RELEASE_ARGS=(
+              --repo "${{ github.repository }}"
+              --title "nnDesk Web ${TAG}"
+              --notes-file release-notes.md
+            )
+            if [[ "$TAG" == *-* ]]; then
+              RELEASE_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" release-assets/* "${RELEASE_ARGS[@]}"
+          fi

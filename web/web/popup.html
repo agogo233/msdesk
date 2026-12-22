@@ -1,0 +1,29 @@
+<!-- @author kongweiguang -->
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="system">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>nnDesk 独立远控窗口</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/nndesk-logo.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="session-view">
+    <header class="session-topbar">
+      <img class="brand-logo" src="./assets/nndesk-logo.svg" alt="nnDesk" />
+      <span id="pop-host" class="session-host-name">nnDesk</span>
+      <span id="pop-link" class="status-badge mono">连接中</span>
+      <div class="topbar-spacer"></div>
+      <button type="button" id="btn-pop-refresh" class="btn btn-sm btn-ghost">刷新画面</button>
+      <button type="button" id="btn-pop-dock" class="btn btn-sm">收回主舞台</button>
+    </header>
+    <main class="stage-wrap">
+      <canvas id="pop-canvas" class="remote-canvas" tabindex="0"></canvas>
+      <div id="pop-drop" class="drop-overlay" hidden>松手以 64 KiB 流式上传至远端窗口</div>
+    </main>
+    <textarea id="pop-ime" class="ime-proxy" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+  </div>
+  <script type="module" src="./popup.js"></script>
+</body>
+</html>
