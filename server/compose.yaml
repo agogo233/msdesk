@@ -1,0 +1,28 @@
+# @author kongweiguang
+# 单机开箱版 Compose：默认仅在本机回环地址暴露 HTTP API，UDP QAD/STUN 端口直接发布。
+services:
+  nndesk-server:
+    image: ghcr.io/kongweiguang/nndesk-server:${NNDESK_VERSION:-latest}
+    restart: unless-stopped
+    stop_grace_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      NNDESK_SERVER_REGISTRATION_MODE: ${REGISTRATION_MODE:-closed}
+      NNDESK_SERVER_INVITE_CODE: ${INVITE_CODE:-}
+      # 空串会被服务端安全过滤为 None；需要固定对外中继地址时再填写。
+      NNDESK_SERVER_PUBLIC_RELAY_URL: ${PUBLIC_RELAY_URL:-}
+    ports:
+      - "${NNDESK_HTTP_BIND:-127.0.0.1:21116}:21116/tcp"
+      - "7842:7842/udp"
+      - "3478:3478/udp"
+      - "3479:3479/udp"
+    volumes:
+      - nndesk_data:/data
+      # 按需挂载 nnDesk Web 静态产物，即可在 /web/ 启用网页主控端：
+      # - ./web:/app/web:ro
+
+volumes:
+  nndesk_data:

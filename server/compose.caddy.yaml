@@ -1,0 +1,47 @@
+# @author kongweiguang
+# 单域名自动 HTTPS 覆盖文件（需要 Docker Compose 2.24.4+ 支持 !override）。
+# 使用：docker compose -f compose.yaml -f compose.caddy.yaml up -d --wait
+services:
+  nndesk-server:
+    # 彻底收回外网对 21116/tcp 与 3340/tcp 的直接暴露，仅保留 UDP QAD/STUN。
+    ports: !override
+      - "7842:7842/udp"
+      - "3478:3478/udp"
+      - "3479:3479/udp"
+    environment:
+      NNDESK_SERVER_PUBLIC_RELAY_URL: "https://${NNDESK_DOMAIN:?请先在 .env 中设置 NNDESK_DOMAIN}"
+      NNDESK_SERVER_TRUSTED_PROXIES: ${NNDESK_CADDY_IP:-172.30.250.2}/32
+    networks:
+      - proxy
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      nndesk-server:
+        condition: service_healthy
+    environment:
+      NNDESK_DOMAIN: ${NNDESK_DOMAIN:?请先在 .env 中设置 NNDESK_DOMAIN}
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      proxy:
+        ipv4_address: ${NNDESK_CADDY_IP:-172.30.250.2}
+
+networks:
+  proxy:
+    ipam:
+      config:
+        - subnet: ${NNDESK_PROXY_SUBNET:-172.30.250.0/24}
+
+volumes:
+  caddy_data:
+  caddy_config:
