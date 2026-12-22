@@ -33,6 +33,18 @@ const PORT_FORWARD_RULES_FILE: &str = "port_forward_rules.json";
 const MAX_RECENT_ASSIST: usize = 6;
 const SLEEP_INHIBIT_REASON: &str = "nnDesk 远程协助防休眠保护";
 
+/// 官方托管云默认服务端地址（编译期通过 `NNDESK_DEFAULT_SERVER_URL` 注入）。
+///
+/// 未注入时为空串，等价于"无默认地址、由用户在首次启动时填写"；
+/// 仅在没有持久化偏好文件（真正首次启动）时作为 `server_url` 默认值，
+/// 已有持久化配置或显式清空（纯离线 LAN 模式）的用户保持原值，绝不被覆盖。
+pub const DEFAULT_SERVER_URL: &str = option_env!("NNDESK_DEFAULT_SERVER_URL").unwrap_or("");
+
+/// 返回编译期注入的官方托管云默认服务端地址（拥有权版本，供首次启动偏好注入使用）。
+fn default_server_url() -> String {
+    DEFAULT_SERVER_URL.to_owned()
+}
+
 /// 按设备 ID 持久化落盘的单条端口映射规则条目（重启后恢复规则清单，监听态按需手动/连接后启用）。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PersistedPortForwardRule {
@@ -355,9 +367,14 @@ impl DesktopPrefsManager {
             .as_ref()
             .and_then(|raw| raw.assist_auth_mode.as_deref())
             .is_some_and(|raw| !raw.trim().is_empty());
-        let prefs = loaded_ui_prefs
+        let mut prefs = loaded_ui_prefs
             .map(UiExtraPreferences::from)
             .unwrap_or_default();
+        // 仅在没有持久化偏好文件（真正首次启动）时，把编译期注入的官方托管云默认地址作为
+        // `server_url` 默认值；已有持久化配置或显式清空的用户保持原值，绝不被覆盖。
+        if !has_explicit_ui_prefs {
+            prefs.server_url = default_server_url();
+        }
         let recent = deduplicate_recent_assist_targets(
             read_json::<Vec<String>>(&root_dir.join(RECENT_ASSIST_FILE)).unwrap_or_default(),
         );

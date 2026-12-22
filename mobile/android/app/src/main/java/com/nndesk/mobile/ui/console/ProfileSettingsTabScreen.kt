@@ -64,7 +64,11 @@ fun ProfileSettingsTabScreen(
     val account = state.account
 
     var serverUrlDraft by rememberSaveable(account.serverUrl, prefs.serverUrl) {
-        mutableStateOf(account.serverUrl.ifEmpty { prefs.serverUrl })
+        mutableStateOf(
+            account.serverUrl.ifEmpty {
+                prefs.serverUrl.ifEmpty { BuildConfig.NNDESK_DEFAULT_SERVER_URL }
+            },
+        )
     }
     var usernameDraft by rememberSaveable { mutableStateOf("") }
     var passwordDraft by rememberSaveable { mutableStateOf("") }

@@ -42,7 +42,15 @@ public final class ConsoleStore {
             }
         }
     }
-    public var serverUrlDraft: String = "" {
+    public var serverUrlDraft: String = {
+        // 仅在宿主为主应用 Bundle（com.nndesk.mobile）时读取 Info.plist 注入的官方托管云默认地址，
+        // 避免 macOS `swift test` 误读 xctest 配置；未注入或非主应用 Bundle 时回退空串（无默认地址）。
+        if Bundle.main.bundleIdentifier == "com.nndesk.mobile",
+           let raw = Bundle.main.infoDictionary?["NNDESKDefaultServerURL"] as? String {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
+    }() {
         didSet {
             let oldUrl = normalizedRegistrationServerUrl(oldValue)
             let newUrl = normalizedRegistrationServerUrl(serverUrlDraft)

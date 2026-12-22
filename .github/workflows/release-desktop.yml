@@ -197,6 +197,17 @@ jobs:
           fi
           echo "NNDESK_UPDATE_PUBLIC_KEY_BASE64=$KEY" >> "$GITHUB_ENV"
 
+      - name: Export compile-time default server URL
+        shell: bash
+        env:
+          DEFAULT_SERVER_URL: ${{ secrets.NNDESK_DEFAULT_SERVER_URL }}
+        run: |
+          set -euo pipefail
+          URL="$(printf '%s' "$DEFAULT_SERVER_URL" | tr -d '\r\n ')"
+          if [[ -n "$URL" ]]; then
+            echo "NNDESK_DEFAULT_SERVER_URL=$URL" >> "$GITHUB_ENV"
+          fi
+
       - name: Build release binaries
         shell: bash
         run: |
@@ -363,6 +374,66 @@ jobs:
             --require-installers \
             --notes-file release-summary.txt \
             --output release-assets/nndesk-update-manifest.json
+
+      - name: Install 7-Zip for archive encryption
+        run: |
+          set -euo pipefail
+          if ! command -v 7z >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends p7zip-full
+          fi
+          7z i >/dev/null 2>&1
+
+      - name: Verify archive encryption secret is configured
+        shell: bash
+        env:
+          ARCHIVE_PASSWORD: ${{ secrets.NNDESK_ARCHIVE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$ARCHIVE_PASSWORD" ]]; then
+            echo "Secret NNDESK_ARCHIVE_PASSWORD is missing or empty" >&2
+            exit 1
+          fi
+
+      - name: Encrypt release archives with 7z AES-256
+        shell: bash
+        env:
+          ARCHIVE_PASSWORD: ${{ secrets.NNDESK_ARCHIVE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd release-assets
+          shopt -s nullglob
+          for f in *; do
+            case "$f" in
+              SHA256SUMS.txt|release-notes.md|nndesk-update-manifest.json) continue ;;
+            esac
+            [[ -f "$f" ]] || continue
+            echo "==> 加密 $f"
+            7z a -t7z -mhe=on -mem=AES256 -p"$ARCHIVE_PASSWORD" "$f.7z" "$f" >/dev/null
+            rm -f "$f"
+          done
+          # 更新清单在加密前基于原始安装包生成，引用已被改名/删除的原始产物；
+          # 应用内自更新当前由构建禁用（UPDATES_ENABLED=false），故加密发布不随附该清单，避免发布断链引用。
+          rm -f nndesk-update-manifest.json
+          ls -la
+
+      - name: Append archive decryption guidance to release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat >> release-notes.md <<'EOF'
+
+## 下载与解密说明
+
+安装包已使用 AES-256 加密（7-Zip `.7z`，加密文件名）。请通过发布方提供的带外渠道获取解压密码，然后用 7-Zip / Keka / The Unarchiver / p7zip 执行：
+
+```
+7z x nnDesk-...-setup.exe.7z
+```
+
+解密后即为原始安装归档。
+EOF
+          echo "已追加解密说明到 release-notes.md"
 
       - name: Generate SHA256SUMS.txt
         shell: bash

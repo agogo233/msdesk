@@ -200,6 +200,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          NNDESK_DEFAULT_SERVER_URL: ${{ secrets.NNDESK_DEFAULT_SERVER_URL }}
         run: |
           set -euo pipefail
           for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
@@ -219,6 +220,7 @@ jobs:
           export NNDESK_ANDROID_KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
           export NNDESK_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"
           export NNDESK_ANDROID_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
+          export NNDESK_DEFAULT_SERVER_URL
 
           cd mobile/android
           gradle :app:testDebugUnitTest :app:assembleRelease --no-daemon
@@ -306,6 +308,18 @@ jobs:
           cd mobile/rust
           bash ../ios/scripts/build_xcframework_macos.sh --release
 
+      - name: Inject default server URL into iOS Info.plist
+        shell: bash
+        env:
+          NNDESK_DEFAULT_SERVER_URL: ${{ secrets.NNDESK_DEFAULT_SERVER_URL }}
+        run: |
+          set -euo pipefail
+          URL="$(printf '%s' "$NNDESK_DEFAULT_SERVER_URL" | tr -d '\r\n ')"
+          if [[ -n "$URL" ]]; then
+            plutil -replace NNDESKDefaultServerURL -string "$URL" mobile/ios/Resources/Info.plist
+            echo "Injected NNDESKDefaultServerURL into mobile/ios/Resources/Info.plist"
+          fi
+
       - name: Build unsigned iOS IPA with xtool
         shell: bash
         env:
@@ -373,6 +387,63 @@ jobs:
             --extra-notes "$EXTRA_NOTES" \
             --out release-notes.md
           cat release-notes.md
+
+      - name: Install 7-Zip for archive encryption
+        run: |
+          set -euo pipefail
+          if ! command -v 7z >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends p7zip-full
+          fi
+          7z i >/dev/null 2>&1
+
+      - name: Verify archive encryption secret is configured
+        shell: bash
+        env:
+          ARCHIVE_PASSWORD: ${{ secrets.NNDESK_ARCHIVE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$ARCHIVE_PASSWORD" ]]; then
+            echo "Secret NNDESK_ARCHIVE_PASSWORD is missing or empty" >&2
+            exit 1
+          fi
+
+      - name: Encrypt release archives with 7z AES-256
+        shell: bash
+        env:
+          ARCHIVE_PASSWORD: ${{ secrets.NNDESK_ARCHIVE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd release-assets
+          shopt -s nullglob
+          for f in *; do
+            case "$f" in
+              SHA256SUMS.txt|release-notes.md|nndesk-update-manifest.json) continue ;;
+            esac
+            [[ -f "$f" ]] || continue
+            echo "==> 加密 $f"
+            7z a -t7z -mhe=on -mem=AES256 -p"$ARCHIVE_PASSWORD" "$f.7z" "$f" >/dev/null
+            rm -f "$f"
+          done
+          ls -la
+
+      - name: Append archive decryption guidance to release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat >> release-notes.md <<'EOF'
+
+## 下载与解密说明
+
+安装包已使用 AES-256 加密（7-Zip `.7z`，加密文件名）。请通过发布方提供的带外渠道获取解压密码，然后用 7-Zip / Keka / The Unarchiver / p7zip 执行：
+
+```
+7z x nnDesk-Mobile-...-android-arm64-v8a.apk.7z
+```
+
+解密后即为原始安装归档。
+EOF
+          echo "已追加解密说明到 release-notes.md"
 
       - name: Generate SHA256SUMS.txt
         shell: bash
