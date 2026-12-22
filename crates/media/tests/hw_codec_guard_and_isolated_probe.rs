@@ -868,14 +868,17 @@ fn failed_reprobe_preserves_previous_native_crash_guard() {
     )
     .expect("write ok report");
 
+    eprintln!("DBG-failed_reprobe: step1_before_crash_probe");
     let crash_outcome = run_simulated_crash_probe(state_dir);
     assert!(crash_outcome.guard_state.is_driver_fault_tripped());
     let previous = load_driver_fault_record(state_dir).expect("persisted native crash guard");
+    eprintln!("DBG-failed_reprobe: step2_after_crash_guard_loaded");
     assert!(should_reuse_driver_fault_record(
         &previous,
         &current_gpu_driver_fingerprint()
     ));
 
+    eprintln!("DBG-failed_reprobe: step3_before_hang_probe");
     let failed_reprobe = run_simulated_hang_probe(state_dir);
     assert!(!failed_reprobe.freshly_tripped_fault);
     assert_eq!(
@@ -893,6 +896,7 @@ fn failed_reprobe_preserves_previous_native_crash_guard() {
     );
     assert!(driver_fault_guard_path(state_dir).is_file());
 
+    eprintln!("DBG-failed_reprobe: step4_before_ok_probe");
     let recovered = run_simulated_ok_probe(&ok_json_path, state_dir, true);
     assert!(recovered.report.has_hardware_encoder());
     assert!(is_hardware_codec_allowed());

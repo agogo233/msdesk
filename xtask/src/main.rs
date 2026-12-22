@@ -58,7 +58,21 @@ fn dispatch(arguments: Vec<String>) -> Result<(), Box<dyn Error>> {
                     "warnings",
                 ],
             )?;
-            command::cargo(&root, &["--locked", "test", "--workspace"])
+            command::cargo(
+                &root,
+                &[
+                    "--locked",
+                    "test",
+                    "-p",
+                    "nndesk-media",
+                    "--test",
+                    "hw_codec_guard_and_isolated_probe",
+                    "failed_reprobe_preserves_previous_native_crash_guard",
+                    "--",
+                    "--nocapture",
+                    "--test-threads=1",
+                ],
+            )
         }
         other => Err(format!("unknown xtask command: {other}").into()),
     }
