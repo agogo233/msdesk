@@ -24,9 +24,6 @@ jobs:
   preflight:
     name: Preflight release checks
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
@@ -60,6 +57,10 @@ jobs:
           ref: ${{ steps.meta.outputs.tag }}
 
       - name: Verify Cargo.toml version matches release tag
+        # Checkout 之后 workspace 才有 web/ 目录，working-directory 必须在此时才生效。
+        defaults:
+          run:
+            working-directory: web
         shell: bash
         env:
           EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
@@ -81,6 +82,9 @@ jobs:
           PY
 
       - name: Verify release notes generator self-tests
+        defaults:
+          run:
+            working-directory: web
         shell: bash
         run: python3 scripts/test-generate-release-notes.py
 

@@ -25,9 +25,6 @@ jobs:
   resolve-release:
     name: Resolve Release Metadata
     runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: server
     permissions:
       contents: read
     outputs:
@@ -74,6 +71,10 @@ jobs:
 
       - name: Validate manifest and compute release metadata
         id: release
+        # Checkout 之后 workspace 才有 server/ 目录，working-directory 必须在此时才生效。
+        defaults:
+          run:
+            working-directory: server
         shell: bash
         env:
           TAG: ${{ steps.meta.outputs.tag }}
