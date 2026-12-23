@@ -24,7 +24,7 @@ use tracing::{info, warn};
 use crate::{
     error::ServerError,
     http::relay_announce::RelayDeviceSnapshotResponse,
-    storage::{SqliteStore, RelayMirrorEntry},
+    storage::{RelayMirrorEntry, SqliteStore},
 };
 
 /// 同步失败的限频告警窗口（5 分钟），避免主服务端长时间不可用时日志刷屏。
@@ -107,9 +107,7 @@ pub async fn sync_once(
         by_endpoint.entry(entry.endpoint_id).or_insert(mirror);
     }
     let entries: Vec<RelayMirrorEntry> = by_endpoint.into_values().collect();
-    let written = store
-        .replace_relay_mirror(entries, Utc::now())
-        .await?;
+    let written = store.replace_relay_mirror(entries, Utc::now()).await?;
     Ok(written)
 }
 

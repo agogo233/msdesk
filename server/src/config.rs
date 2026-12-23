@@ -454,7 +454,10 @@ impl ServerConfig {
             .or(file_cfg.invite_code)
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
-        let relay_auth = cli.relay_auth.or(file_cfg.relay_auth).unwrap_or(defaults.relay_auth);
+        let relay_auth = cli
+            .relay_auth
+            .or(file_cfg.relay_auth)
+            .unwrap_or(defaults.relay_auth);
         let relay_auth_token = cli
             .relay_auth_token
             .or(file_cfg.relay_auth_token)

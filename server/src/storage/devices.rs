@@ -326,10 +326,7 @@ impl SqliteStore {
                 .map_err(map_sqlite_err)?;
             let rows = stmt
                 .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)? != 0,
-                    ))
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
                 })
                 .map_err(map_sqlite_err)?;
             Ok(rows

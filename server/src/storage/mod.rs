@@ -10,8 +10,7 @@ mod migrations;
 mod relay_mirror;
 
 pub use devices::{
-    HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput, RelayMirrorEntry,
-    UserDeviceCounts,
+    HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput, RelayMirrorEntry, UserDeviceCounts,
 };
 
 use std::{

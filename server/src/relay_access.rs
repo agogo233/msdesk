@@ -26,11 +26,7 @@ use chrono::{DateTime, Utc};
 use iroh_relay::server::{Access, AccessControl, ClientRequest};
 use tracing::{debug, warn};
 
-use crate::{
-    config::RelayAuthMode,
-    security::constant_time_eq,
-    storage::SqliteStore,
-};
+use crate::{config::RelayAuthMode, security::constant_time_eq, storage::SqliteStore};
 
 /// 单个端点失败滑动窗内允许的最大失败次数。
 const FAILURE_GATE_MAX_PER_WINDOW: usize = 10;
@@ -88,10 +84,9 @@ impl FailureGate {
             .table
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .get(endpoint)
-            .is_some_and(|window| window.iter().filter(|ts| **ts >= cutoff).count()
-                > FAILURE_GATE_MAX_PER_WINDOW)
+        guard.get(endpoint).is_some_and(|window| {
+            window.iter().filter(|ts| **ts >= cutoff).count() > FAILURE_GATE_MAX_PER_WINDOW
+        })
     }
 
     /// 以限频窗口输出超限告警，避免高频重试刷屏。
@@ -167,7 +162,11 @@ impl RelayAccessControl {
     pub fn device(store: Arc<SqliteStore>, use_mirror: bool) -> Self {
         Self {
             mode: RelayAuthMode::Device,
-            local: if use_mirror { None } else { Some(Arc::clone(&store)) },
+            local: if use_mirror {
+                None
+            } else {
+                Some(Arc::clone(&store))
+            },
             mirror: if use_mirror { Some(store) } else { None },
             token: None,
             failures: Arc::new(FailureGate::new()),
@@ -193,7 +192,10 @@ impl RelayAccessControl {
     /// 判定端点是否通过设备目录准入（数据源由构造器决定），任何故障均按拒绝处理。
     async fn device_admitted(&self, endpoint: &str) -> bool {
         if let Some(store) = &self.mirror {
-            store.mirror_find_active(endpoint.to_owned()).await.is_ok_and(|active| active)
+            store
+                .mirror_find_active(endpoint.to_owned())
+                .await
+                .is_ok_and(|active| active)
         } else if let Some(store) = &self.local {
             store
                 .find_active_owner_by_endpoint_id(endpoint.to_owned())

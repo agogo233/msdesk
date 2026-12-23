@@ -99,19 +99,20 @@ impl RunningServer {
 
         // 按认证模式装配内置中继准入门禁：device 模式依实例形态选择数据源
         // （家宽实例查本地镜像表，主服务端查本地 devices 表），token 模式做常数时间密钥比较。
-        let relay_access: Option<Arc<dyn iroh_relay::server::DynAccessControl>> = match config.relay_auth {
-            RelayAuthMode::None => None,
-            RelayAuthMode::Device => Some(Arc::new(RelayAccessControl::device(
-                Arc::new(store.clone()),
-                config.relay_mirror,
-            ))),
-            RelayAuthMode::Token => Some(Arc::new(RelayAccessControl::token(
-                config
-                    .relay_auth_token
-                    .clone()
-                    .expect("token 模式配置校验已保证密钥非空"),
-            ))),
-        };
+        let relay_access: Option<Arc<dyn iroh_relay::server::DynAccessControl>> =
+            match config.relay_auth {
+                RelayAuthMode::None => None,
+                RelayAuthMode::Device => Some(Arc::new(RelayAccessControl::device(
+                    Arc::new(store.clone()),
+                    config.relay_mirror,
+                ))),
+                RelayAuthMode::Token => Some(Arc::new(RelayAccessControl::token(
+                    config
+                        .relay_auth_token
+                        .clone()
+                        .expect("token 模式配置校验已保证密钥非空"),
+                ))),
+            };
 
         let shared_qad_cert_state = Arc::new(RwLock::new(QadHealthCert::default()));
         let relay = EmbeddedRelay::start_with_shared_cert_state(
@@ -193,7 +194,10 @@ impl RunningServer {
         let mirror_sync_task = if config.relay_mirror {
             let mirror_task = spawn_mirror_sync_task(
                 store.clone(),
-                config.relay_mirror_url.clone().expect("配置校验已保证启用时非空"),
+                config
+                    .relay_mirror_url
+                    .clone()
+                    .expect("配置校验已保证启用时非空"),
                 config
                     .relay_admin_token
                     .clone()

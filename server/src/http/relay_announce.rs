@@ -8,11 +8,7 @@
 //!
 //! @author kongweiguang
 
-use std::{
-    collections::VecDeque,
-    sync::Mutex,
-    time::Duration,
-};
+use std::{collections::VecDeque, sync::Mutex, time::Duration};
 
 use axum::{
     Json,
@@ -22,11 +18,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    error::ServerError,
-    http::AppState,
-    security::constant_time_eq,
-};
+use crate::{error::ServerError, http::AppState, security::constant_time_eq};
 
 /// 管理端点全局限流窗口长度（60 秒）。
 const ADMIN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
@@ -124,15 +116,15 @@ impl AdminRateLimiter {
             .window
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cutoff =
-            now - chrono::TimeDelta::seconds(ADMIN_RATE_LIMIT_WINDOW.as_secs() as i64);
+        let cutoff = now - chrono::TimeDelta::seconds(ADMIN_RATE_LIMIT_WINDOW.as_secs() as i64);
         while guard.front().is_some_and(|ts| *ts < cutoff) {
             guard.pop_front();
         }
         if guard.len() >= ADMIN_RATE_LIMIT_MAX {
             // 最老的窗口条目离开窗口后即可再放行，据此给出精确 Retry-After。
             let oldest = guard.front().copied().unwrap_or(now);
-            let free_at = oldest + chrono::TimeDelta::seconds(ADMIN_RATE_LIMIT_WINDOW.as_secs() as i64);
+            let free_at =
+                oldest + chrono::TimeDelta::seconds(ADMIN_RATE_LIMIT_WINDOW.as_secs() as i64);
             let retry_after = free_at.signed_duration_since(now).num_seconds().max(1);
             return Err(ServerError::TooManyRequests {
                 retry_after_secs: retry_after as u64,
@@ -179,13 +171,14 @@ fn extract_admin_bearer_token(headers: &HeaderMap) -> Result<String, ServerError
     let value = headers
         .get(AUTHORIZATION)
         .and_then(|val| val.to_str().ok())
-        .and_then(|raw| raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")))
+        .and_then(|raw| {
+            raw.strip_prefix("Bearer ")
+                .or_else(|| raw.strip_prefix("bearer "))
+        })
         .map(str::trim)
         .filter(|token| !token.is_empty())
         .ok_or_else(|| {
-            ServerError::Unauthorized(
-                "Authorization 头格式必须为 Bearer <token>".to_owned(),
-            )
+            ServerError::Unauthorized("Authorization 头格式必须为 Bearer <token>".to_owned())
         })?;
     Ok(value.to_owned())
 }
@@ -197,15 +190,9 @@ fn check_admin_token(
     now: DateTime<Utc>,
 ) -> Result<(), ServerError> {
     state.admin_rate_limiter.check(now)?;
-    let configured = state
-        .config
-        .relay_admin_token
-        .as_deref()
-        .ok_or_else(|| {
-            ServerError::Forbidden(
-                "中继管理端点未启用（服务端未配置 --relay-admin-token）".to_owned(),
-            )
-        })?;
+    let configured = state.config.relay_admin_token.as_deref().ok_or_else(|| {
+        ServerError::Forbidden("中继管理端点未启用（服务端未配置 --relay-admin-token）".to_owned())
+    })?;
     let provided = extract_admin_bearer_token(headers)?;
     if constant_time_eq(provided.as_bytes(), configured.as_bytes()) {
         return Ok(());
@@ -231,10 +218,9 @@ pub async fn announce_relay(
     }
     // 严格解析 PEM 证书链：仅包含 `BEGIN CERTIFICATE` 子串的伪造文本必须在入口拒绝，
     // 否则客户端拿到无效证书做 QAD 固定校验必然失败。
-    let certs = rustls_pki_types::CertificateDer::pem_slice_iter(
-        payload.relay_quic_cert_pem.as_bytes(),
-    )
-    .collect::<Result<Vec<_>, _>>();
+    let certs =
+        rustls_pki_types::CertificateDer::pem_slice_iter(payload.relay_quic_cert_pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>();
     match certs {
         Ok(certs) if !certs.is_empty() => {}
         _ => {
@@ -245,9 +231,12 @@ pub async fn announce_relay(
         }
     }
 
-    let announcement = state
-        .relay_announcement
-        .record(relay_url, payload.relay_quic_port, payload.relay_quic_cert_pem, now);
+    let announcement = state.relay_announcement.record(
+        relay_url,
+        payload.relay_quic_port,
+        payload.relay_quic_cert_pem,
+        now,
+    );
     Ok(Json(AnnounceRelayResponse {
         status: "ok",
         updated_at: announcement.updated_at.to_rfc3339(),

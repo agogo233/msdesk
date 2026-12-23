@@ -10,7 +10,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::{
     error::ServerError,
-    storage::{devices::RelayMirrorEntry, SqliteStore, map_sqlite_err, parse_rfc3339},
+    storage::{SqliteStore, devices::RelayMirrorEntry, map_sqlite_err, parse_rfc3339},
 };
 
 impl SqliteStore {

@@ -5,8 +5,8 @@
 use std::{
     fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    time::Duration,
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use axum::http::{HeaderMap, HeaderValue};
