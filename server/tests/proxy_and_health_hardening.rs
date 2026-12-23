@@ -14,7 +14,8 @@ use nndesk_server::{
     config::ServerConfig,
     domain::{IpCidr, LoginRateLimiter, RegisterRateLimiter},
     http::{
-        AppState, QadSanWarningGate, build_router, client_ip::derive_same_origin_relay_url,
+        AdminRateLimiter, AppState, QadSanWarningGate, RelayAnnouncementRegistry,
+        build_router, client_ip::derive_same_origin_relay_url,
         relay_proxy::sanitize_relay_proxy_headers, web_static::WEB_HTML_CSP,
     },
     relay_tls::QadHealthCert,
@@ -127,6 +128,8 @@ async fn relay_proxy_strips_forged_forwarded_headers_and_sets_verified_client_ip
         qad_cert_health: Arc::new(RwLock::new(QadHealthCert::default())),
         qad_san_warning_gate: Arc::new(QadSanWarningGate::default()),
         web_dir: None,
+        relay_announcement: Arc::new(RelayAnnouncementRegistry::new()),
+        admin_rate_limiter: Arc::new(AdminRateLimiter::new()),
     };
     let listener_a = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
     let addr_a = listener_a.local_addr()?;
@@ -158,6 +161,8 @@ async fn relay_proxy_strips_forged_forwarded_headers_and_sets_verified_client_ip
         qad_cert_health: Arc::new(RwLock::new(QadHealthCert::default())),
         qad_san_warning_gate: Arc::new(QadSanWarningGate::default()),
         web_dir: None,
+        relay_announcement: Arc::new(RelayAnnouncementRegistry::new()),
+        admin_rate_limiter: Arc::new(AdminRateLimiter::new()),
     };
     let listener_b = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
     let addr_b = listener_b.local_addr()?;

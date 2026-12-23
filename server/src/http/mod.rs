@@ -6,6 +6,7 @@ pub mod auth;
 pub mod client_ip;
 pub mod cors;
 pub mod devices;
+pub mod relay_announce;
 pub mod relay_proxy;
 pub mod web_static;
 
@@ -90,6 +91,10 @@ pub struct AppState {
     pub relay_stun_ports: Option<[u16; 2]>,
     pub qad_cert_health: Arc<RwLock<QadHealthCert>>,
     pub qad_san_warning_gate: Arc<QadSanWarningGate>,
+    /// 当前外部（家宽）中继通告注册表：新鲜窗口内健康检查整组下发其材料，超时回退内置中继。
+    pub relay_announcement: Arc<relay_announce::RelayAnnouncementRegistry>,
+    /// 中继管理端点（announce / snapshot）全局限流器。
+    pub admin_rate_limiter: Arc<relay_announce::AdminRateLimiter>,
     pub web_dir: Option<Arc<PathBuf>>,
 }
 
@@ -174,6 +179,8 @@ struct HealthResponse {
     relay_quic_port: Option<u16>,
     pub relay_stun_ports: Option<[u16; 2]>,
     relay_quic_cert_pem: Option<String>,
+    /// 当前生效的内置中继访问认证模式（诊断字段；客户端忽略未知字段，向后兼容）。
+    relay_auth: &'static str,
     registration_mode: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     nat_discovery: Option<NatDiscovery>,
@@ -199,15 +206,53 @@ async fn health_handler(
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    let relay_url = resolve_health_relay_url(&state, peer_ip, &headers);
-    let qad = resolve_qad_advertisement(&state, relay_url.as_deref(), &cert_state);
-    let nat_discovery = build_nat_discovery(
-        &state,
-        relay_url.as_deref(),
-        peer_ip,
-        &headers,
-        qad.as_ref(),
-    );
+    // 外部（家宽）中继通告在新鲜度窗口内整组接管下放材料（地址、QAD 端口与 QAD 证书同源切换）；
+    // 超时时整组回退内置中继，避免地址与证书错配导致客户端 TLS 校验失败。
+    // 通告新鲜期不把主服务端 STUN 站点拼到家宽主机上（必然不可达），`nat_discovery` 仅下发通告 QAD 端点。
+    let announcement_active = state.relay_announcement.fresh(Utc::now()).is_some();
+    let (relay_url, qad) = match state.relay_announcement.fresh(Utc::now()) {
+        Some(announcement) => {
+            let host = url_host(&announcement.relay_url).unwrap_or_default();
+            if host.is_empty() {
+                return (
+                    None,
+                    None,
+                );
+            }
+            (
+                Some(announcement.relay_url.clone()),
+                Some(QadAdvertisement {
+                    bound_port: announcement.relay_quic_port,
+                    endpoint: QadEndpoint {
+                        relay_url: announcement.relay_url.clone(),
+                        host,
+                        port: announcement.relay_quic_port,
+                    },
+                    cert_pem: announcement.relay_quic_cert_pem.clone(),
+                }),
+            )
+        }
+        None => {
+            let relay_url = resolve_health_relay_url(&state, peer_ip, &headers);
+            let qad = resolve_qad_advertisement(&state, relay_url.as_deref(), &cert_state);
+            (relay_url, qad)
+        }
+    };
+    let nat_discovery = if announcement_active {
+        qad.as_ref().map(|advert| NatDiscovery {
+            version: 2,
+            stun_sites: Vec::new(),
+            qad: vec![advert.endpoint.clone()],
+        })
+    } else {
+        build_nat_discovery(
+            &state,
+            relay_url.as_deref(),
+            peer_ip,
+            &headers,
+            qad.as_ref(),
+        )
+    };
     Json(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
@@ -216,6 +261,7 @@ async fn health_handler(
         relay_quic_port: qad.as_ref().map(|advert| advert.bound_port),
         relay_stun_ports: state.relay_stun_ports,
         relay_quic_cert_pem: qad.as_ref().map(|advert| advert.cert_pem.clone()),
+        relay_auth: state.config.relay_auth.as_str(),
         registration_mode: mode.as_str(),
         nat_discovery,
     })
@@ -380,6 +426,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/devices/{endpoint_id}",
             patch(devices::patch_device).delete(devices::delete_device),
+        )
+        .route(
+            "/api/v1/relay/announce",
+            post(relay_announce::announce_relay),
+        )
+        .route(
+            "/api/v1/relay/devices-snapshot",
+            get(relay_announce::relay_devices_snapshot),
         )
         .route("/web", get(web_static::redirect_web_root))
         .route(

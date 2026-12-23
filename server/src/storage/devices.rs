@@ -284,6 +284,74 @@ impl SqliteStore {
         })
         .await
     }
+
+    /// 按 `endpoint_id` 判定是否存在“活跃所有者”：设备目录有登记且至少一个所属账号未禁用。
+    ///
+    /// 供内置中继 `device` 认证模式做准入判定（数据源为本实例 `devices` 表）；查询失败由
+    /// 调用方按 fail-closed 语义拒绝，本方法不做兜底放行。
+    pub async fn find_active_owner_by_endpoint_id(
+        &self,
+        endpoint_id: String,
+    ) -> Result<bool, ServerError> {
+        self.with_conn(move |conn| {
+            let found: bool = conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM devices d
+                        JOIN users u ON u.id = d.user_id
+                        WHERE d.endpoint_id = ?1 AND u.disabled = 0
+                     )",
+                    params![endpoint_id],
+                    |row| row.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+            Ok(found)
+        })
+        .await
+    }
+
+    /// 导出中继设备目录快照（全账号视角，按 `endpoint_id` 聚合），供家宽中继实例镜像同步。
+    ///
+    /// 同一 `endpoint_id` 若被多个账号登记，仅当“所有”所属账号都被禁用时才标记禁用
+    /// （`MIN(disabled)` 语义），避免误伤仍有活跃账号持有的端点。
+    pub async fn snapshot_relay_devices(&self) -> Result<Vec<RelayMirrorEntry>, ServerError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT d.endpoint_id, MIN(u.disabled)
+                     FROM devices d
+                     JOIN users u ON u.id = d.user_id
+                     GROUP BY d.endpoint_id",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)? != 0,
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+            Ok(rows
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_err)?
+                .into_iter()
+                .map(|(endpoint_id, disabled)| RelayMirrorEntry {
+                    endpoint_id,
+                    disabled,
+                })
+                .collect())
+        })
+        .await
+    }
+}
+
+/// 中继设备目录快照条目（`endpoint_id` 与账号禁用聚合标记），供镜像同步写入本地镜像表。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayMirrorEntry {
+    pub endpoint_id: String,
+    /// 该端点是否应被拒绝（所有所属账号均被禁用时为 `true`）。
+    pub disabled: bool,
 }
 
 /// 统计指定账号名下 `host` 与 `controller` 两类设备的数量（单条聚合查询避免多次往返）。

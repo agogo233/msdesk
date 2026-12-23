@@ -15,8 +15,8 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use iroh_relay::server::{
-    QuicConfig as IrohQuicConfig, RelayConfig as IrohRelayConfig, Server as IrohRelayServer,
-    ServerConfig as IrohRelayServerConfig,
+    DynAccessControl, QuicConfig as IrohQuicConfig, RelayConfig as IrohRelayConfig,
+    Server as IrohRelayServer, ServerConfig as IrohRelayServerConfig,
 };
 use tracing::{info, warn};
 
@@ -42,13 +42,15 @@ impl EmbeddedRelay {
     /// 根据服务端配置启动内置 `iroh-relay`（及可选 QUIC QAD）服务，或在禁用模式下仅保留外部通告地址。
     pub async fn start(config: &ServerConfig) -> Result<Self, ServerError> {
         let health_cert = Arc::new(RwLock::new(QadHealthCert::default()));
-        Self::start_with_shared_cert_state(config, health_cert).await
+        Self::start_with_shared_cert_state(config, health_cert, None).await
     }
 
-    /// 使用与 `AppState` 共享的证书状态启动内置中继，使 PEM 与 SAN 覆盖集合热轮换时原子同步至健康检查。
+    /// 使用与 `AppState` 共享的证书状态与访问控制网关启动内置中继，
+    /// 使 PEM 与 SAN 覆盖集合热轮换时原子同步至健康检查；`access` 为 `None` 时保持默认全放行。
     pub async fn start_with_shared_cert_state(
         config: &ServerConfig,
         health_cert: Arc<RwLock<QadHealthCert>>,
+        access: Option<Arc<dyn DynAccessControl>>,
     ) -> Result<Self, ServerError> {
         let normalized_public_url = config
             .public_relay_url
@@ -71,7 +73,11 @@ impl EmbeddedRelay {
             });
         }
 
-        let relay_cfg = IrohRelayConfig::new(config.relay_bind);
+        let mut relay_cfg = IrohRelayConfig::new(config.relay_bind);
+        // 注入访问控制网关：`None` 时保留 iroh 默认 `AllowAll`，行为与历史版本完全一致。
+        if let Some(access) = access {
+            relay_cfg.access = access;
+        }
         let mut server_cfg = IrohRelayServerConfig::default();
         server_cfg.relay = Some(relay_cfg);
 

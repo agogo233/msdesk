@@ -667,6 +667,12 @@ impl HostCloudSyncManager {
                         if mgr.session_generation.load(Ordering::SeqCst) != expected_gen {
                             continue;
                         }
+                        // 顺带刷新自建中继发现材料（健康检查变化 → 会话中继提示与端点热重绑跟随，
+                        // 无变化零开销）：外部（家宽）中继地址/随机端口变化时，被控端无需重登即跟随。
+                        mgr.refresh_relay_metadata_if_signed_in().await;
+                        if mgr.session_generation.load(Ordering::SeqCst) != expected_gen {
+                            continue;
+                        }
                         let _guard = mgr.sync_lock.lock().await;
                         if mgr.session_generation.load(Ordering::SeqCst) != expected_gen {
                             continue;

@@ -133,93 +133,70 @@ impl HostCloudSyncManager {
             .unwrap_or_default()
     }
 
-    /// 先刷新并恢复中继提示再注册设备，确保首次心跳上报最终绑定的端口；
-    /// `health()` 放在 `session_op_lock` 之外避免阻塞并发注销，其余 Vault 读写、内存提交与重启心跳均在锁内核对 `session_generation`（DEFECT-08 / Codex M02）。
-    pub async fn restore_saved_session(self: &Arc<Self>) {
-        let initial_gen;
-        let mut stored = {
-            let _op_guard = self.session_op_lock.lock().await;
-            initial_gen = self.session_generation.load(Ordering::SeqCst);
-            if initial_gen != 0 {
-                return;
-            }
-            let Ok(Some(raw)) = self.vault.load_secret(HOST_ACCOUNT_SESSION_VAULT_KEY).await else {
+    /// 登录态下刷新健康检查并把最新中继/QAD/STUN 发现材料写回会话，热重绑端点提示。
+    ///
+    /// 由后台 30s 心跳周期调用：外部（家宽）中继地址或随机端口变化时，健康检查下放材料
+    /// 随之变化——本方法在一个心跳周期内自动跟随，存量被控端会话无需重新登录。
+    /// 发现材料无变化时直接返回，避免无谓的 Vault 写入与端点重绑。
+    pub async fn refresh_relay_metadata_if_signed_in(self: &Arc<Self>) {
+        let (server_url, expected_gen) = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(sess) = guard.session.as_ref() else {
                 return;
             };
-            if self.session_generation.load(Ordering::SeqCst) != initial_gen {
-                return;
-            }
-            let Ok(parsed) = serde_json::from_slice::<StoredHostAccountSession>(&raw) else {
-                warn!("服务 Vault 中的云端账号会话 JSON 损坏，已忽略");
-                return;
-            };
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if self.session_generation.load(Ordering::SeqCst) != initial_gen {
-                return;
-            }
-            guard.session = Some(parsed.clone());
-            parsed
+            let gen = self.session_generation.load(Ordering::SeqCst);
+            (sess.server_url.clone(), gen)
         };
-        if let Ok((health, _)) = self.api.health(&stored.server_url).await {
-            let changed = stored.relay_url != health.relay_url
-                || stored.relay_quic_port != health.relay_quic_port
-                || stored.relay_stun_ports != health.relay_stun_ports
-                || stored.relay_quic_cert_pem != health.relay_quic_cert_pem
-                || stored.nat_discovery != health.nat_discovery;
-            if changed {
-                stored.relay_url = health.relay_url;
-                stored.relay_quic_port = health.relay_quic_port;
-                stored.relay_stun_ports = health.relay_stun_ports;
-                stored.relay_quic_cert_pem = health.relay_quic_cert_pem;
-                stored.nat_discovery = health.nat_discovery.clone();
-                let _op_guard = self.session_op_lock.lock().await;
-                if self.session_generation.load(Ordering::SeqCst) != initial_gen {
-                    return;
-                }
-                {
-                    let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    if self.session_generation.load(Ordering::SeqCst) != initial_gen {
-                        return;
-                    }
-                    guard.session = Some(stored.clone());
-                }
-                match serde_json::to_vec(&stored) {
-                    Ok(encoded) => {
-                        if let Err(err) = self
-                            .vault
-                            .store_secret(HOST_ACCOUNT_SESSION_VAULT_KEY, &encoded)
-                            .await
-                        {
-                            warn!("回写刷新后的服务中继 QAD 元信息至加密 Vault 失败：{err}");
-                        }
-                    }
-                    Err(err) => warn!("编码刷新后的服务账号会话失败：{err}"),
-                }
+        let Ok((health, _)) = self.api.health(&server_url).await else {
+            // 健康检查暂不可达：保留既有提示，等待下一轮心跳重试。
+            return;
+        };
+        let mut stored = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session
+            .clone();
+        let Some(stored) = &mut stored else {
+            return;
+        };
+        let changed = stored.relay_url != health.relay_url
+            || stored.relay_quic_port != health.relay_quic_port
+            || stored.relay_stun_ports != health.relay_stun_ports
+            || stored.relay_quic_cert_pem != health.relay_quic_cert_pem
+            || stored.nat_discovery != health.nat_discovery;
+        if !changed {
+            return;
+        }
+        if self.session_generation.load(Ordering::SeqCst) != expected_gen {
+            return;
+        }
+        stored.relay_url = health.relay_url;
+        stored.relay_quic_port = health.relay_quic_port;
+        stored.relay_stun_ports = health.relay_stun_ports;
+        stored.relay_quic_cert_pem = health.relay_quic_cert_pem;
+        stored.nat_discovery = health.nat_discovery.clone();
+        let Ok(encoded) = serde_json::to_vec(stored) else {
+            warn!("编码刷新后的服务账号会话失败，跳过本轮中继元信息写回");
+            return;
+        };
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.session_generation.load(Ordering::SeqCst) == expected_gen {
+                guard.session = Some(stored.clone());
             }
         }
-        if self.session_generation.load(Ordering::SeqCst) != initial_gen {
+        if let Err(err) = self
+            .vault
+            .store_secret(HOST_ACCOUNT_SESSION_VAULT_KEY, &encoded)
+            .await
+        {
+            warn!("回写刷新后的服务中继 QAD 元信息至加密 Vault 失败：{err}");
+        }
+        if self.session_generation.load(Ordering::SeqCst) != expected_gen {
             return;
         }
         self.apply_relay_policy_with_matching_hint(&self.endpoint.relay_policy())
             .await;
-        if self.session_generation.load(Ordering::SeqCst) != initial_gen {
-            return;
-        }
-        match self.register_and_sync_once().await {
-            Ok(count) => {
-                info!(username = %stored.username, devices = count, "系统服务已恢复云端账号登录态并完成本机上线注册")
-            }
-            Err(err) if err.contains("unauthorized") => {
-                warn!("服务已保存的云端令牌失效，自动清理：{err}");
-                let _ = self.clear_session_if_generation(initial_gen).await;
-                return;
-            }
-            Err(err) => warn!("服务启动同步云端暂不可达，已保留会话由后台 30s 心跳自动重连：{err}"),
-        }
-        let _op_guard = self.session_op_lock.lock().await;
-        if self.session_generation.load(Ordering::SeqCst) != initial_gen {
-            return;
-        }
-        self.restart_heartbeat_task().await;
     }
 }

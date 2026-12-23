@@ -8,7 +8,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::{error::ServerError, storage::map_sqlite_err};
 
 /// 当前服务端支持的最高 SQLite schema 版本号。
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 /// 原子执行数据库表结构迁移，并拒绝高于当前服务端版本的未来 schema 防止静默损坏。
 pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
@@ -103,6 +103,40 @@ pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![2_i64, applied_at],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+
+    // v2 -> v3：为中继设备目录认证按 `endpoint_id` 单列建索引，避免准入查询全表扫描。
+    if current < 3 {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_devices_endpoint_id ON devices(endpoint_id);",
+        )
+        .map_err(map_sqlite_err)?;
+
+        let applied_at = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![3_i64, applied_at],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+
+    // v3 -> v4：家宽中继设备镜像表（由镜像同步任务从主服务端快照整表替换）。
+    if current < 4 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS relay_mirror_devices (
+                endpoint_id TEXT PRIMARY KEY,
+                disabled INTEGER NOT NULL DEFAULT 0,
+                synced_at TEXT NOT NULL
+            );",
+        )
+        .map_err(map_sqlite_err)?;
+
+        let applied_at = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![4_i64, applied_at],
         )
         .map_err(map_sqlite_err)?;
     }

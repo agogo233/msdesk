@@ -30,6 +30,10 @@ pub const DEFAULT_RELAY_QUIC_PORT: u16 = 19000;
 pub const DEFAULT_STUN_PORT: u16 = 19001;
 /// 默认内置 STUN 备用 UDP 端口。
 pub const DEFAULT_STUN_ALT_PORT: u16 = 19002;
+/// 默认外部中继通告新鲜度上限（秒）：超过该时长未收到心跳即视为失联，健康检查回退内置中继。
+pub const DEFAULT_RELAY_ANNOUNCEMENT_TTL_SECS: u64 = 120;
+/// 默认家宽中继设备镜像同步间隔（秒）。
+pub const DEFAULT_RELAY_MIRROR_INTERVAL_SECS: u64 = 30;
 /// 默认数据目录（存放 SQLite 数据库文件与自动签发的 QAD 证书）。
 pub const DEFAULT_DATA_DIR: &str = "./data";
 /// 默认设备在线心跳有效期（秒）。
@@ -59,6 +63,30 @@ impl RegistrationMode {
             Self::Open => "open",
             Self::Closed => "closed",
             Self::Invite => "invite",
+        }
+    }
+}
+
+/// 内置 Iroh Relay 访问认证模式：决定握手通过后是否对客户端做二次准入校验。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayAuthMode {
+    /// 不启用访问认证（默认，行为与历史版本 100% 兼容）。
+    #[default]
+    None,
+    /// 设备目录准入：仅放行服务端设备目录中存在且所属账号未禁用的已认证端点。
+    Device,
+    /// 共享密钥准入：中继侧对客户端 Bearer Token 做常数时间比较（预留模式，需客户端适配）。
+    Token,
+}
+
+impl RelayAuthMode {
+    /// 返回面向健康检查诊断响应的规范化小写字符串。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Device => "device",
+            Self::Token => "token",
         }
     }
 }
@@ -168,6 +196,35 @@ pub struct CliArgs {
     #[arg(long, env = "NNDESK_SERVER_INVITE_CODE", hide_env_values = true)]
     pub invite_code: Option<String>,
 
+    /// 内置 Iroh Relay 访问认证模式：none / device / token（默认 none，行为与历史完全兼容）。
+    #[arg(long, env = "NNDESK_SERVER_RELAY_AUTH", value_enum)]
+    pub relay_auth: Option<RelayAuthMode>,
+
+    /// `token` 认证模式下校验的中继访问共享密钥（仅服务端内部使用，绝不对外下发）。
+    #[arg(long, env = "NNDESK_SERVER_RELAY_AUTH_TOKEN", hide_env_values = true)]
+    pub relay_auth_token: Option<String>,
+
+    /// 中继管理令牌：`/api/v1/relay/announce` 与 `/api/v1/relay/devices-snapshot` 的 Bearer 鉴权凭据，
+    /// 家宽中继实例镜像同步亦使用同一令牌访问主服务端。
+    #[arg(long, env = "NNDESK_SERVER_RELAY_ADMIN_TOKEN", hide_env_values = true)]
+    pub relay_admin_token: Option<String>,
+
+    /// 启用家宽中继设备镜像同步（本实例作为中继侧，周期性拉取主服务端设备快照）。
+    #[arg(long, env = "NNDESK_SERVER_RELAY_MIRROR", default_value_t = false)]
+    pub relay_mirror: bool,
+
+    /// 设备镜像同步源（主服务端基址，如 `https://server.example.com`）。
+    #[arg(long, env = "NNDESK_SERVER_RELAY_MIRROR_URL")]
+    pub relay_mirror_url: Option<String>,
+
+    /// 设备镜像同步间隔秒数（默认 30，最小 10）。
+    #[arg(long, env = "NNDESK_SERVER_RELAY_MIRROR_INTERVAL_SECS")]
+    pub relay_mirror_interval_secs: Option<u64>,
+
+    /// 外部中继通告新鲜度上限（秒，默认 120）：超时未收到上报则健康检查回退内置中继。
+    #[arg(long, env = "NNDESK_SERVER_RELAY_ANNOUNCEMENT_TTL_SECS")]
+    pub relay_announcement_ttl_secs: Option<u64>,
+
     /// 设备在线判定心跳超时（秒，默认 90）。
     #[arg(long, env = "NNDESK_SERVER_HEARTBEAT_TTL_SECS")]
     pub heartbeat_ttl_secs: Option<u64>,
@@ -231,6 +288,13 @@ pub struct FileConfig {
     pub relay_tls_key: Option<PathBuf>,
     pub registration_mode: Option<RegistrationMode>,
     pub invite_code: Option<String>,
+    pub relay_auth: Option<RelayAuthMode>,
+    pub relay_auth_token: Option<String>,
+    pub relay_admin_token: Option<String>,
+    pub relay_mirror: Option<bool>,
+    pub relay_mirror_url: Option<String>,
+    pub relay_mirror_interval_secs: Option<u64>,
+    pub relay_announcement_ttl_secs: Option<u64>,
     pub heartbeat_ttl_secs: Option<u64>,
     pub session_ttl_secs: Option<u64>,
     pub trusted_proxies: Option<Vec<IpCidr>>,
@@ -260,6 +324,13 @@ pub struct ServerConfig {
     pub relay_tls_key: Option<PathBuf>,
     pub registration_mode: RegistrationMode,
     pub invite_code: Option<String>,
+    pub relay_auth: RelayAuthMode,
+    pub relay_auth_token: Option<String>,
+    pub relay_admin_token: Option<String>,
+    pub relay_mirror: bool,
+    pub relay_mirror_url: Option<String>,
+    pub relay_mirror_interval: Duration,
+    pub relay_announcement_ttl: Duration,
     pub heartbeat_ttl: Duration,
     pub session_ttl: Duration,
     pub trusted_proxies: Vec<IpCidr>,
@@ -290,6 +361,13 @@ impl Default for ServerConfig {
             relay_tls_key: None,
             registration_mode: RegistrationMode::Open,
             invite_code: None,
+            relay_auth: RelayAuthMode::None,
+            relay_auth_token: None,
+            relay_admin_token: None,
+            relay_mirror: false,
+            relay_mirror_url: None,
+            relay_mirror_interval: Duration::from_secs(DEFAULT_RELAY_MIRROR_INTERVAL_SECS),
+            relay_announcement_ttl: Duration::from_secs(DEFAULT_RELAY_ANNOUNCEMENT_TTL_SECS),
             heartbeat_ttl: Duration::from_secs(DEFAULT_HEARTBEAT_TTL_SECS),
             session_ttl: Duration::from_secs(DEFAULT_SESSION_TTL_SECS),
             trusted_proxies: Vec::new(),
@@ -376,6 +454,31 @@ impl ServerConfig {
             .or(file_cfg.invite_code)
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
+        let relay_auth = cli.relay_auth.or(file_cfg.relay_auth).unwrap_or(defaults.relay_auth);
+        let relay_auth_token = cli
+            .relay_auth_token
+            .or(file_cfg.relay_auth_token)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let relay_admin_token = cli
+            .relay_admin_token
+            .or(file_cfg.relay_admin_token)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let relay_mirror = cli.relay_mirror || file_cfg.relay_mirror.unwrap_or(false);
+        let relay_mirror_url = cli
+            .relay_mirror_url
+            .or(file_cfg.relay_mirror_url)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let relay_mirror_interval_secs = cli
+            .relay_mirror_interval_secs
+            .or(file_cfg.relay_mirror_interval_secs)
+            .unwrap_or(DEFAULT_RELAY_MIRROR_INTERVAL_SECS);
+        let relay_announcement_ttl_secs = cli
+            .relay_announcement_ttl_secs
+            .or(file_cfg.relay_announcement_ttl_secs)
+            .unwrap_or(DEFAULT_RELAY_ANNOUNCEMENT_TTL_SECS);
         let heartbeat_ttl_secs = cli
             .heartbeat_ttl_secs
             .or(file_cfg.heartbeat_ttl_secs)
@@ -426,6 +529,13 @@ impl ServerConfig {
             relay_tls_key,
             registration_mode,
             invite_code,
+            relay_auth,
+            relay_auth_token,
+            relay_admin_token,
+            relay_mirror,
+            relay_mirror_url,
+            relay_mirror_interval: Duration::from_secs(relay_mirror_interval_secs),
+            relay_announcement_ttl: Duration::from_secs(relay_announcement_ttl_secs),
             heartbeat_ttl: Duration::from_secs(heartbeat_ttl_secs),
             session_ttl: Duration::from_secs(session_ttl_secs),
             trusted_proxies,
@@ -490,6 +600,42 @@ impl ServerConfig {
         {
             return Err(ServerError::Config(
                 "注册模式为 invite 时必须配置非空 --invite-code".to_owned(),
+            ));
+        }
+        if self.relay_auth == RelayAuthMode::Token && self.relay_auth_token.is_none() {
+            return Err(ServerError::Config(
+                "中继认证模式为 token 时必须配置非空 --relay-auth-token".to_owned(),
+            ));
+        }
+        if self.relay_mirror {
+            let Some(url) = self.relay_mirror_url.as_deref() else {
+                return Err(ServerError::Config(
+                    "启用 --relay-mirror 时必须配置 --relay-mirror-url（主服务端基址）".to_owned(),
+                ));
+            };
+            let parsed = Url::parse(url).map_err(|err| {
+                ServerError::Config(format!("relay-mirror-url 非法 `{url}`：{err}"))
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(ServerError::Config(format!(
+                    "relay-mirror-url 必须为 http:// 或 https:// 地址：`{url}`"
+                )));
+            }
+            if self.relay_admin_token.is_none() {
+                return Err(ServerError::Config(
+                    "启用 --relay-mirror 时必须配置 --relay-admin-token（访问主服务端快照端点的凭据）"
+                        .to_owned(),
+                ));
+            }
+            if !(10..=3600).contains(&self.relay_mirror_interval.as_secs()) {
+                return Err(ServerError::Config(
+                    "relay-mirror-interval-secs 必须在 10 到 3600 秒之间".to_owned(),
+                ));
+            }
+        }
+        if !(10..=3600).contains(&self.relay_announcement_ttl.as_secs()) {
+            return Err(ServerError::Config(
+                "relay-announcement-ttl-secs 必须在 10 到 3600 秒之间".to_owned(),
             ));
         }
         let hb_secs = self.heartbeat_ttl.as_secs();

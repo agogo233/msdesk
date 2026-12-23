@@ -211,6 +211,16 @@ impl AccountSyncManager {
                             break;
                         }
 
+                        // 顺带拉取最新健康检查并应用中继/QAD 提示（`apply_relay_policy_with_hint`
+                        // 内部按提示去重，未变化零开销）：外部（家宽）中继地址/端口变化时，
+                        // 存量会话无需重新登录即可在一个心跳周期内自动跟随。
+                        if let Ok((health, _)) = mgr.api.health(&sess.server_url).await {
+                            if mgr.session_generation.load(Ordering::SeqCst) == expected_gen {
+                                mgr.record_discovered_health(&health);
+                                mgr.apply_health_hint(&health).await;
+                            }
+                        }
+
                         let _sync_guard = mgr.sync_lock.lock().await;
                         if mgr.session_generation.load(Ordering::SeqCst) != expected_gen {
                             break;

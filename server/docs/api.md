@@ -105,6 +105,7 @@
   "relay_quic_port": 19000,
   "relay_stun_ports": [19001, 19002],
   "relay_quic_cert_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
+  "relay_auth": "none",
   "registration_mode": "open",
   "nat_discovery": {
     "version": 2,
@@ -142,6 +143,7 @@
 | `relay_quic_port` | `u16 \| null` | 内置 QUIC 地址发现（QAD）实际监听的 UDP 端口（默认 `19000`）；禁用内置中继或 `--disable-relay-quic` 时为 `null` |
 | `relay_stun_ports` | `[u16, u16] \| null` | RFC 5389 STUN 实际绑定的 `[主端口, 备用端口]`，独立于内置中继。显式关闭 STUN、或任一端口绑定失败时为 `null`。客户端应兼容旧版服务端缺少此字段。 |
 | `relay_quic_cert_pem` | `string \| null` | 内置 QUIC QAD 服务公钥证书 PEM，供客户端通过 `CaTlsConfig::embedded().with_extra_roots(...)` 执行精确证书固定校验，支持裸 IP 自建部署安全完成 UDP 打洞探测 |
+| `relay_auth` | `string` | 内置中继访问认证模式诊断字段：`"none"`（默认，任意端点可连）\| `"device"`（仅已登记且账号未禁用设备的 `endpoint_id` 可连）\| `"token"`（静态令牌，预留） |
 | `registration_mode` | `string` | `"open"` \| `"closed"` \| `"invite"` |
 | `nat_discovery` | `object`（可选，缺省不输出） | NAT 发现协议 v2 扩展；存在可用 STUN 站点或 QAD 端点时返回，旧客户端可安全忽略 |
 
@@ -156,6 +158,8 @@
 > `nat_discovery` 中 `ports` / `host` 可显式配置为外部可达地址，以适配反向代理或 NAT 端口映射；未配置时 `ports` 回退为实际绑定端口，`host` 回退为中继 URL 主机名（再退到请求同源主机名或非通配监听 IP）。旧字段 `relay_quic_port` 与 `relay_stun_ports` 始终保留实际绑定端口语义，确保旧客户端兼容。`nat_discovery` 整体缺省时不输出该键。
 
 > **防火墙提示**：云服务器安全组/防火墙**必须放行 UDP 19000**（或自定义 `--relay-quic-bind` 端口），否则客户端无法通过自建服完成 QUIC 地址发现（QAD）与跨网 P2P UDP 打洞，只能退化为纯中继转发。
+
+> **外部中继通告整组接管**：家宽中继实例经 `POST /api/v1/relay/announce`（4.11）上报新鲜通告时，`relay_url`、`relay_quic_port`、`relay_quic_cert_pem` 与 `nat_discovery.qad` **整组**切换为通告值（STUN 站点仍恒为主服务端）；通告超过 `--relay-announcement-ttl-secs`（默认 `120`）未续报则整组自动回退内置中继，避免地址与证书错配。客户端在登录心跳周期内自动跟随整组变化（地址/端口/证书任一变化即重绑提示），家宽随机端口变化后最长一个心跳周期（桌面/被控约 30s、移动端前台 60s）内恢复。
 
 双端口 STUN 默认监听 `0.0.0.0:19001` 和 `0.0.0.0:19002`，与内置中继生命周期解耦：即使配置 `--disable-embedded-relay`，只要未显式关闭 STUN 仍会独立启动并通告。防火墙和安全组需放行 **UDP 19001、19002**；如使用 NAT 转发或不同外部端口，请通过 `--public-stun-host` / `--public-stun-ports` 配置 `nat_discovery` 中的外部可达值。客户端可从同一 UDP 套接字向服务端同一 IP 的两个端口发送 Binding 请求，比较观察到的映射端口差值。两次观测本身不足以确认 NAT 类型或预测下次分配。
 
@@ -400,6 +404,51 @@
   "status": "ok"
 }
 ```
+
+### 4.11 外部（家宽）中继通告与设备快照（管理令牌鉴权）
+
+供家宽 NAT 打洞中继实例使用（见 `scripts/natter/README.md`）。两端点均须在服务端配置
+`--relay-admin-token` 后才启用，未配置时返回 `403`；令牌经 `Authorization: Bearer <token>` 传递，
+服务端常量时间比对，错误返回 `401`。管理端点另有全局限流（`120` 次/60s，超限 `429` 并带精确 `Retry-After`）。
+
+#### `POST /api/v1/relay/announce`
+
+上报或覆盖当前外部中继通告并刷新新鲜度心跳（单值登记，最新覆盖）。建议家宽侧在新地址映射就绪时立即上报、并以 60s 心跳续报。
+
+**请求**：
+
+```json
+{
+  "relay_url": "http://home.example.com:34567",
+  "relay_quic_port": 23456,
+  "relay_quic_cert_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n"
+}
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `relay_url` | `string` | 家宽中继客户端地址（须为合法中继 URL；Phase 1 明文 `http`，配置真实 TLS 后为 `https`） |
+| `relay_quic_port` | `u16` | 家宽实例 QAD UDP 随机外端口（不能为 `0`） |
+| `relay_quic_cert_pem` | `string` | 家宽实例当前 QAD 证书链 PEM（须包含 `CERTIFICATE` 块） |
+
+**响应（`200 OK`）**：`{ "status": "ok", "updated_at": "<RFC3339 时间>" }`。
+
+#### `GET /api/v1/relay/devices-snapshot`
+
+下发全量设备目录快照，供家宽实例以 `--relay-mirror` 模式周期拉取并整表替换本地镜像
+（准入判定数据源；拉取失败保留旧镜像继续服务）。
+
+**响应（`200 OK`）**：
+
+```json
+{
+  "devices": [
+    { "endpoint_id": "<endpoint hex>", "disabled": false }
+  ]
+}
+```
+
+`disabled` 为该端点全部登记记录的账号禁用聚合标记：仅当**所有**所属账号均被禁用时才为 `true`（`MIN(disabled)` 语义），避免误伤仍持有活跃账号的共享端点。
 
 ## 5. 零安装 Web 托管、同源 `/relay` 路由与反代/CORS 配置
 

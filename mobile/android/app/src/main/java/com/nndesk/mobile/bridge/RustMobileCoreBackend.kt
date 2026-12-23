@@ -84,6 +84,7 @@ class RustMobileCoreBackend(
         )
         reloadSnapshotFromCore(autoSelectFirstOnline = true)
         if (runtime.accountSnapshot().signedIn) {
+            accountCoordinator.startPeriodicSync()
             refreshDevices()
         }
     }
@@ -313,7 +314,10 @@ class RustMobileCoreBackend(
             initialLaunchApp = params.initialLaunchApp,
             clipboardBridge = clipboardBridge,
             onForegroundStateChanged = onSessionActiveChanged,
-            onConnectionFailure = { deviceCredentials.rejected(savedCard?.deviceId, savedCard?.endpointId.orEmpty(), params.pinOrPassword, it) },
+            onConnectionFailure = {
+                accountCoordinator.triggerSilentSyncOnFailure()
+                deviceCredentials.rejected(savedCard?.deviceId, savedCard?.endpointId.orEmpty(), params.pinOrPassword, it)
+            },
             onSessionClosed = { closedCtrl ->
                 if (activeSession === closedCtrl) {
                     ownershipJob?.cancel()
@@ -350,7 +354,10 @@ class RustMobileCoreBackend(
             runtime = runtime,
             target = createMobileToolTarget(endpointOrTicket, pinOrPassword, activeSession, knownDevices(), deviceId, cachedAuthKind(deviceId, endpointOrTicket)),
             peerName = peerName,
-            onConnectionFailure = { deviceCredentials.rejected(deviceId, endpointOrTicket, pinOrPassword, it) },
+            onConnectionFailure = {
+                accountCoordinator.triggerSilentSyncOnFailure()
+                deviceCredentials.rejected(deviceId, endpointOrTicket, pinOrPassword, it)
+            },
             clipboardBridge = clipboardBridge,
         )
 
@@ -364,7 +371,10 @@ class RustMobileCoreBackend(
             runtime = runtime,
             target = createMobileToolTarget(endpointOrTicket, pinOrPassword, activeSession, knownDevices(), deviceId, cachedAuthKind(deviceId, endpointOrTicket)),
             peerName = peerName,
-            onConnectionFailure = { deviceCredentials.rejected(deviceId, endpointOrTicket, pinOrPassword, it) },
+            onConnectionFailure = {
+                accountCoordinator.triggerSilentSyncOnFailure()
+                deviceCredentials.rejected(deviceId, endpointOrTicket, pinOrPassword, it)
+            },
             safUriBridge = safUriBridge,
         )
 
@@ -379,7 +389,10 @@ class RustMobileCoreBackend(
             runtime = runtime,
             target = createMobileToolTarget(endpointOrTicket, pinOrPassword, activeSession, knownDevices(), deviceId, cachedAuthKind(deviceId, endpointOrTicket)),
             peerName = peerName,
-            onConnectionFailure = { deviceCredentials.rejected(deviceId, endpointOrTicket, pinOrPassword, it) },
+            onConnectionFailure = {
+                accountCoordinator.triggerSilentSyncOnFailure()
+                deviceCredentials.rejected(deviceId, endpointOrTicket, pinOrPassword, it)
+            },
             clipboardBridge = clipboardBridge,
         )
 

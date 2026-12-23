@@ -5,10 +5,14 @@ import com.nndesk.mobile.bridge.RustCoreMappers.readableError
 import com.nndesk.mobile.bridge.RustCoreMappers.toUiAccount
 import com.nndesk.mobile.core.MobileCoreRuntime
 import com.nndesk.mobile.core.MobileException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -27,6 +31,89 @@ internal class RustAccountCoordinator(
     private val accountOpGeneration = AtomicLong(0L)
     @Volatile
     private var serverDraftUrl: String = ""
+
+    /** 已登录态下的 60s 周期静默同步任务（外部中继地址变化时自动跟随）。 */
+    @Volatile
+    private var periodicSyncJob: Job? = null
+
+    /** 连接失败触发的静默同步冷却基线（60s 内至多触发一次，避免失败风暴）。 */
+    @Volatile
+    private var lastFailureSyncAtMs: Long = 0L
+
+    companion object {
+        /** 周期静默同步间隔（毫秒）。 */
+        private const val PERIODIC_SYNC_INTERVAL_MS = 60_000L
+    }
+
+    /** 连接失败触发的静默同步冷却基线（60s 冷却去重，原子 CAS 防并发双触发）。 */
+    private val lastFailureSyncAtMs = AtomicLong(0L)
+
+    /** 静默同步在途标志：防止周期任务与失败触发并发重叠执行。 */
+    private val silentSyncInFlight = AtomicBoolean(false)
+
+    /**
+     * 执行一次静默设备同步（不置 `syncing`、不弹横幅），同一时刻至多一个在途。
+     *
+     * 周期任务与连接失败触发共用本入口：准入检查（已登录、无在途）通过后才执行，
+     * 避免与手动同步及彼此重叠。
+     */
+    private fun silentSyncNow() {
+        if (silentSyncInFlight.getAndSet(true)) return
+        scope.launch {
+            try {
+                if (state.value.account.loggedIn) {
+                    runCatching { runtime.syncAccountDevices() }.onSuccess {
+                        reloadSnapshot(false)
+                    }
+                }
+            } finally {
+                silentSyncInFlight.set(false)
+            }
+        }
+    }
+
+    /** 登录成功后启动 60s 周期静默同步；幂等（已在运行时直接返回）。 */
+    internal fun startPeriodicSync() {
+        if (periodicSyncJob?.isActive == true) return
+        periodicSyncJob = scope.launch {
+            while (isActive) {
+                delay(PERIODIC_SYNC_INTERVAL_MS)
+                val account = state.value.account
+                if (account.loggedIn && !account.syncing) {
+                    silentSyncNow()
+                }
+            }
+        }
+    }
+
+    /** 登出或切换账号时停止周期静默同步。 */
+    internal fun stopPeriodicSync() {
+        periodicSyncJob?.cancel()
+        periodicSyncJob = null
+    }
+
+    /**
+     * 连接失败时立即触发一次静默同步刷新中继元数据（60s 冷却去重）。
+     *
+     * 外部中继随机端口变化后旧 hint 失效会直接表现为连接失败，本次同步在
+     * health 恢复后最快补齐新地址；失败本身不弹横幅、不改变 UI 状态。
+     * 冷却时间戳在准入检查通过后才记录，避免忙时触发被白白消耗冷却窗口。
+     */
+    internal fun triggerSilentSyncOnFailure() {
+        val now = System.currentTimeMillis()
+        if (now - lastFailureSyncAtMs.get() < PERIODIC_SYNC_INTERVAL_MS) return
+        val account = state.value.account
+        if (!account.loggedIn || account.syncing) return
+        // CAS 去重：并发失败回调只有第一个把冷却基线推进到当前时间的会真正触发同步。
+        if (!lastFailureSyncAtMs.compareAndSet(
+                lastFailureSyncAtMs.get(),
+                now,
+            )
+        ) {
+            return
+        }
+        silentSyncNow()
+    }
 
     /** 草稿 URL 一变化就使旧探测/认证失效，并原子清除旧 URL 的策略与错误。 */
     fun onServerUrlDraftChanged(serverUrl: String) {
@@ -194,6 +281,7 @@ internal class RustAccountCoordinator(
             }
             if (applied) {
                 result.onSuccess {
+                    startPeriodicSync()
                     reloadSnapshot(true)
                     emitBanner("登录成功，已同步 ${it.syncedHostCount} 台受控电脑", false)
                 }
@@ -328,6 +416,7 @@ internal class RustAccountCoordinator(
             }
             if (applied) {
                 result.onSuccess {
+                    startPeriodicSync()
                     reloadSnapshot(true)
                     emitBanner("注册并登录成功", false)
                 }
@@ -356,6 +445,7 @@ internal class RustAccountCoordinator(
         scope.launch {
             runCatching { runtime.logoutAccount() }
                 .onSuccess {
+                    stopPeriodicSync()
                     reloadSnapshot(true)
                     emitBanner("已退出登录并从服务端解绑本机免密信任", false)
                 }

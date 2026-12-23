@@ -8,6 +8,8 @@ pub mod error;
 pub mod healthcheck;
 pub mod http;
 pub mod relay;
+pub mod relay_access;
+pub mod relay_mirror_sync;
 pub mod relay_tls;
 pub mod security;
 pub mod storage;
@@ -25,11 +27,17 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 use tracing::{info, warn};
 
 use crate::{
-    config::ServerConfig,
+    config::{RelayAuthMode, ServerConfig},
     domain::{LoginRateLimiter, RegisterRateLimiter},
     error::ServerError,
-    http::{AppState, QadSanWarningGate, build_router, web_static::resolve_effective_web_dir},
+    http::{
+        AppState, QadSanWarningGate, build_router,
+        relay_announce::{AdminRateLimiter, RelayAnnouncementRegistry},
+        web_static::resolve_effective_web_dir,
+    },
     relay::EmbeddedRelay,
+    relay_access::RelayAccessControl,
+    relay_mirror_sync::spawn_mirror_sync_task,
     relay_tls::{QadCertRotator, QadHealthCert},
     security::{PasswordHashParams, build_dummy_password_hash},
     storage::SqliteStore,
@@ -57,6 +65,10 @@ pub struct RunningServer {
     http_task: JoinHandle<Result<(), ServerError>>,
     maintenance_shutdown_tx: Option<oneshot::Sender<()>>,
     maintenance_task: JoinHandle<()>,
+    /// 家宽中继设备镜像同步任务关停信令（仅 `--relay-mirror` 启用时存在）。
+    mirror_shutdown_tx: Option<oneshot::Sender<()>>,
+    /// 家宽中继设备镜像同步任务句柄，停机时先信令后超时中止。
+    mirror_sync_task: Option<JoinHandle<()>>,
 }
 
 impl RunningServer {
@@ -85,10 +97,27 @@ impl RunningServer {
             );
         }
 
+        // 按认证模式装配内置中继准入门禁：device 模式依实例形态选择数据源
+        // （家宽实例查本地镜像表，主服务端查本地 devices 表），token 模式做常数时间密钥比较。
+        let relay_access: Option<Arc<dyn iroh_relay::server::DynAccessControl>> = match config.relay_auth {
+            RelayAuthMode::None => None,
+            RelayAuthMode::Device => Some(Arc::new(RelayAccessControl::device(
+                Arc::new(store.clone()),
+                config.relay_mirror,
+            ))),
+            RelayAuthMode::Token => Some(Arc::new(RelayAccessControl::token(
+                config
+                    .relay_auth_token
+                    .clone()
+                    .expect("token 模式配置校验已保证密钥非空"),
+            ))),
+        };
+
         let shared_qad_cert_state = Arc::new(RwLock::new(QadHealthCert::default()));
         let relay = EmbeddedRelay::start_with_shared_cert_state(
             &config,
             Arc::clone(&shared_qad_cert_state),
+            relay_access,
         )
         .await?;
         let relay_addr = relay.bound_addr();
@@ -136,6 +165,10 @@ impl RunningServer {
             relay_stun_ports: stun.ports(),
             qad_cert_health: shared_qad_cert_state,
             qad_san_warning_gate: Arc::new(QadSanWarningGate::default()),
+            relay_announcement: Arc::new(RelayAnnouncementRegistry::new(
+                config.relay_announcement_ttl,
+            )),
+            admin_rate_limiter: Arc::new(AdminRateLimiter::new()),
             web_dir: effective_web_dir.clone().map(Arc::new),
         });
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -153,7 +186,30 @@ impl RunningServer {
 
         let (maint_shutdown_tx, maint_shutdown_rx) = oneshot::channel::<()>();
         let maintenance_task =
-            spawn_maintenance_task(store, relay.qad_cert_rotator(), maint_shutdown_rx);
+            spawn_maintenance_task(store.clone(), relay.qad_cert_rotator(), maint_shutdown_rx);
+
+        // 家宽中继实例启用镜像同步时，启动周期拉取任务（启动即同步 + 周期轮询，失败保留旧镜像）。
+        let (mirror_shutdown_tx, mirror_shutdown_rx) = oneshot::channel::<()>();
+        let mirror_sync_task = if config.relay_mirror {
+            let mirror_task = spawn_mirror_sync_task(
+                store.clone(),
+                config.relay_mirror_url.clone().expect("配置校验已保证启用时非空"),
+                config
+                    .relay_admin_token
+                    .clone()
+                    .expect("配置校验已保证启用时非空"),
+                config.relay_mirror_interval,
+                mirror_shutdown_rx,
+            );
+            info!(
+                relay_mirror_url = ?config.relay_mirror_url,
+                relay_mirror_interval_secs = config.relay_mirror_interval.as_secs(),
+                "家宽中继设备镜像同步任务已启动（启动即同步 + 周期轮询）"
+            );
+            Some(mirror_task)
+        } else {
+            None
+        };
 
         info!(
             http_bind = %http_addr,
@@ -169,6 +225,13 @@ impl RunningServer {
             "nndesk-server 已就绪"
         );
 
+        let mirror_shutdown_tx = if config.relay_mirror {
+            Some(mirror_shutdown_tx)
+        } else {
+            drop(mirror_shutdown_tx);
+            None
+        };
+
         Ok(Self {
             http_addr,
             relay_addr,
@@ -182,6 +245,8 @@ impl RunningServer {
             http_task,
             maintenance_shutdown_tx: Some(maint_shutdown_tx),
             maintenance_task,
+            mirror_shutdown_tx,
+            mirror_sync_task,
         })
     }
 
@@ -248,6 +313,21 @@ impl RunningServer {
         {
             maint_abort.abort();
             warn!("后台运维巡检任务关闭超时，已强制中止");
+        }
+
+        // 先信令停止家宽设备镜像同步任务（仅中继侧实例启用），超时后强制中止，避免残留周期拉取。
+        if let Some(tx) = self.mirror_shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(mirror_task) = self.mirror_sync_task.take() {
+            let abort_handle = mirror_task.abort_handle();
+            if tokio::time::timeout(MAINTENANCE_SHUTDOWN_TIMEOUT, mirror_task)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+                warn!("家宽设备镜像同步任务关闭超时，已强制中止");
+            }
         }
 
         if let Some(tx) = self.http_shutdown_tx.take() {

@@ -186,6 +186,16 @@ session_ttl_secs = 2592000
 # web_dir = "./nndesk-web"
 # trusted_proxies = ["127.0.0.1/32", "::1/128"]
 # cors_allow_origins = ["https://web.example.com"]
+# Optional: relay access authentication (none | device | token; default none)
+# relay_auth = "device"
+# relay_auth_token = ""        # required when relay_auth = "token"
+# Optional: admin token enabling the home-relay announcement/snapshot endpoints (generate with `openssl rand -hex 16`)
+# relay_admin_token = ""
+# relay_announcement_ttl_secs = 120
+# Home-relay instance only: mirror the main server's device directory instead of a local account DB
+# relay_mirror = true
+# relay_mirror_url = "https://nndesk.example.com"
+# relay_mirror_interval_secs = 30
 ```
 
 <details>
@@ -209,6 +219,13 @@ session_ttl_secs = 2592000
 - `NNDESK_SERVER_DISABLE_RELAY_QUIC`
 - `NNDESK_SERVER_RELAY_TLS_CERT`
 - `NNDESK_SERVER_RELAY_TLS_KEY`
+- `NNDESK_SERVER_RELAY_AUTH`
+- `NNDESK_SERVER_RELAY_AUTH_TOKEN`
+- `NNDESK_SERVER_RELAY_ADMIN_TOKEN`
+- `NNDESK_SERVER_RELAY_MIRROR`
+- `NNDESK_SERVER_RELAY_MIRROR_URL`
+- `NNDESK_SERVER_RELAY_MIRROR_INTERVAL_SECS`
+- `NNDESK_SERVER_RELAY_ANNOUNCEMENT_TTL_SECS`
 - `NNDESK_SERVER_REGISTRATION_MODE`
 - `NNDESK_SERVER_INVITE_CODE`
 - `NNDESK_SERVER_HEARTBEAT_TTL_SECS`
@@ -239,7 +256,13 @@ A self-hosted `nndesk-server` provides **both** services in one instance: **mult
 > A fresh Docker deployment starts in `closed` mode with no accounts, so set `REGISTRATION_MODE=invite` with a generated `INVITE_CODE` (recommended) or temporarily `open` before the first start. Use `docker compose up -d --wait` after editing `.env` to apply the change.
 
 > [!WARNING]
-> **Security Boundary**: `registration_mode` and `invite_code` only control **account registration**. They do **not** restrict access to the Iroh Relay forwarding service (`/relay`): anyone who knows the relay URL can forward traffic through the relay (the server only sees end-to-end encrypted payloads but still carries the bandwidth). If you need to limit relay usage, place the server behind firewall rules, a VPN, or a network allowlist; do not treat the invite code as relay access control.
+> **Security Boundary**: `registration_mode` and `invite_code` only control **account registration**. They do **not** restrict access to the Iroh Relay forwarding service (`/relay`). To restrict relay usage, additionally set **relay access authentication** (below) and/or place the server behind firewall rules, a VPN, or a network allowlist; do not treat the invite code as relay access control.
+
+### Relay Access Authentication and Home Relays
+
+- `RELAY_AUTH` (`NNDESK_SERVER_RELAY_AUTH` / TOML `relay_auth` / `--relay-auth`): `none` (default, any endpoint may connect), `device` (only endpoints registered in the device directory whose account is not disabled may connect; unknown endpoints are denied **fail-closed**, with per-endpoint failure rate limiting), or `token` (static bearer token via `RELAY_AUTH_TOKEN`; reserved for clients that support `with_auth_token`). The effective mode is advertised as `relay_auth` in `/api/v1/health` (diagnostic field; older clients ignore it).
+- `RELAY_ADMIN_TOKEN` (`NNDESK_SERVER_RELAY_ADMIN_TOKEN` / `--relay-admin-token`): enables the management endpoints `POST /api/v1/relay/announce` and `GET /api/v1/relay/devices-snapshot` (Bearer token, constant-time comparison, global rate limit 120/minute). Generate with `openssl rand -hex 16` and keep it secret; the same token is shared by the main server, the home-relay instance, and the Natter announcer.
+- **Home relay (NAT hole-punching)**: a second server instance behind a home NAT runs `--relay-auth device --relay-mirror --relay-mirror-url <main-server> --relay-admin-token <token>`; it polls the main server's device snapshot every `RELAY_MIRROR_INTERVAL_SECS` (default `30`) into a local mirror table. The bundled Natter sidecar (`scripts/natter/`) maps random outer TCP/UDP ports via nftables and announces the whole group (relay URL + QAD port + QAD certificate) to the main server. While the announcement is fresh (default TTL `120`s, `--relay-announcement-ttl-secs`), `/api/v1/health` advertises the home relay as a group; on expiry it **falls back as a group** to the embedded relay. Clients refresh health on their heartbeat cycle and follow address/port/certificate changes within one cycle. See `scripts/natter/README.md` for the full deployment guide.
 
 ## Optional: Mount nnDesk Web
 
