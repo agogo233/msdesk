@@ -116,7 +116,7 @@ pub fn spawn_mirror_sync_task(
     store: SqliteStore,
     base_url: String,
     admin_token: String,
-    interval: Duration,
+    period: Duration,
     shutdown_rx: oneshot::Receiver<()>,
 ) -> JoinHandle<()> {
     let gate = SyncWarningGate::default();
@@ -138,7 +138,7 @@ pub fn spawn_mirror_sync_task(
             }
         }
 
-        let mut ticks = interval(interval);
+        let mut ticks = interval(period);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // 跳过首次立即可用的 tick（首轮已同步）。
         ticks.tick().await;

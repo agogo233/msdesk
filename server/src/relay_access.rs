@@ -96,7 +96,7 @@ impl FailureGate {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Instant::now();
-        if last.is_some_and(|ts| now.duration_since(*ts) < FAILURE_GATE_WARN_INTERVAL) {
+        if last.is_some_and(|ts| now.duration_since(ts) < FAILURE_GATE_WARN_INTERVAL) {
             return;
         }
         *last = Some(now);

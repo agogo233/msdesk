@@ -44,6 +44,7 @@ impl SqliteStore {
                     ])
                     .map_err(map_sqlite_err)?;
             }
+            drop(insert);
             let written = entries.len() as u64;
             tx.commit().map_err(map_sqlite_err)?;
             Ok(written)
@@ -78,12 +79,10 @@ impl SqliteStore {
                     [],
                     |row| row.get(0),
                 )
-                .optional()
-                .map_err(map_sqlite_err)?
-                .unwrap_or_default();
-            if raw.is_empty() {
+                .map_err(map_sqlite_err)?;
+            let Some(raw) = raw.filter(|value| !value.is_empty()) else {
                 return Ok(None);
-            }
+            };
             Ok(Some(parse_rfc3339(&raw)?))
         })
         .await

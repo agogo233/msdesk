@@ -16,6 +16,7 @@ use axum::{
     http::{HeaderMap, header::AUTHORIZATION},
 };
 use chrono::{DateTime, Utc};
+use rustls_pki_types::pem::PemObject;
 use serde::{Deserialize, Serialize};
 
 use crate::{error::ServerError, http::AppState, security::constant_time_eq};
