@@ -121,9 +121,9 @@ jobs:
                   tcp_ports.update(values)
               elif protocol == "udp":
                   udp_ports.update(values)
-          assert "21116" not in tcp_ports, f"21116/tcp must not be published: {ports}"
-          assert "3340" not in tcp_ports, f"3340/tcp must not be published: {ports}"
-          for required in ("7842", "3478", "3479"):
+          assert "18080" not in tcp_ports, f"18080/tcp must not be published: {ports}"
+          assert "18443" not in tcp_ports, f"18443/tcp must not be published: {ports}"
+          for required in ("19000", "19001", "19002"):
               assert required in udp_ports, f"missing UDP mapping for {required}: {ports}"
           assert "proxy" in config.get("networks", {}), "merged compose must define proxy network"
           PY
@@ -194,7 +194,7 @@ jobs:
           docker volume create "$VOLUME" >/dev/null
           docker run -d --name "$CONTAINER" \
             -v "${VOLUME}:/data" \
-            -p 127.0.0.1::21116 \
+            -p 127.0.0.1::18080 \
             -e NNDESK_SERVER_REGISTRATION_MODE=open \
             "$IMAGE" >/dev/null
 
@@ -231,7 +231,7 @@ jobs:
             exit 1
           fi
 
-          host_port="$(docker port "$CONTAINER" 21116/tcp | head -n1 | sed 's/.*://')"
+          host_port="$(docker port "$CONTAINER" 18080/tcp | head -n1 | sed 's/.*://')"
           base="http://127.0.0.1:${host_port}"
 
           curl -fsS "${base}/api/v1/health" > "${WORKDIR}/health.json"
@@ -295,10 +295,10 @@ jobs:
           docker rm "$CONTAINER" >/dev/null
           docker run -d --name "$CONTAINER" \
             -v "${VOLUME}:/data" \
-            -p 127.0.0.1::21116 \
+            -p 127.0.0.1::18080 \
             -e NNDESK_SERVER_REGISTRATION_MODE=closed \
             "$IMAGE" >/dev/null
-          host_port="$(docker port "$CONTAINER" 21116/tcp | head -n1 | sed 's/.*://')"
+          host_port="$(docker port "$CONTAINER" 18080/tcp | head -n1 | sed 's/.*://')"
           base="http://127.0.0.1:${host_port}"
           ready=0
           for _ in $(seq 1 60); do

@@ -268,7 +268,7 @@ jobs:
             exit 1
           fi
 
-          docker run -d --name "$container" -p 127.0.0.1::21116 "$image" >/dev/null
+          docker run -d --name "$container" -p 127.0.0.1::18080 "$image" >/dev/null
           health=""
           for _ in $(seq 1 60); do
             health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}missing{{end}}' "$container")"
@@ -288,7 +288,7 @@ jobs:
             exit 1
           fi
 
-          host_port="$(docker port "$container" 21116/tcp | head -n1 | sed 's/.*://')"
+          host_port="$(docker port "$container" 18080/tcp | head -n1 | sed 's/.*://')"
           health_json="$(curl -fsS "http://127.0.0.1:${host_port}/api/v1/health")"
           python3 - "$health_json" <<'PY'
           import json, sys

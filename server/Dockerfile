@@ -52,7 +52,7 @@ COPY --from=builder --chmod=0755 /out/nndesk-server /usr/local/bin/nndesk-server
 WORKDIR /app
 ENV NNDESK_SERVER_DATA_DIR=/data
 
-EXPOSE 21116/tcp 3340/tcp 7842/udp 3478/udp 3479/udp
+EXPOSE 18080/tcp 18443/tcp 19000/udp 19001/udp 19002/udp
 
 VOLUME ["/data"]
 STOPSIGNAL SIGTERM

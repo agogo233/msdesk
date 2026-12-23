@@ -260,7 +260,7 @@ async fn wildcard_bind_degrades_qad_for_undercovered_host_but_keeps_loopback()
     let client = http_client();
 
     // 非回环 Host 推导出的 QAD 主机不在自签 SAN 中：绝不返回必然校验失败的通告。
-    for host in ["192.168.1.100:21116", "nndesk.lan:21116"] {
+    for host in ["192.168.1.100:18080", "nndesk.lan:18080"] {
         let health: Value = client
             .get(format!("{}/api/v1/health", server.http_base_url()))
             .header("host", host)
@@ -341,7 +341,7 @@ async fn explicit_public_relay_anchor_restores_full_qad_advertisement()
         .port();
     let health_url: Value = client
         .get(format!("{}/api/v1/health", server_url.http_base_url()))
-        .header("host", "192.168.1.100:21116")
+        .header("host", "192.168.1.100:18080")
         .send()
         .await?
         .error_for_status()?
@@ -375,19 +375,19 @@ async fn explicit_public_relay_anchor_restores_full_qad_advertisement()
         .port();
     let health_qad: Value = client
         .get(format!("{}/api/v1/health", server_qad.http_base_url()))
-        .header("host", "192.168.1.100:21116")
+        .header("host", "192.168.1.100:18080")
         .send()
         .await?
         .error_for_status()?
         .json()
         .await?;
-    assert_eq!(health_qad["relay_url"], "http://192.168.1.100:21116/relay");
+    assert_eq!(health_qad["relay_url"], "http://192.168.1.100:18080/relay");
     assert_eq!(health_qad["relay_quic_port"], u64::from(qad_port));
     assert!(health_qad["relay_quic_cert_pem"].is_string());
     assert_eq!(
         health_qad["nat_discovery"]["qad"],
         json!([{
-            "relay_url": "http://192.168.1.100:21116/relay",
+            "relay_url": "http://192.168.1.100:18080/relay",
             "host": "qad.public.example",
             "port": qad_port
         }])

@@ -62,7 +62,7 @@ async fn relay_proxy_strips_forged_forwarded_headers_and_sets_verified_client_ip
         "x-iroh-relay-client-auth-v1",
         HeaderValue::from_static("tok"),
     );
-    let upstream_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 3340));
+    let upstream_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 18443));
     let sanitized = sanitize_relay_proxy_headers(&incoming, upstream_addr, "203.0.113.88", true);
     assert_eq!(
         sanitized
@@ -321,7 +321,7 @@ async fn health_derives_same_origin_relay_url_safely_when_public_url_unset()
     // 1) 纯函数验证可信 vs 不可信请求头推导。
     let trusted: Vec<IpCidr> = vec!["127.0.0.1/32".parse()?];
     let mut headers = HeaderMap::new();
-    headers.insert("host", HeaderValue::from_static("internal.local:21116"));
+    headers.insert("host", HeaderValue::from_static("internal.local:18080"));
     headers.insert(
         "x-forwarded-host",
         HeaderValue::from_static("desk.example.com"),
@@ -334,7 +334,7 @@ async fn health_derives_same_origin_relay_url_safely_when_public_url_unset()
     );
     assert_eq!(
         derive_same_origin_relay_url(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &headers, &[]),
-        Some("http://internal.local:21116/relay".to_owned()),
+        Some("http://internal.local:18080/relay".to_owned()),
         "非可信代理连接不得采信伪造的 X-Forwarded-Host / X-Forwarded-Proto"
     );
 
@@ -368,12 +368,12 @@ async fn health_derives_same_origin_relay_url_safely_when_public_url_unset()
 
     let h_lan: Value = client
         .get(format!("{}/api/v1/health", srv_a.http_base_url()))
-        .header("host", "192.168.1.50:21116")
+        .header("host", "192.168.1.50:18080")
         .send()
         .await?
         .json()
         .await?;
-    assert_eq!(h_lan["relay_url"], "http://192.168.1.50:21116/relay");
+    assert_eq!(h_lan["relay_url"], "http://192.168.1.50:18080/relay");
     srv_a.shutdown().await?;
 
     // 3) 未配置 trusted_proxies 时，伪造 X-Forwarded-Proto/Host 必须被忽略。
@@ -394,14 +394,14 @@ async fn health_derives_same_origin_relay_url_safely_when_public_url_unset()
     .await?;
     let h_spoof: Value = client
         .get(format!("{}/api/v1/health", srv_b.http_base_url()))
-        .header("host", "192.168.1.50:21116")
+        .header("host", "192.168.1.50:18080")
         .header("x-forwarded-host", "evil.example")
         .header("x-forwarded-proto", "https")
         .send()
         .await?
         .json()
         .await?;
-    assert_eq!(h_spoof["relay_url"], "http://192.168.1.50:21116/relay");
+    assert_eq!(h_spoof["relay_url"], "http://192.168.1.50:18080/relay");
     srv_b.shutdown().await?;
 
     // 4) 显式配置了 --public-relay-url 时必须始终原样返回配置值。
@@ -457,7 +457,7 @@ async fn health_derives_same_origin_relay_url_safely_when_public_url_unset()
     upgrade_headers.insert("content-length", HeaderValue::from_static("128"));
     let cleaned_upgrade = sanitize_relay_proxy_headers(
         &upgrade_headers,
-        SocketAddr::from(([127, 0, 0, 1], 3340)),
+        SocketAddr::from(([127, 0, 0, 1], 18443)),
         "203.0.113.10",
         true,
     );

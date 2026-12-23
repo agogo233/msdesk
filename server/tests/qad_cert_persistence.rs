@@ -31,7 +31,7 @@ fn qad_config(data_dir: &Path) -> ServerConfig {
         data_dir: data_dir.to_path_buf(),
         relay_bind: loopback,
         relay_quic_bind: loopback,
-        public_relay_url: Some("http://127.0.0.1:3340".to_owned()),
+        public_relay_url: Some("http://127.0.0.1:18443".to_owned()),
         disable_embedded_relay: false,
         disable_relay_quic: false,
         ..ServerConfig::default()

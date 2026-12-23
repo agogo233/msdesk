@@ -1,7 +1,7 @@
 //! 内置真实 `iroh-relay 1.5` 中继与 QUIC 地址发现（QAD）服务封装。
 //!
 //! - HTTP/WebSocket `/relay` 与客户端 `iroh 1.5.0` 协议完全兼容，端到端加密透传；
-//! - 默认同时启用 UDP QUIC 地址发现（QAD，默认 `0.0.0.0:7842`），并支持自签证书有效期巡检与原子热轮换；
+//! - 默认同时启用 UDP QUIC 地址发现（QAD，默认 `0.0.0.0:19000`），并支持自签证书有效期巡检与原子热轮换；
 //! - 支持 `--disable-embedded-relay` 关闭内置中继并仅对外通告 `--public-relay-url`，或 `--disable-relay-quic` 单独关闭 QAD。
 //!
 //! @author kongweiguang

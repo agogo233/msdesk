@@ -168,20 +168,20 @@ mod tests {
     fn maps_wildcard_bind_addresses_to_loopback_with_same_port() {
         assert_eq!(HEALTHCHECK_TIMEOUT, Duration::from_secs(3));
         assert_eq!(
-            healthcheck_target_addr(SocketAddr::from(([0, 0, 0, 0], 21116))),
-            SocketAddr::from(([127, 0, 0, 1], 21116))
+            healthcheck_target_addr(SocketAddr::from(([0, 0, 0, 0], 18080))),
+            SocketAddr::from(([127, 0, 0, 1], 18080))
         );
         assert_eq!(
-            healthcheck_target_addr(SocketAddr::from(([0u16; 8], 7842))),
-            SocketAddr::from((Ipv6Addr::LOCALHOST, 7842))
+            healthcheck_target_addr(SocketAddr::from(([0u16; 8], 19000))),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 19000))
         );
         assert_eq!(
-            healthcheck_target_addr(SocketAddr::from(([192, 168, 1, 100], 21116))),
-            SocketAddr::from(([192, 168, 1, 100], 21116))
+            healthcheck_target_addr(SocketAddr::from(([192, 168, 1, 100], 18080))),
+            SocketAddr::from(([192, 168, 1, 100], 18080))
         );
         assert_eq!(
-            healthcheck_target_addr(SocketAddr::new("2001:db8::1".parse().unwrap(), 21116)),
-            SocketAddr::new("2001:db8::1".parse().unwrap(), 21116)
+            healthcheck_target_addr(SocketAddr::new("2001:db8::1".parse().unwrap(), 18080)),
+            SocketAddr::new("2001:db8::1".parse().unwrap(), 18080)
         );
     }
 

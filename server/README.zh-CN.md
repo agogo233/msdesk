@@ -20,7 +20,7 @@
 **nnDesk Server**（`nndesk-server`）是开源远程桌面软件 [**nnDesk**](https://github.com/kongweiguang/nndesk) 的可选自建服务端。编译后仅一个可执行文件，内置 **SQLite** 与 **`iroh-relay`**，无需额外部署数据库或独立中继，即可在自有服务器、容器主机或内网机器上提供账号管理、桌面/移动端多端设备目录同步与私有加密中继。
 
 > [!IMPORTANT]
-> **防火墙要求**：客户端需要访问 HTTP/HTTPS API、内置中继、**UDP QAD（`7842/udp`）** 与 **内置双端口 STUN（`3478/udp` 与 `3479/udp`）**。直连模式需放行 TCP `21116`，按需放行 TCP `3340`；单域名 Caddy 模式仅由 Caddy 对外暴露 TCP `80`/`443` 与 UDP `443`，并直接发布 UDP `7842`/`3478`/`3479`。普通 HTTP CDN 与 HTTPS 反向代理只能转发 TCP，**无法转发 UDP STUN/QAD**，详见 [端口与防火墙要求](#端口与防火墙要求)。
+> **防火墙要求**：客户端需要访问 HTTP/HTTPS API、内置中继、**UDP QAD（`19000/udp`）** 与 **内置双端口 STUN（`19001/udp` 与 `19002/udp`）**。直连模式需放行 TCP `18080`，按需放行 TCP `18443`；单域名 Caddy 模式仅由 Caddy 对外暴露 TCP `80`/`443` 与 UDP `443`，并直接发布 UDP `19000`/`19001`/`19002`。普通 HTTP CDN 与 HTTPS 反向代理只能转发 TCP，**无法转发 UDP STUN/QAD**，详见 [端口与防火墙要求](#端口与防火墙要求)。
 
 ## 核心能力
 
@@ -28,7 +28,7 @@
 - **账号与安全加固**：`Argon2id v19` 密码哈希、随机 32 字节 `nnds_` Bearer Token（仅落盘 `BLAKE3` 摘要并自动定期回收过期/吊销会话）、命名空间隔离与 IPv6 `/64` 归并的登录/注册防爆破限流（注册重名 `409` 前置校验免扣配额）、`open / closed / invite` 注册模式、可信反向代理 CIDR 白名单（`--trusted-proxy`）与受控 CORS（`--cors-allow-origin`）。
 - **多端设备簿与跨端免密信任**：内置 SQLite（bundled WAL + 外键 + schema v2 自动迁移），同时支持桌面受控主机（`role = "host"`）与移动端/浏览器主控设备（`role = "controller"`）；基于 `heartbeat_ttl` 判定在线状态、严格隔离跨账号访问，下发 `controller_endpoint_ids` 实现 `nnDesk`、`nnDesk Web` 与 `nnDesk Mobile` 同账号免密信任，并防止占位名称或短哈希覆盖真实主机名。
 - **同源 Web 托管与 `/relay` 代理网关**：通过 `--web-dir` 在 `/web/` 直接托管 [**nnDesk Web**](https://github.com/kongweiguang/nndesk-web) 静态 WASM 包（附严格安全头、`ETag / 304` 与防错配缓存控制），同时在主端口同源反代 `/relay` HTTP 与 WebSocket 流量并清洗伪造反代头，单域名单端口即可 HTTPS 开箱运行。
-- **内置 Iroh 1.5 中继与 QAD 证书热轮换**：同时提供 HTTP/WebSocket `/relay`（默认 TCP `:3340`）与 QUIC/UDP 地址发现（`UDP :7842`），协助跨 NAT 客户端完成 P2P 打洞与加密中继兜底；支持自动签发、`0600` 原子落盘并在线热轮换 QAD 证书，客户端按 PEM 证书固定校验。
+- **内置 Iroh 1.5 中继与 QAD 证书热轮换**：同时提供 HTTP/WebSocket `/relay`（默认 TCP `:18443`）与 QUIC/UDP 地址发现（`UDP :19000`），协助跨 NAT 客户端完成 P2P 打洞与加密中继兜底；支持自动签发、`0600` 原子落盘并在线热轮换 QAD 证书，客户端按 PEM 证书固定校验。
 - **端到端零信任边界**：远程桌面的画面、音频、键鼠、终端与文件全程由客户端通过 Iroh QUIC（TLS 1.3）端到端加密，服务端与中继层**无法解密**任何内容。
 
 > 客户端只需填入服务端地址，即可通过 `GET /api/v1/health` 自动发现 `relay_url`、`relay_quic_port` 与固定证书 `relay_quic_cert_pem`。完整接口契约见 [docs/api.md](docs/api.md)。
@@ -61,21 +61,21 @@ docker compose up -d --wait
 grep '^INVITE_CODE=' .env
 ```
 
-- 本机访问地址为 `http://127.0.0.1:21116`（Compose 默认只把 HTTP 端口绑定在回环地址 `127.0.0.1:21116`）。客户端首次注册需填写上面生成的邀请码。
+- 本机访问地址为 `http://127.0.0.1:18080`（Compose 默认只把 HTTP 端口绑定在回环地址 `127.0.0.1:18080`）。客户端首次注册需填写上面生成的邀请码。
 - **局域网访问**：在 `.env` 中同时配置 `NNDESK_HTTP_BIND` 与 `PUBLIC_RELAY_URL` 后重建服务；显式填写局域网地址可让健康接口与自动签发的 QAD 证书 SAN 保持一致：
 
   ```dotenv
-  NNDESK_HTTP_BIND=0.0.0.0:21116
-  PUBLIC_RELAY_URL=http://192.168.1.10:21116
+  NNDESK_HTTP_BIND=0.0.0.0:18080
+  PUBLIC_RELAY_URL=http://192.168.1.10:18080
   ```
 
-  同时放行宿主机防火墙/安全组的 TCP `21116` 与 UDP `7842`、`3478`、`3479`，客户端填写 `http://192.168.1.10:21116` 即可。
+  同时放行宿主机防火墙/安全组的 TCP `18080` 与 UDP `19000`、`19001`、`19002`，客户端填写 `http://192.168.1.10:18080` 即可。
 - `NNDESK_VERSION=latest` 便于试用；生产环境请锁定具体版本（如 `NNDESK_VERSION=v0.1.6`，见 [升级与回滚](#数据目录备份恢复与升级回滚)）。
 - 请妥善保管 `.env`（权限 `0600`）。该文件已在 `.gitignore` 中忽略，切勿提交到仓库。
 
 #### 单域名自动 HTTPS（Caddy）
 
-前置要求：Docker Compose **2.24.4+**（支持 `!override`）；`nndesk.example.com` 的 DNS `A`/`AAAA` 记录指向本机；公网放行 TCP `80`/`443`、UDP `443`（HTTP/3）以及 UDP `7842`、`3478`、`3479`。仅用 TCP `80`/`443` 也可以签发证书，UDP `443` 用于 Caddy HTTP/3。TLS 证书持久化在 `caddy_data` 卷中。
+前置要求：Docker Compose **2.24.4+**（支持 `!override`）；`nndesk.example.com` 的 DNS `A`/`AAAA` 记录指向本机；公网放行 TCP `80`/`443`、UDP `443`（HTTP/3）以及 UDP `19000`、`19001`、`19002`。仅用 TCP `80`/`443` 也可以签发证书，UDP `443` 用于 Caddy HTTP/3。TLS 证书持久化在 `caddy_data` 卷中。
 
 ```bash
 git clone https://github.com/kongweiguang/nndesk-server.git
@@ -95,9 +95,9 @@ docker compose -f compose.yaml -f compose.caddy.yaml up -d --wait
 
 覆盖文件做的事情：
 
-- `compose.caddy.yaml` 使用 `ports: !override` **收回 `nndesk-server` 对宿主机的 `21116/tcp` 与 `3340/tcp` 直接暴露**，仅保留 UDP `7842`/`3478`/`3479`；对外 TCP 入口只剩 Caddy 的 `80`/`443`。
-- Caddy 将 `https://nndesk.example.com` 反代至 `nndesk-server:21116`，同时自动设置 `NNDESK_SERVER_PUBLIC_RELAY_URL=https://nndesk.example.com`，并通过 `NNDESK_SERVER_TRUSTED_PROXIES` 信任 Caddy 固定代理 IP，安全还原真实客户端 IP 与 `X-Forwarded-Proto`。
-- `Caddyfile` 将 HTTP `/generate_204` 直通 `nndesk-server:21116`，确保 Iroh 1.5 的 captive portal 探测拿到真实的 `204` 与 `X-Iroh-Response` 校验头；其余 HTTP 请求以 `308` 跳转 HTTPS。
+- `compose.caddy.yaml` 使用 `ports: !override` **收回 `nndesk-server` 对宿主机的 `18080/tcp` 与 `18443/tcp` 直接暴露**，仅保留 UDP `19000`/`19001`/`19002`；对外 TCP 入口只剩 Caddy 的 `80`/`443`。
+- Caddy 将 `https://nndesk.example.com` 反代至 `nndesk-server:18080`，同时自动设置 `NNDESK_SERVER_PUBLIC_RELAY_URL=https://nndesk.example.com`，并通过 `NNDESK_SERVER_TRUSTED_PROXIES` 信任 Caddy 固定代理 IP，安全还原真实客户端 IP 与 `X-Forwarded-Proto`。
+- `Caddyfile` 将 HTTP `/generate_204` 直通 `nndesk-server:18080`，确保 Iroh 1.5 的 captive portal 探测拿到真实的 `204` 与 `X-Iroh-Response` 校验头；其余 HTTP 请求以 `308` 跳转 HTTPS。
 - 客户端只需填写一个地址：**`https://nndesk.example.com`**。`ps`、`logs`、`pull`、`up -d --wait`、`down` 请统一带 `-f compose.yaml -f compose.caddy.yaml`。
 
 #### 支持架构与 GHCR 镜像标签
@@ -133,33 +133,33 @@ cargo build --release
 ```bash
 export INVITE_CODE="$(openssl rand -hex 16)"
 ./target/release/nndesk-server \
-  --bind 0.0.0.0:21116 \
-  --relay-bind 0.0.0.0:3340 \
-  --relay-quic-bind 0.0.0.0:7842 \
+  --bind 0.0.0.0:18080 \
+  --relay-bind 0.0.0.0:18443 \
+  --relay-quic-bind 0.0.0.0:19000 \
   --public-relay-url https://nndesk.example.com \
   --data-dir ./data \
   --registration-mode invite \
   --invite-code "$INVITE_CODE"
 ```
 
-内置双端口 STUN 默认监听 `0.0.0.0:3478/udp` 与 `0.0.0.0:3479/udp`。请按下方端口表放行全部所需 TCP/UDP 端口。
+内置双端口 STUN 默认监听 `0.0.0.0:19001/udp` 与 `0.0.0.0:19002/udp`。请按下方端口表放行全部所需 TCP/UDP 端口。
 
 ## 端口与防火墙要求
 
 | 端口 | 协议 | 用途 | 暴露方式 |
 | --- | --- | --- | --- |
-| `21116` | TCP | HTTP API（`/api/v1/*`）、`/web/`、同源 `/relay`、`/ping`、`/generate_204` | 直连模式：对外发布（Compose 默认只绑定回环 `127.0.0.1:21116`；局域网可改 `NNDESK_HTTP_BIND=0.0.0.0:21116`）。Caddy 模式：仅容器内网，不向宿主机发布。 |
-| `3340` | TCP | 内置 Iroh Relay 独立 HTTP/WebSocket 端点（兼容旧版直连中继） | 直连模式：按需对外暴露。Caddy 模式：仅容器内网，不向宿主机发布。 |
+| `18080` | TCP | HTTP API（`/api/v1/*`）、`/web/`、同源 `/relay`、`/ping`、`/generate_204` | 直连模式：对外发布（Compose 默认只绑定回环 `127.0.0.1:18080`；局域网可改 `NNDESK_HTTP_BIND=0.0.0.0:18080`）。Caddy 模式：仅容器内网，不向宿主机发布。 |
+| `18443` | TCP | 内置 Iroh Relay 独立 HTTP/WebSocket 端点（兼容旧版直连中继） | 直连模式：按需对外暴露。Caddy 模式：仅容器内网，不向宿主机发布。 |
 | `80` | TCP | Caddy HTTP-01 校验与 HTTP 跳转 | 仅 Caddy 模式，对外。 |
 | `443` | TCP | Caddy 自动 HTTPS | 仅 Caddy 模式，对外。 |
 | `443` | UDP | Caddy HTTP/3（QUIC） | 仅 Caddy 模式，建议对外放行。 |
-| `7842` | UDP | 内置 Iroh QAD（QUIC 地址发现） | 两种模式都需对外放行，用于打洞探测。 |
-| `3478` | UDP | 内置 STUN 主观测端口 | 两种模式都需对外放行，用于 NAT 发现。 |
-| `3479` | UDP | 内置 STUN 备用观测端口 | 两种模式都需对外放行，与 `3478` 配对比较映射。 |
+| `19000` | UDP | 内置 Iroh QAD（QUIC 地址发现） | 两种模式都需对外放行，用于打洞探测。 |
+| `19001` | UDP | 内置 STUN 主观测端口 | 两种模式都需对外放行，用于 NAT 发现。 |
+| `19002` | UDP | 内置 STUN 备用观测端口 | 两种模式都需对外放行，与 `19001` 配对比较映射。 |
 
-- **普通 HTTP CDN 或仅 TCP 的 HTTPS 反向代理无法转发 UDP。** Caddy/Nginx/Cloudflare 一类 HTTPS 代理可以终止 `443/tcp` 的 TLS，但 `7842/udp`、`3478/udp`、`3479/udp` 必须能直达服务端宿主机（或做 UDP 端口转发），且整条链路都要放行 UDP。
+- **普通 HTTP CDN 或仅 TCP 的 HTTPS 反向代理无法转发 UDP。** Caddy/Nginx/Cloudflare 一类 HTTPS 代理可以终止 `443/tcp` 的 TLS，但 `19000/udp`、`19001/udp`、`19002/udp` 必须能直达服务端宿主机（或做 UDP 端口转发），且整条链路都要放行 UDP。
 - 如果外部 NAT 映射了不同的 UDP 端口，请配置 `NNDESK_SERVER_PUBLIC_RELAY_QUIC_PORT` 与 `NNDESK_SERVER_PUBLIC_STUN_PORTS`（以及对应的对外主机配置），使 `/api/v1/health` 通告的端点与外部实际可达地址一致。
-- Caddy 模式下 `21116/tcp` 与 `3340/tcp` 只在 Docker 内部 `proxy` 网络可达，不要在宿主机防火墙放行。
+- Caddy 模式下 `18080/tcp` 与 `18443/tcp` 只在 Docker 内部 `proxy` 网络可达，不要在宿主机防火墙放行。
 - Docker 端口发布与宿主机防火墙（如 `ufw`）可能相互影响；请同时核对云安全组与宿主机防火墙规则，并从外部客户端实测连通性。
 
 ## 配置说明
@@ -167,10 +167,10 @@ export INVITE_CODE="$(openssl rand -hex 16)"
 支持通过 `--config ./nndesk-server.toml` 加载配置文件，优先级为：**命令行参数 > `NNDESK_SERVER_*` 环境变量 > TOML 文件 > 默认值**。
 
 ```toml
-bind = "0.0.0.0:21116"
+bind = "0.0.0.0:18080"
 data_dir = "./data"
-relay_bind = "0.0.0.0:3340"
-relay_quic_bind = "0.0.0.0:7842"
+relay_bind = "0.0.0.0:18443"
+relay_quic_bind = "0.0.0.0:19000"
 public_relay_url = "https://nndesk.example.com"
 disable_embedded_relay = false
 disable_relay_quic = false
@@ -257,7 +257,7 @@ session_ttl_secs = 2592000
 docker compose up -d --force-recreate --wait
 ```
 
-服务端会自动探测工作目录 `/app` 下的 `./web`（显式设置 `--web-dir` / `NNDESK_SERVER_WEB_DIR=/app/web` 亦可）。Caddy 模式访问 `https://<domain>/web/`，直连模式访问 `http://<server>:21116/web/`。
+服务端会自动探测工作目录 `/app` 下的 `./web`（显式设置 `--web-dir` / `NNDESK_SERVER_WEB_DIR=/app/web` 亦可）。Caddy 模式访问 `https://<domain>/web/`，直连模式访问 `http://<server>:18080/web/`。
 
 ## 数据目录、备份恢复与升级回滚
 
@@ -293,10 +293,10 @@ docker compose start nndesk-server
 
 ### Linux 使用 `network_mode: host`
 
-在 Linux 上使用 host 网络时，服务端会直接绑定宿主机端口 `21116/tcp`、`3340/tcp`、`7842/udp`、`3478/udp`、`3479/udp`，不经过 Docker 端口映射。仅在你理解以下差异时使用：
+在 Linux 上使用 host 网络时，服务端会直接绑定宿主机端口 `18080/tcp`、`18443/tcp`、`19000/udp`、`19001/udp`、`19002/udp`，不经过 Docker 端口映射。仅在你理解以下差异时使用：
 
-- host 模式下 `ports:` 会被忽略，且与 `compose.caddy.yaml` 使用的 `proxy` 网络不兼容；`Caddyfile` 里的上游 `nndesk-server:21116` 也无法解析（没有 Docker DNS）。请在宿主机上运行 Caddy/Nginx 并反代 `127.0.0.1:21116`。
-- host 模式下请用 `NNDESK_SERVER_BIND` 控制服务端监听地址（例如本地反代前置时绑定 `127.0.0.1:21116`，局域网访问绑定 `0.0.0.0:21116`）。`NNDESK_HTTP_BIND` 仅控制 Compose 端口映射，在 host 模式下无效。Relay/QAD/STUN 若未单独配置仍会绑定通配地址。
+- host 模式下 `ports:` 会被忽略，且与 `compose.caddy.yaml` 使用的 `proxy` 网络不兼容；`Caddyfile` 里的上游 `nndesk-server:18080` 也无法解析（没有 Docker DNS）。请在宿主机上运行 Caddy/Nginx 并反代 `127.0.0.1:18080`。
+- host 模式下请用 `NNDESK_SERVER_BIND` 控制服务端监听地址（例如本地反代前置时绑定 `127.0.0.1:18080`，局域网访问绑定 `0.0.0.0:18080`）。`NNDESK_HTTP_BIND` 仅控制 Compose 端口映射，在 host 模式下无效。Relay/QAD/STUN 若未单独配置仍会绑定通配地址。
 - 最小覆盖示例（Compose 2.24.4+）：
 
   ```yaml
@@ -305,22 +305,22 @@ docker compose start nndesk-server
       network_mode: host
       ports: !reset []
       environment:
-        NNDESK_SERVER_BIND: 127.0.0.1:21116
+        NNDESK_SERVER_BIND: 127.0.0.1:18080
   ```
 
   使用 `docker compose -f compose.yaml -f docker-compose.host.yaml up -d --wait` 启动；使用 `compose.caddy.yaml` 时请保持默认 bridge 网络。
 
 ### 现有双域名 Caddy/Nginx 反代
 
-服务端默认以纯 HTTP 监听 API（`:21116`）与内置中继（`:3340`），同时在 `:21116` 同源挂载 `/relay`。若你已有双域名反向代理，可直接沿用并转发到这些端口：
+服务端默认以纯 HTTP 监听 API（`:18080`）与内置中继（`:18443`），同时在 `:18080` 同源挂载 `/relay`。若你已有双域名反向代理，可直接沿用并转发到这些端口：
 
 ```caddyfile
 api.example.com {
-    reverse_proxy 127.0.0.1:21116
+    reverse_proxy 127.0.0.1:18080
 }
 
 relay.example.com {
-    reverse_proxy 127.0.0.1:3340
+    reverse_proxy 127.0.0.1:18443
 }
 ```
 
@@ -333,7 +333,7 @@ server {
     server_name api.example.com;
 
     location / {
-        proxy_pass http://127.0.0.1:21116;
+        proxy_pass http://127.0.0.1:18080;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -345,7 +345,7 @@ server {
     server_name relay.example.com;
 
     location / {
-        proxy_pass http://127.0.0.1:3340;
+        proxy_pass http://127.0.0.1:18443;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
@@ -359,7 +359,7 @@ server {
 
 </details>
 
-启动服务端时配置 `--public-relay-url https://relay.example.com`（或 `NNDESK_SERVER_PUBLIC_RELAY_URL`），为反代来源网段配置 `trusted_proxies`，在 [**nnDesk**](https://github.com/kongweiguang/nndesk) 桌面端或 [**nnDesk Mobile**](https://github.com/kongweiguang/nndesk-mobile) 移动端填写 `https://api.example.com` 即可完成登录、设备同步与私有中继接入。两个域名都指向 `:21116` 也可通过同源 `/relay` 网关工作。TLS 反向代理无法承载 UDP：仍需在服务端宿主机放行 `7842/udp`、`3478/udp`、`3479/udp`，并确保中继域名解析到该主机；自动签发的 QAD 证书 SAN 已包含 `PUBLIC_RELAY_URL` 的主机名。
+启动服务端时配置 `--public-relay-url https://relay.example.com`（或 `NNDESK_SERVER_PUBLIC_RELAY_URL`），为反代来源网段配置 `trusted_proxies`，在 [**nnDesk**](https://github.com/kongweiguang/nndesk) 桌面端或 [**nnDesk Mobile**](https://github.com/kongweiguang/nndesk-mobile) 移动端填写 `https://api.example.com` 即可完成登录、设备同步与私有中继接入。两个域名都指向 `:18080` 也可通过同源 `/relay` 网关工作。TLS 反向代理无法承载 UDP：仍需在服务端宿主机放行 `19000/udp`、`19001/udp`、`19002/udp`，并确保中继域名解析到该主机；自动签发的 QAD 证书 SAN 已包含 `PUBLIC_RELAY_URL` 的主机名。
 
 ### 子网冲突调整
 
@@ -377,7 +377,7 @@ NNDESK_CADDY_IP=172.31.250.2
 - **提示 `请先在 .env 中设置 NNDESK_DOMAIN`**：`.env` 中 `NNDESK_DOMAIN` 为空，使用 `compose.caddy.yaml` 前请先填写。
 - **Caddy 无法签发证书**：确认 `NNDESK_DOMAIN` 的 DNS `A`/`AAAA` 指向本机，TCP `80`/`443` 可达且未被其他 Web 服务占用，并查看 `docker compose -f compose.yaml -f compose.caddy.yaml logs caddy`。
 - **注册返回 `403`**：查看响应体 `error.code`：`registration_closed` 表示当前关闭新账号注册（Compose 默认 `REGISTRATION_MODE=closed`），请在 `.env` 中改为 `invite` 并填入非空 `INVITE_CODE`（推荐）或改为 `open`，然后重建服务；`invite_code_invalid` 表示未填写或填错邀请码，可在服务端执行 `grep '^INVITE_CODE=' .env` 获取当前邀请码。已有账号登录不受影响。
-- **客户端退化到纯中继 / 没有 QAD 或 STUN**：检查云安全组与宿主机防火墙的 UDP `7842`/`3478`/`3479`；确认 `curl https://<domain>/api/v1/health` 返回 `relay_url`、`relay_quic_port` 与 `nat_discovery`。将 `PUBLIC_RELAY_URL` 设为公网主机名，使自动签发的 QAD 证书 SAN 覆盖对外主机；如外部 UDP 端口有转换，配置 `NNDESK_SERVER_PUBLIC_RELAY_QUIC_PORT` 与 `NNDESK_SERVER_PUBLIC_STUN_PORTS`，并检查服务端日志中的 SAN 告警。
+- **客户端退化到纯中继 / 没有 QAD 或 STUN**：检查云安全组与宿主机防火墙的 UDP `19000`/`19001`/`19002`；确认 `curl https://<domain>/api/v1/health` 返回 `relay_url`、`relay_quic_port` 与 `nat_discovery`。将 `PUBLIC_RELAY_URL` 设为公网主机名，使自动签发的 QAD 证书 SAN 覆盖对外主机；如外部 UDP 端口有转换，配置 `NNDESK_SERVER_PUBLIC_RELAY_QUIC_PORT` 与 `NNDESK_SERVER_PUBLIC_STUN_PORTS`，并检查服务端日志中的 SAN 告警。
 - **容器一直处于 `unhealthy`**：执行 `docker compose logs nndesk-server` 查看启动日志；健康检查通过 `/usr/local/bin/nndesk-server --healthcheck` 探测本地配置的 bind/端口，请检查端口占用与配置校验错误。
 - **`/data` 权限错误**：容器固定以 `10001:10001` 运行，`/data` 权限为 `0700`。如使用 bind mount，请执行 `sudo chown -R 10001:10001 ./data && sudo chmod 0700 ./data`；命名卷会自动初始化。
 - **`/web/` 返回 `404`**：确认已按 [按需挂载 nnDesk Web](#按需挂载-nndesk-web) 挂载 `/app/web:ro`，且 `./web` 中存在 `index.html`。

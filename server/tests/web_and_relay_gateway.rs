@@ -184,7 +184,7 @@ async fn web_static_serves_wasm_js_manifest_mime_and_blocks_traversal()
 }
 
 /// 验证主 HTTP 端口同源挂载 `/relay`、`/relay/*`、`/ping`、`/generate_204`，
-/// 并用两个真实 `iroh 1.5` Endpoint 经主 HTTP 端口（非 `:3340`）完成纯中继 QUIC 双向通信。
+/// 并用两个真实 `iroh 1.5` Endpoint 经主 HTTP 端口（非 `:18443`）完成纯中继 QUIC 双向通信。
 #[tokio::test]
 async fn same_port_relay_proxy_forwards_http_and_real_iroh_websocket_traffic()
 -> Result<(), Box<dyn std::error::Error>> {

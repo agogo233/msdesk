@@ -7,7 +7,7 @@
 //!   头，仅向上游写入经 `trusted_proxies` 校验后的真实客户端 IP；
 //! - 同时完整支持 `iroh 1.5` 客户端以主端口根地址（`/relay`、`/ping`、`/generate_204`）或 `/relay` 前缀
 //!   （`/relay/relay`、`/relay/ping`、`/relay/generate_204`）发起 WebSocket Upgrade 与 HTTP 延迟探测；
-//! - 保留原有独立 `--relay-bind :3340` 监听 100% 兼容桌面与移动端直连。
+//! - 保留原有独立 `--relay-bind :18443` 监听 100% 兼容桌面与移动端直连。
 //!
 //! @author kongweiguang
 

@@ -19,13 +19,17 @@ use url::Url;
 use crate::{domain::IpCidr, error::ServerError};
 
 /// 默认 HTTP API 监听地址。
-pub const DEFAULT_HTTP_BIND: &str = "0.0.0.0:21116";
+pub const DEFAULT_HTTP_BIND: &str = "0.0.0.0:18080";
 /// 默认内置 Iroh Relay 监听地址。
-pub const DEFAULT_RELAY_BIND: &str = "0.0.0.0:3340";
+pub const DEFAULT_RELAY_BIND: &str = "0.0.0.0:18443";
 /// 默认内置 Iroh Relay QUIC 地址发现（QAD）UDP 监听地址。
-pub const DEFAULT_RELAY_QUIC_BIND: &str = "0.0.0.0:7842";
+pub const DEFAULT_RELAY_QUIC_BIND: &str = "0.0.0.0:19000";
 /// 默认内置 Iroh Relay QUIC 地址发现（QAD）UDP 端口。
-pub const DEFAULT_RELAY_QUIC_PORT: u16 = 7842;
+pub const DEFAULT_RELAY_QUIC_PORT: u16 = 19000;
+/// 默认内置 STUN 主 UDP 端口。
+pub const DEFAULT_STUN_PORT: u16 = 19001;
+/// 默认内置 STUN 备用 UDP 端口。
+pub const DEFAULT_STUN_ALT_PORT: u16 = 19002;
 /// 默认数据目录（存放 SQLite 数据库文件与自动签发的 QAD 证书）。
 pub const DEFAULT_DATA_DIR: &str = "./data";
 /// 默认设备在线心跳有效期（秒）。
@@ -71,7 +75,7 @@ pub struct CliArgs {
     #[arg(long, env = "NNDESK_SERVER_CONFIG")]
     pub config: Option<PathBuf>,
 
-    /// HTTP JSON API 监听地址（默认 0.0.0.0:21116）。
+    /// HTTP JSON API 监听地址（默认 0.0.0.0:18080）。
     #[arg(long, env = "NNDESK_SERVER_BIND")]
     pub bind: Option<SocketAddr>,
 
@@ -83,7 +87,7 @@ pub struct CliArgs {
     #[arg(long, env = "NNDESK_SERVER_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
 
-    /// 内置 Iroh Relay 监听地址（默认 0.0.0.0:3340）。
+    /// 内置 Iroh Relay 监听地址（默认 0.0.0.0:18443）。
     #[arg(long, env = "NNDESK_SERVER_RELAY_BIND")]
     pub relay_bind: Option<SocketAddr>,
 
@@ -124,7 +128,7 @@ pub struct CliArgs {
     )]
     pub disable_embedded_relay: bool,
 
-    /// 内置 Iroh Relay QUIC 地址发现（QAD）UDP 监听地址（默认 0.0.0.0:7842）。
+    /// 内置 Iroh Relay QUIC 地址发现（QAD）UDP 监听地址（默认 0.0.0.0:19000）。
     #[arg(long, env = "NNDESK_SERVER_RELAY_QUIC_BIND")]
     pub relay_quic_bind: Option<SocketAddr>,
 
@@ -267,11 +271,11 @@ impl Default for ServerConfig {
     /// 默认开启内置发现服务，使客户端可从健康接口取得可用端口。
     fn default() -> Self {
         Self {
-            bind: SocketAddr::from(([0, 0, 0, 0], 21116)),
+            bind: SocketAddr::from(([0, 0, 0, 0], 18080)),
             data_dir: PathBuf::from(DEFAULT_DATA_DIR),
-            relay_bind: SocketAddr::from(([0, 0, 0, 0], 3340)),
-            stun_bind: SocketAddr::from(([0, 0, 0, 0], 3478)),
-            stun_alt_bind: SocketAddr::from(([0, 0, 0, 0], 3479)),
+            relay_bind: SocketAddr::from(([0, 0, 0, 0], 18443)),
+            stun_bind: SocketAddr::from(([0, 0, 0, 0], DEFAULT_STUN_PORT)),
+            stun_alt_bind: SocketAddr::from(([0, 0, 0, 0], DEFAULT_STUN_ALT_PORT)),
             disable_embedded_stun: false,
             public_relay_url: None,
             public_stun_host: None,

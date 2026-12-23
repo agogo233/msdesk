@@ -3,11 +3,11 @@
 # 使用：docker compose -f compose.yaml -f compose.caddy.yaml up -d --wait
 services:
   nndesk-server:
-    # 彻底收回外网对 21116/tcp 与 3340/tcp 的直接暴露，仅保留 UDP QAD/STUN。
+    # 彻底收回外网对 18080/tcp 与 18443/tcp 的直接暴露，仅保留 UDP QAD/STUN。
     ports: !override
-      - "7842:7842/udp"
-      - "3478:3478/udp"
-      - "3479:3479/udp"
+      - "${NNDESK_RELAY_QUIC_PORT:-19000}:19000/udp"
+      - "${NNDESK_STUN_PORT1:-19001}:19001/udp"
+      - "${NNDESK_STUN_PORT2:-19002}:19002/udp"
     environment:
       NNDESK_SERVER_PUBLIC_RELAY_URL: "https://${NNDESK_DOMAIN:?请先在 .env 中设置 NNDESK_DOMAIN}"
       NNDESK_SERVER_TRUSTED_PROXIES: ${NNDESK_CADDY_IP:-172.30.250.2}/32

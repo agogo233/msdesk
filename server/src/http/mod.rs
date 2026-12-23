@@ -187,7 +187,7 @@ struct HealthResponse {
 /// - 显式配置了 `--public-relay-url` 或禁用了内置中继时，始终原样返回 `advertised_relay_url`；
 /// - 未显式配置 `--public-relay-url` 且内置中继监听通配地址（`0.0.0.0` / `::`），或内置中继监听环回
 ///   但客户端通过非环回 `Host` / 可信反代域名访问时，结合请求 `Host` 与可信 `X-Forwarded-Proto` 推导
-///   同源 `http(s)://<host>/relay`，避免对跨机客户端错误返回 `http://127.0.0.1:3340`。
+///   同源 `http(s)://<host>/relay`，避免对跨机客户端错误返回 `http://127.0.0.1:18443`。
 async fn health_handler(
     State(state): State<AppState>,
     PeerIp(peer_ip): PeerIp,

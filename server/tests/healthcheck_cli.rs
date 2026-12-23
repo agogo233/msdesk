@@ -103,16 +103,16 @@ async fn probe_validates_status_code_json_and_ok_flag() {
 #[tokio::test]
 async fn wildcard_mapping_and_connection_refused_are_handled() {
     assert_eq!(
-        healthcheck_target_addr("0.0.0.0:21116".parse().unwrap()),
-        "127.0.0.1:21116".parse().unwrap()
+        healthcheck_target_addr("0.0.0.0:18080".parse().unwrap()),
+        "127.0.0.1:18080".parse().unwrap()
     );
     assert_eq!(
-        healthcheck_target_addr("[::]:21116".parse().unwrap()),
-        "[::1]:21116".parse().unwrap()
+        healthcheck_target_addr("[::]:18080".parse().unwrap()),
+        "[::1]:18080".parse().unwrap()
     );
     assert_eq!(
-        healthcheck_target_addr("192.168.1.100:21116".parse().unwrap()),
-        "192.168.1.100:21116".parse().unwrap()
+        healthcheck_target_addr("192.168.1.100:18080".parse().unwrap()),
+        "192.168.1.100:18080".parse().unwrap()
     );
 
     // 监听后立即释放端口，确保探测目标确定处于连接拒绝状态。
@@ -231,12 +231,12 @@ async fn binary_healthcheck_succeeds_against_live_server_without_startup_side_ef
 /// 验证纯函数在 IPv4-mapped IPv6 与 IPv6 具体地址上的规范化映射保持协议一致。
 #[test]
 fn healthcheck_target_addr_keeps_specific_ipv6_and_maps_ipv4_mapped_wildcard() {
-    let specific_v6 = SocketAddr::new(IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap()), 7842);
+    let specific_v6 = SocketAddr::new(IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap()), 19000);
     assert_eq!(healthcheck_target_addr(specific_v6), specific_v6);
     let mapped_wildcard =
-        SocketAddr::new(IpAddr::V6(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped()), 21116);
+        SocketAddr::new(IpAddr::V6(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped()), 18080);
     assert_eq!(
         healthcheck_target_addr(mapped_wildcard),
-        SocketAddr::from(([127, 0, 0, 1], 21116))
+        SocketAddr::from(([127, 0, 0, 1], 18080))
     );
 }

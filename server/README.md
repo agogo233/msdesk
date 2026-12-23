@@ -20,7 +20,7 @@
 **nnDesk Server** (`nndesk-server`) is the optional self-hosted companion server for the open-source remote desktop application [**nnDesk**](https://github.com/kongweiguang/nndesk). It compiles into a single self-contained binary with bundled **SQLite** and an embedded **`iroh-relay`** — no external database or separate relay daemon required — giving you account management, multi-device directory syncing across desktop and mobile, and a private encrypted relay on your own server, container host, or LAN machine.
 
 > [!IMPORTANT]
-> **Firewall Requirement**: Clients need the HTTP/HTTPS API, embedded relay, **UDP QAD (`7842/udp`)**, and the **built-in dual-port STUN (`3478/udp` and `3479/udp`)**. In direct mode open TCP `21116` and optionally TCP `3340`; in single-domain Caddy mode only TCP `80`/`443` and UDP `443` belong to Caddy, plus UDP `7842`/`3478`/`3479` exposed directly. Ordinary HTTP CDNs and HTTPS reverse proxies only forward TCP and **cannot forward UDP STUN/QAD** — see [Ports and Firewall](#ports-and-firewall).
+> **Firewall Requirement**: Clients need the HTTP/HTTPS API, embedded relay, **UDP QAD (`19000/udp`)**, and the **built-in dual-port STUN (`19001/udp` and `19002/udp`)**. In direct mode open TCP `18080` and optionally TCP `18443`; in single-domain Caddy mode only TCP `80`/`443` and UDP `443` belong to Caddy, plus UDP `19000`/`19001`/`19002` exposed directly. Ordinary HTTP CDNs and HTTPS reverse proxies only forward TCP and **cannot forward UDP STUN/QAD** — see [Ports and Firewall](#ports-and-firewall).
 
 ## Core Capabilities
 
@@ -28,7 +28,7 @@
 - **Account Auth &amp; Hardened Security**: `Argon2id v19` password hashing, random 32-byte `nnds_` Bearer tokens (stored only as `BLAKE3` digests with automatic expired/revoked session purge), namespaced rate limiters with IPv6 `/64` grouping for login &amp; registration (checking duplicate username `409` before deducting quota), `open / closed / invite` registration modes, trusted reverse-proxy CIDR matching (`--trusted-proxy`), and controlled CORS (`--cors-allow-origin`).
 - **Multi-Device Directory &amp; Cross-Client Trust**: Bundled SQLite (WAL + foreign keys + automatic schema v2 migrations) persists desktop hosts (`role = "host"`) and browser/mobile controllers (`role = "controller"`). Tracks online status via `heartbeat_ttl`, enforces strict cross-account isolation, distributes `controller_endpoint_ids` for passwordless same-account trust across `nnDesk`, `nnDesk Web`, and `nnDesk Mobile`, and protects real hostnames from placeholder overwrites.
 - **Same-Origin Web Hosting &amp; `/relay` Gateway**: Mounts the static [**nnDesk Web**](https://github.com/kongweiguang/nndesk-web) WASM bundle under `/web/` via `--web-dir` with strict security headers, `ETag / 304`, and `no-cache` asset hygiene, while reverse-proxying HTTP &amp; WebSocket `/relay` on the same port with forged proxy-header stripping — enabling single-domain HTTPS deployment with zero CORS friction.
-- **Embedded Iroh 1.5 Relay &amp; Hot-Rotating QAD TLS**: Serves both HTTP/WebSocket `/relay` (default TCP `:3340`) and QUIC/UDP Address Discovery (`UDP :7842`) for P2P hole-punching and encrypted relay fallback. Automatically generates, atomically persists (`0600`), and hot-rotates QAD TLS certificates with PEM pinning.
+- **Embedded Iroh 1.5 Relay &amp; Hot-Rotating QAD TLS**: Serves both HTTP/WebSocket `/relay` (default TCP `:18443`) and QUIC/UDP Address Discovery (`UDP :19000`) for P2P hole-punching and encrypted relay fallback. Automatically generates, atomically persists (`0600`), and hot-rotates QAD TLS certificates with PEM pinning.
 - **End-to-End Zero-Trust Boundary**: All remote desktop video, audio, input, terminal, and file traffic flows directly between clients over Iroh QUIC (TLS 1.3) end-to-end encryption — the server and relay layer **can never decrypt** session payloads.
 
 > Clients only need the server URL: `GET /api/v1/health` automatically advertises `relay_url`, `relay_quic_port`, and the pinned `relay_quic_cert_pem`. See [docs/api.md](docs/api.md) for the complete HTTP/JSON API contract.
@@ -61,21 +61,21 @@ docker compose up -d --wait
 grep '^INVITE_CODE=' .env
 ```
 
-- Local access uses `http://127.0.0.1:21116` (the default Compose HTTP bind is loopback-only `127.0.0.1:21116`). The generated invite code is required by clients when registering.
+- Local access uses `http://127.0.0.1:18080` (the default Compose HTTP bind is loopback-only `127.0.0.1:18080`). The generated invite code is required by clients when registering.
 - For **LAN access**, set both variables in `.env` and recreate the service; using the server's LAN address explicitly keeps the health advertisement and the auto-generated QAD certificate SAN aligned:
 
   ```dotenv
-  NNDESK_HTTP_BIND=0.0.0.0:21116
-  PUBLIC_RELAY_URL=http://192.168.1.10:21116
+  NNDESK_HTTP_BIND=0.0.0.0:18080
+  PUBLIC_RELAY_URL=http://192.168.1.10:18080
   ```
 
-  Then open TCP `21116` and UDP `7842`, `3478`, `3479` on the host firewall/security group, and enter `http://192.168.1.10:21116` in the client.
+  Then open TCP `18080` and UDP `19000`, `19001`, `19002` on the host firewall/security group, and enter `http://192.168.1.10:18080` in the client.
 - `NNDESK_VERSION=latest` is convenient for a trial; pin a concrete release such as `NNDESK_VERSION=v0.1.6` for production (see [Upgrades and Rollback](#data-backup-recovery-and-upgrades)).
 - Keep `.env` private (mode `0600`). It is already ignored by Git; never commit it.
 
 #### Single-Domain Automatic HTTPS (Caddy)
 
-Requirements: Docker Compose **2.24.4+** (supports `!override`), a DNS `A`/`AAAA` record for `nndesk.example.com` pointing at this host, and public inbound TCP `80`/`443`, UDP `443` (HTTP/3), UDP `7842`, `3478`, and `3479`. Caddy can also issue certificates with only TCP `80`/`443`; UDP `443` is used for HTTP/3. TLS certificates are persisted in the `caddy_data` volume.
+Requirements: Docker Compose **2.24.4+** (supports `!override`), a DNS `A`/`AAAA` record for `nndesk.example.com` pointing at this host, and public inbound TCP `80`/`443`, UDP `443` (HTTP/3), UDP `19000`, `19001`, and `19002`. Caddy can also issue certificates with only TCP `80`/`443`; UDP `443` is used for HTTP/3. TLS certificates are persisted in the `caddy_data` volume.
 
 ```bash
 git clone https://github.com/kongweiguang/nndesk-server.git
@@ -95,9 +95,9 @@ docker compose -f compose.yaml -f compose.caddy.yaml up -d --wait
 
 What the overlay does:
 
-- `compose.caddy.yaml` uses `ports: !override` to **withdraw the direct host exposure of `21116/tcp` and `3340/tcp`** from `nndesk-server`; only UDP `7842`/`3478`/`3479` stay published. Caddy is the only public TCP entry point (`80`/`443`).
-- Caddy proxies `https://nndesk.example.com` to `nndesk-server:21116`, sets `NNDESK_SERVER_PUBLIC_RELAY_URL=https://nndesk.example.com`, and trusts Caddy's fixed proxy IP via `NNDESK_SERVER_TRUSTED_PROXIES` so real client IPs and `X-Forwarded-Proto` are handled safely.
-- The `Caddyfile` forwards HTTP `/generate_204` directly to `nndesk-server:21116` so Iroh 1.5's captive-portal probe receives the genuine `204` and `X-Iroh-Response` challenge header; all other HTTP requests redirect to HTTPS with `308`.
+- `compose.caddy.yaml` uses `ports: !override` to **withdraw the direct host exposure of `18080/tcp` and `18443/tcp`** from `nndesk-server`; only UDP `19000`/`19001`/`19002` stay published. Caddy is the only public TCP entry point (`80`/`443`).
+- Caddy proxies `https://nndesk.example.com` to `nndesk-server:18080`, sets `NNDESK_SERVER_PUBLIC_RELAY_URL=https://nndesk.example.com`, and trusts Caddy's fixed proxy IP via `NNDESK_SERVER_TRUSTED_PROXIES` so real client IPs and `X-Forwarded-Proto` are handled safely.
+- The `Caddyfile` forwards HTTP `/generate_204` directly to `nndesk-server:18080` so Iroh 1.5's captive-portal probe receives the genuine `204` and `X-Iroh-Response` challenge header; all other HTTP requests redirect to HTTPS with `308`.
 - Clients only need one address: **`https://nndesk.example.com`**. Use the same `-f compose.yaml -f compose.caddy.yaml` flags for `ps`, `logs`, `pull`, `up -d --wait`, and `down`.
 
 #### Supported Architectures and GHCR Tags
@@ -133,33 +133,33 @@ The binary is built at `target/release/nndesk-server` (`target\release\nndesk-se
 ```bash
 export INVITE_CODE="$(openssl rand -hex 16)"
 ./target/release/nndesk-server \
-  --bind 0.0.0.0:21116 \
-  --relay-bind 0.0.0.0:3340 \
-  --relay-quic-bind 0.0.0.0:7842 \
+  --bind 0.0.0.0:18080 \
+  --relay-bind 0.0.0.0:18443 \
+  --relay-quic-bind 0.0.0.0:19000 \
   --public-relay-url https://nndesk.example.com \
   --data-dir ./data \
   --registration-mode invite \
   --invite-code "$INVITE_CODE"
 ```
 
-Built-in dual-port STUN binds `0.0.0.0:3478/udp` and `0.0.0.0:3479/udp` by default. Open all required TCP/UDP ports listed below.
+Built-in dual-port STUN binds `0.0.0.0:19001/udp` and `0.0.0.0:19002/udp` by default. Open all required TCP/UDP ports listed below.
 
 ## Ports and Firewall
 
 | Port | Protocol | Purpose | Exposure |
 | --- | --- | --- | --- |
-| `21116` | TCP | HTTP API (`/api/v1/*`), `/web/`, same-origin `/relay`, `/ping`, `/generate_204` | Direct mode: publish (Compose defaults to loopback `127.0.0.1:21116`; set `NNDESK_HTTP_BIND=0.0.0.0:21116` for LAN). Caddy mode: internal only, not published to the host. |
-| `3340` | TCP | Standalone embedded Iroh Relay HTTP/WebSocket endpoint (backward-compatible direct relay) | Direct mode: optional public access. Caddy mode: internal only, not published to the host. |
+| `18080` | TCP | HTTP API (`/api/v1/*`), `/web/`, same-origin `/relay`, `/ping`, `/generate_204` | Direct mode: publish (Compose defaults to loopback `127.0.0.1:18080`; set `NNDESK_HTTP_BIND=0.0.0.0:18080` for LAN). Caddy mode: internal only, not published to the host. |
+| `18443` | TCP | Standalone embedded Iroh Relay HTTP/WebSocket endpoint (backward-compatible direct relay) | Direct mode: optional public access. Caddy mode: internal only, not published to the host. |
 | `80` | TCP | Caddy HTTP-01/redirect endpoint | Caddy mode only, public. |
 | `443` | TCP | Caddy automatic HTTPS | Caddy mode only, public. |
 | `443` | UDP | Caddy HTTP/3 (QUIC) | Caddy mode only, public (recommended). |
-| `7842` | UDP | Built-in Iroh QAD (QUIC address discovery) | Public in both modes; required for hole-punching probes. |
-| `3478` | UDP | Built-in STUN primary observation port | Public in both modes; required for NAT discovery. |
-| `3479` | UDP | Built-in STUN alternate observation port | Public in both modes; paired with `3478` for mapping comparison. |
+| `19000` | UDP | Built-in Iroh QAD (QUIC address discovery) | Public in both modes; required for hole-punching probes. |
+| `19001` | UDP | Built-in STUN primary observation port | Public in both modes; required for NAT discovery. |
+| `19002` | UDP | Built-in STUN alternate observation port | Public in both modes; paired with `19001` for mapping comparison. |
 
-- **UDP cannot go through an ordinary HTTP CDN or TCP-only HTTPS reverse proxy.** Caddy/Nginx/Cloudflare-style HTTPS proxying can terminate TLS for `443/tcp`, but `7842/udp`, `3478/udp`, and `3479/udp` must reach the server host directly (or be port-forwarded) with UDP allowed end to end.
+- **UDP cannot go through an ordinary HTTP CDN or TCP-only HTTPS reverse proxy.** Caddy/Nginx/Cloudflare-style HTTPS proxying can terminate TLS for `443/tcp`, but `19000/udp`, `19001/udp`, and `19002/udp` must reach the server host directly (or be port-forwarded) with UDP allowed end to end.
 - If external NAT maps UDP ports differently, configure `NNDESK_SERVER_PUBLIC_RELAY_QUIC_PORT` and `NNDESK_SERVER_PUBLIC_STUN_PORTS` (and the corresponding public host settings) so `/api/v1/health` advertises the externally reachable endpoints.
-- In Caddy mode, `21116/tcp` and `3340/tcp` are reachable only on the internal Docker `proxy` network; do not open them in the host firewall.
+- In Caddy mode, `18080/tcp` and `18443/tcp` are reachable only on the internal Docker `proxy` network; do not open them in the host firewall.
 - Docker port publishing can interact with host firewalls (e.g. `ufw`); always verify both the cloud security group and host firewall rules, and test reachability from an external client.
 
 ## Configuration
@@ -167,10 +167,10 @@ Built-in dual-port STUN binds `0.0.0.0:3478/udp` and `0.0.0.0:3479/udp` by defau
 Load a TOML config file with `--config ./nndesk-server.toml`. Precedence order: **CLI flags > `NNDESK_SERVER_*` environment variables > TOML file > defaults**.
 
 ```toml
-bind = "0.0.0.0:21116"
+bind = "0.0.0.0:18080"
 data_dir = "./data"
-relay_bind = "0.0.0.0:3340"
-relay_quic_bind = "0.0.0.0:7842"
+relay_bind = "0.0.0.0:18443"
+relay_quic_bind = "0.0.0.0:19000"
 public_relay_url = "https://nndesk.example.com"
 disable_embedded_relay = false
 disable_relay_quic = false
@@ -257,7 +257,7 @@ Then recreate the service:
 docker compose up -d --force-recreate --wait
 ```
 
-The server automatically detects `./web` relative to its `/app` working directory (`--web-dir` / `NNDESK_SERVER_WEB_DIR=/app/web` also works explicitly). Visit `https://<domain>/web/` in Caddy mode or `http://<server>:21116/web/` in direct mode.
+The server automatically detects `./web` relative to its `/app` working directory (`--web-dir` / `NNDESK_SERVER_WEB_DIR=/app/web` also works explicitly). Visit `https://<domain>/web/` in Caddy mode or `http://<server>:18080/web/` in direct mode.
 
 ## Data, Backup, Recovery, and Upgrades
 
@@ -293,10 +293,10 @@ docker compose start nndesk-server
 
 ### Linux `network_mode: host`
 
-On Linux, host networking makes the server bind directly to host ports `21116/tcp`, `3340/tcp`, `7842/udp`, `3478/udp`, and `3479/udp` without Docker port mapping. Use `network_mode: host` only if you understand these caveats:
+On Linux, host networking makes the server bind directly to host ports `18080/tcp`, `18443/tcp`, `19000/udp`, `19001/udp`, and `19002/udp` without Docker port mapping. Use `network_mode: host` only if you understand these caveats:
 
-- `ports:` is ignored under host networking, and `network_mode: host` is incompatible with the `proxy` network used by `compose.caddy.yaml`; `Caddyfile` upstream `nndesk-server:21116` will not resolve because there is no Docker DNS. Run Caddy/Nginx on the host instead and point it at `127.0.0.1:21116`.
-- In host mode, control the server bind with `NNDESK_SERVER_BIND` (for example `127.0.0.1:21116` behind a local reverse proxy, or `0.0.0.0:21116` for LAN). `NNDESK_HTTP_BIND` is only a Compose port-mapping variable and has no effect with host networking. Relay/QAD/STUN still bind wildcard addresses unless configured separately.
+- `ports:` is ignored under host networking, and `network_mode: host` is incompatible with the `proxy` network used by `compose.caddy.yaml`; `Caddyfile` upstream `nndesk-server:18080` will not resolve because there is no Docker DNS. Run Caddy/Nginx on the host instead and point it at `127.0.0.1:18080`.
+- In host mode, control the server bind with `NNDESK_SERVER_BIND` (for example `127.0.0.1:18080` behind a local reverse proxy, or `0.0.0.0:18080` for LAN). `NNDESK_HTTP_BIND` is only a Compose port-mapping variable and has no effect with host networking. Relay/QAD/STUN still bind wildcard addresses unless configured separately.
 - Minimal override example (Compose 2.24.4+):
 
   ```yaml
@@ -305,22 +305,22 @@ On Linux, host networking makes the server bind directly to host ports `21116/tc
       network_mode: host
       ports: !reset []
       environment:
-        NNDESK_SERVER_BIND: 127.0.0.1:21116
+        NNDESK_SERVER_BIND: 127.0.0.1:18080
   ```
 
   Apply it with `docker compose -f compose.yaml -f docker-compose.host.yaml up -d --wait` (keep the default bridge mode when using `compose.caddy.yaml`).
 
 ### Existing Dual-Domain Caddy/Nginx Reverse Proxy
 
-The server listens over plain HTTP for the API (`:21116`) and embedded relay (`:3340`), and also mounts same-origin `/relay` on `:21116`. If you already run a reverse proxy for two hostnames, keep it and forward to those ports:
+The server listens over plain HTTP for the API (`:18080`) and embedded relay (`:18443`), and also mounts same-origin `/relay` on `:18080`. If you already run a reverse proxy for two hostnames, keep it and forward to those ports:
 
 ```caddyfile
 api.example.com {
-    reverse_proxy 127.0.0.1:21116
+    reverse_proxy 127.0.0.1:18080
 }
 
 relay.example.com {
-    reverse_proxy 127.0.0.1:3340
+    reverse_proxy 127.0.0.1:18443
 }
 ```
 
@@ -333,7 +333,7 @@ server {
     server_name api.example.com;
 
     location / {
-        proxy_pass http://127.0.0.1:21116;
+        proxy_pass http://127.0.0.1:18080;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -345,7 +345,7 @@ server {
     server_name relay.example.com;
 
     location / {
-        proxy_pass http://127.0.0.1:3340;
+        proxy_pass http://127.0.0.1:18443;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
@@ -359,7 +359,7 @@ server {
 
 </details>
 
-Start the server with `--public-relay-url https://relay.example.com` (or `NNDESK_SERVER_PUBLIC_RELAY_URL`), configure `trusted_proxies` for your proxy's source CIDR, and enter `https://api.example.com` in [**nnDesk**](https://github.com/kongweiguang/nndesk) or [**nnDesk Mobile**](https://github.com/kongweiguang/nndesk-mobile). Both hostnames pointing to `:21116` also work through the same-origin `/relay` gateway. TLS reverse proxies cannot carry UDP: keep `7842/udp`, `3478/udp`, and `3479/udp` exposed on the server host and make sure the relay hostname resolves to it; the auto-generated QAD certificate includes the `PUBLIC_RELAY_URL` hostname in its SANs.
+Start the server with `--public-relay-url https://relay.example.com` (or `NNDESK_SERVER_PUBLIC_RELAY_URL`), configure `trusted_proxies` for your proxy's source CIDR, and enter `https://api.example.com` in [**nnDesk**](https://github.com/kongweiguang/nndesk) or [**nnDesk Mobile**](https://github.com/kongweiguang/nndesk-mobile). Both hostnames pointing to `:18080` also work through the same-origin `/relay` gateway. TLS reverse proxies cannot carry UDP: keep `19000/udp`, `19001/udp`, and `19002/udp` exposed on the server host and make sure the relay hostname resolves to it; the auto-generated QAD certificate includes the `PUBLIC_RELAY_URL` hostname in its SANs.
 
 ### Subnet Conflicts
 
@@ -377,7 +377,7 @@ The trusted proxy CIDR is derived automatically as `${NNDESK_CADDY_IP}/32`. Recr
 - **`请先在 .env 中设置 NNDESK_DOMAIN`**: `NNDESK_DOMAIN` is empty. Set it in `.env` before using `compose.caddy.yaml`.
 - **Caddy cannot obtain a certificate**: verify DNS `A`/`AAAA` for `NNDESK_DOMAIN` points to this host, TCP `80`/`443` are reachable and not occupied by another web server, and check `docker compose -f compose.yaml -f compose.caddy.yaml logs caddy`.
 - **Registration returns `403`**: check the response `error.code`: `registration_closed` means new registrations are disabled (Compose defaults to `REGISTRATION_MODE=closed`) — set `REGISTRATION_MODE=invite` with a non-empty `INVITE_CODE` (recommended) or `open` in `.env` and recreate the service; `invite_code_invalid` means the invite code is missing or wrong — run `grep '^INVITE_CODE=' .env` on the server to read the current code. Existing accounts can still sign in.
-- **Clients fall back to relayed traffic / no QAD or STUN**: check UDP `7842`/`3478`/`3479` in both the cloud security group and host firewall; confirm `curl https://<domain>/api/v1/health` returns `relay_url`, `relay_quic_port`, and `nat_discovery`. Set `PUBLIC_RELAY_URL` to the public host so the auto-generated QAD certificate SAN covers it; for translated UDP ports set `NNDESK_SERVER_PUBLIC_RELAY_QUIC_PORT` and `NNDESK_SERVER_PUBLIC_STUN_PORTS`, and inspect server logs for SAN warnings.
+- **Clients fall back to relayed traffic / no QAD or STUN**: check UDP `19000`/`19001`/`19002` in both the cloud security group and host firewall; confirm `curl https://<domain>/api/v1/health` returns `relay_url`, `relay_quic_port`, and `nat_discovery`. Set `PUBLIC_RELAY_URL` to the public host so the auto-generated QAD certificate SAN covers it; for translated UDP ports set `NNDESK_SERVER_PUBLIC_RELAY_QUIC_PORT` and `NNDESK_SERVER_PUBLIC_STUN_PORTS`, and inspect server logs for SAN warnings.
 - **Container stuck at `unhealthy`**: run `docker compose logs nndesk-server`; the healthcheck invokes `/usr/local/bin/nndesk-server --healthcheck` against the configured bind/port. Check for port conflicts and configuration validation failures.
 - **Permission errors on `/data`**: the container runs as `10001:10001` with `/data` mode `0700`. For a bind mount, run `sudo chown -R 10001:10001 ./data && sudo chmod 0700 ./data`; named volumes are initialized automatically.
 - **`/web/` returns `404`**: mount the nnDesk Web bundle at `/app/web:ro` (see [Optional: Mount nnDesk Web](#optional-mount-nndesk-web)) and confirm `index.html` exists in `./web`.

@@ -6,7 +6,7 @@
 ## 1. 职责与前置约定
 
 - **职责边界**：`nndesk-server` 仅提供账号认证、当前账号名下设备目录同步、在线心跳与可选内置 Iroh Relay 加密中继转发；**所有远程桌面音视频、键鼠控制与文件传输均在客户端之间通过 Iroh QUIC（TLS 1.3）端到端加密传输，服务端无法解密任何远程桌面负载**。
-- **基础地址**：默认监听 `http://0.0.0.0:21116`（生产建议前置 Caddy/Nginx 终止 HTTPS）。
+- **基础地址**：默认监听 `http://0.0.0.0:18080`（生产建议前置 Caddy/Nginx 终止 HTTPS）。
 - **数据编码**：全部请求与响应均为 `Content-Type: application/json; charset=utf-8`，单请求体上限 `64 KiB`。
 - **时间格式**：所有时间戳均为 UTC RFC 3339 字符串（如 `"2026-12-02T11:30:00Z"`）。
 - **认证头**：需鉴权的接口必须在 HTTP 头携带 `Authorization: Bearer <token>`；令牌由注册或登录接口返回（前缀 `nnds_`），服务端仅保存其 BLAKE3 哈希。
@@ -15,7 +15,7 @@
 
 ### 2.1 桌面受控端 / 一体端（`nndesk-desktop` / `nndesk-host`，`role = "host"`）
 
-1. 调用 `GET /api/v1/health` 探测连通性，读取 `relay_url`、`relay_quic_port`（UDP QAD 端口，默认 `7842`）、`relay_quic_cert_pem`（QAD 证书固定 PEM）与 `registration_mode`，自动配置 Iroh `RelayPolicy::Custom([relay_url])` 与自定义 QAD 端口/额外信任根证书（严禁跳过 TLS 校验）。支持新版发现协议的客户端可额外读取可选 `nat_discovery`（v2）获取显式对外 STUN 站点与逐中继 QAD 端点；旧客户端忽略该字段仍按旧字段工作。
+1. 调用 `GET /api/v1/health` 探测连通性，读取 `relay_url`、`relay_quic_port`（UDP QAD 端口，默认 `19000`）、`relay_quic_cert_pem`（QAD 证书固定 PEM）与 `registration_mode`，自动配置 Iroh `RelayPolicy::Custom([relay_url])` 与自定义 QAD 端口/额外信任根证书（严禁跳过 TLS 校验）。支持新版发现协议的客户端可额外读取可选 `nat_discovery`（v2）获取显式对外 STUN 站点与逐中继 QAD 端点；旧客户端忽略该字段仍按旧字段工作。
 2. 调用 `POST /api/v1/auth/register` 或 `POST /api/v1/auth/login` 获取 `token` 与 `expires_at`（客户端将 `token` 存入加密 `SecretVault`）。
 3. 应用启动后调用 `POST /api/v1/devices/register`（`os: "windows" | "macos" | "linux"`，`role` 可省略默认 `"host"`）将本机持久 `endpoint_id`、设备名、操作系统、当前中继与直连地址绑定到账号。
 4. 按推荐周期（如每 `30s`，严格小于服务端默认 `heartbeat_ttl = 90s`）调用 `POST /api/v1/devices/heartbeat` 续期在线态并上报最新直连地址。
@@ -102,8 +102,8 @@
   "version": "0.1.5",
   "relay_url": "https://relay.example.com",
   "embedded_relay_enabled": true,
-  "relay_quic_port": 7842,
-  "relay_stun_ports": [3478, 3479],
+  "relay_quic_port": 19000,
+  "relay_stun_ports": [19001, 19002],
   "relay_quic_cert_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
   "registration_mode": "open",
   "nat_discovery": {
@@ -112,13 +112,13 @@
       {
         "id": "embedded",
         "host": "relay.example.com",
-        "ports": [3478, 3479],
+        "ports": [19001, 19002],
         "supports_rfc5780": false
       },
       {
         "id": "cn-b",
         "host": "stun-b.example.com",
-        "ports": [3478, 3479],
+        "ports": [19001, 19002],
         "supports_rfc5780": true
       }
     ],
@@ -126,7 +126,7 @@
       {
         "relay_url": "https://relay.example.com",
         "host": "relay.example.com",
-        "port": 7842
+        "port": 19000
       }
     ]
   }
@@ -139,7 +139,7 @@
 | `version` | `string` | 服务端语义版本号 |
 | `relay_url` | `string \| null` | 客户端应连接的自定义 Iroh Relay 地址；若禁用内置中继且未配置 `--public-relay-url` 则为 `null` |
 | `embedded_relay_enabled` | `bool` | 是否启用了内置 `iroh-relay` |
-| `relay_quic_port` | `u16 \| null` | 内置 QUIC 地址发现（QAD）实际监听的 UDP 端口（默认 `7842`）；禁用内置中继或 `--disable-relay-quic` 时为 `null` |
+| `relay_quic_port` | `u16 \| null` | 内置 QUIC 地址发现（QAD）实际监听的 UDP 端口（默认 `19000`）；禁用内置中继或 `--disable-relay-quic` 时为 `null` |
 | `relay_stun_ports` | `[u16, u16] \| null` | RFC 5389 STUN 实际绑定的 `[主端口, 备用端口]`，独立于内置中继。显式关闭 STUN、或任一端口绑定失败时为 `null`。客户端应兼容旧版服务端缺少此字段。 |
 | `relay_quic_cert_pem` | `string \| null` | 内置 QUIC QAD 服务公钥证书 PEM，供客户端通过 `CaTlsConfig::embedded().with_extra_roots(...)` 执行精确证书固定校验，支持裸 IP 自建部署安全完成 UDP 打洞探测 |
 | `registration_mode` | `string` | `"open"` \| `"closed"` \| `"invite"` |
@@ -155,9 +155,9 @@
 
 > `nat_discovery` 中 `ports` / `host` 可显式配置为外部可达地址，以适配反向代理或 NAT 端口映射；未配置时 `ports` 回退为实际绑定端口，`host` 回退为中继 URL 主机名（再退到请求同源主机名或非通配监听 IP）。旧字段 `relay_quic_port` 与 `relay_stun_ports` 始终保留实际绑定端口语义，确保旧客户端兼容。`nat_discovery` 整体缺省时不输出该键。
 
-> **防火墙提示**：云服务器安全组/防火墙**必须放行 UDP 7842**（或自定义 `--relay-quic-bind` 端口），否则客户端无法通过自建服完成 QUIC 地址发现（QAD）与跨网 P2P UDP 打洞，只能退化为纯中继转发。
+> **防火墙提示**：云服务器安全组/防火墙**必须放行 UDP 19000**（或自定义 `--relay-quic-bind` 端口），否则客户端无法通过自建服完成 QUIC 地址发现（QAD）与跨网 P2P UDP 打洞，只能退化为纯中继转发。
 
-双端口 STUN 默认监听 `0.0.0.0:3478` 和 `0.0.0.0:3479`，与内置中继生命周期解耦：即使配置 `--disable-embedded-relay`，只要未显式关闭 STUN 仍会独立启动并通告。防火墙和安全组需放行 **UDP 3478、3479**；如使用 NAT 转发或不同外部端口，请通过 `--public-stun-host` / `--public-stun-ports` 配置 `nat_discovery` 中的外部可达值。客户端可从同一 UDP 套接字向服务端同一 IP 的两个端口发送 Binding 请求，比较观察到的映射端口差值。两次观测本身不足以确认 NAT 类型或预测下次分配。
+双端口 STUN 默认监听 `0.0.0.0:19001` 和 `0.0.0.0:19002`，与内置中继生命周期解耦：即使配置 `--disable-embedded-relay`，只要未显式关闭 STUN 仍会独立启动并通告。防火墙和安全组需放行 **UDP 19001、19002**；如使用 NAT 转发或不同外部端口，请通过 `--public-stun-host` / `--public-stun-ports` 配置 `nat_discovery` 中的外部可达值。客户端可从同一 UDP 套接字向服务端同一 IP 的两个端口发送 Binding 请求，比较观察到的映射端口差值。两次观测本身不足以确认 NAT 类型或预测下次分配。
 
 | CLI 参数 | 环境变量 | TOML 字段 |
 | --- | --- | --- |
@@ -165,7 +165,7 @@
 | `--stun-alt-bind` | `NNDESK_SERVER_STUN_ALT_BIND` | `stun_alt_bind` |
 | `--disable-embedded-stun` | `NNDESK_SERVER_DISABLE_EMBEDDED_STUN` | `disable_embedded_stun`（默认 `false`） |
 | `--public-stun-host` | `NNDESK_SERVER_PUBLIC_STUN_HOST` | `public_stun_host` |
-| `--public-stun-ports` | `NNDESK_SERVER_PUBLIC_STUN_PORTS` | `public_stun_ports`（两端口数组，如 `[3478, 3479]`） |
+| `--public-stun-ports` | `NNDESK_SERVER_PUBLIC_STUN_PORTS` | `public_stun_ports`（两端口数组，如 `[19001, 19002]`） |
 | `--public-relay-quic-host` | `NNDESK_SERVER_PUBLIC_RELAY_QUIC_HOST` | `public_relay_quic_host` |
 | `--public-relay-quic-port` | `NNDESK_SERVER_PUBLIC_RELAY_QUIC_PORT` | `public_relay_quic_port` |
 | `--extra-stun-site` | `NNDESK_SERVER_EXTRA_STUN_SITES` | `extra_stun_sites`（`id` / `host` / `ports` / `supports_rfc5780` 对象数组） |
@@ -404,7 +404,7 @@
 ## 5. 零安装 Web 托管、同源 `/relay` 路由与反代/CORS 配置
 
 - **零安装 Web 主控端（`/web/`）**：通过 `--web-dir <PATH>` / `NNDESK_SERVER_WEB_DIR` / TOML `web_dir` 挂载静态产物（未显式配置时自动按序探测 `./web` 与 `../nndesk-web/dist`）。`GET /web` 永久重定向至 `/web/`；静态服务精确返回 `.wasm` (`application/wasm`)、`.js` (`text/javascript; charset=utf-8`)、`.webmanifest` (`application/manifest+json; charset=utf-8`)、`ETag`（支持 `If-None-Match` 304 协商）、`X-Content-Type-Options: nosniff` 与 `Referrer-Policy: no-referrer`，对 HTML 页面额外下发 `X-Frame-Options: DENY` 与兼容 `'wasm-unsafe-eval'` 的同源 CSP，并严防目录穿越。
-- **主 HTTP 端口同源 `/relay` 代理**：当内置 `iroh-relay` 启用时，主 HTTP 端口自动挂载 `/relay`、`/relay/*`（含 WebSocket Upgrade 与 `/relay/ping`、`/relay/generate_204`）及 `/ping`、`/generate_204`，转发前剥离未授权客户端伪造的反代头并写入经 `trusted_proxies` 核验的真实客户端 IP；未显式配置 `--public-relay-url` 且中继监听通配地址时，`/api/v1/health` 自动结合请求 `Host` 与可信 `X-Forwarded-Proto` 推导同源 `http(s)://<host>/relay`，同时保留独立 `--relay-bind :3340` 100% 兼容桌面/移动端。
+- **主 HTTP 端口同源 `/relay` 代理**：当内置 `iroh-relay` 启用时，主 HTTP 端口自动挂载 `/relay`、`/relay/*`（含 WebSocket Upgrade 与 `/relay/ping`、`/relay/generate_204`）及 `/ping`、`/generate_204`，转发前剥离未授权客户端伪造的反代头并写入经 `trusted_proxies` 核验的真实客户端 IP；未显式配置 `--public-relay-url` 且中继监听通配地址时，`/api/v1/health` 自动结合请求 `Host` 与可信 `X-Forwarded-Proto` 推导同源 `http(s)://<host>/relay`，同时保留独立 `--relay-bind :18443` 100% 兼容桌面/移动端。
 - **注册与登录限流及可信反代**：`POST /api/v1/auth/register` 与 `/login` 统一经 `--trusted-proxy` 校验真实 `ClientIp`；`invite` 模式对错误邀请码施加指数退避防爆破，`open` 模式按单 IP 滑动窗口限流（默认每 15 分钟最多 10 次）防 Argon2id CPU 洪泛。
 - **受控 CORS**：通过 `--cors-allow-origin <ORIGIN|*>` / `NNDESK_SERVER_CORS_ALLOW_ORIGINS` / TOML `cors_allow_origins` 为独立静态 CDN 部署的 `nndesk-web` 放行 `/api/v1/*` 跨域与 `OPTIONS` 预检请求（默认关闭）。
 - **后台自维**：服务端启动及后台周期任务自动回收过期/已吊销 `sessions` 记录（每 15 分钟），并巡检自签名 QAD 证书剩余有效期（`< 7 天` 或已过期时自动重签并原子同步至 QUIC 服务端与 `/api/v1/health`）。
@@ -413,13 +413,13 @@
 
 ```powershell
 # 1. 启动本地服务端（开放注册 + 内置 Iroh Relay）
-cargo run -- --bind 127.0.0.1:21116 --relay-bind 127.0.0.1:3340 --data-dir ./tmp-data
+cargo run -- --bind 127.0.0.1:18080 --relay-bind 127.0.0.1:18443 --data-dir ./tmp-data
 
 # 2. 探测健康检查与自发现中继地址
-curl.exe -s http://127.0.0.1:21116/api/v1/health
+curl.exe -s http://127.0.0.1:18080/api/v1/health
 
 # 3. 注册账号并换取 Bearer Token
-curl.exe -s -X POST http://127.0.0.1:21116/api/v1/auth/register `
+curl.exe -s -X POST http://127.0.0.1:18080/api/v1/auth/register `
   -H "Content-Type: application/json" `
   -d '{"username":"demo","password":"DemoPassword!123"}'
 ```

@@ -250,7 +250,7 @@ async fn embedded_relay_qad_advertises_cert_and_reports_observed_addr()
         bind: SocketAddr::from(([127, 0, 0, 1], 0)),
         data_dir: dir.path().to_path_buf(),
         relay_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
-        public_relay_url: Some("http://127.0.0.1:3340".to_owned()),
+        public_relay_url: Some("http://127.0.0.1:18443".to_owned()),
         disable_embedded_relay: false,
         relay_quic_bind: SocketAddr::from(([127, 0, 0, 1], 0)),
         disable_relay_quic: false,
