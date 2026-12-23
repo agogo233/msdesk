@@ -7,7 +7,7 @@
 
 services:
   nndesk-home-relay:
-    image: ghcr.io/kongweiguang/nndesk-server:${NNDESK_VERSION:-latest}
+    image: ghcr.io/agogo233/msdesk-server:${NNDESK_VERSION:-latest}
     restart: unless-stopped
     stop_grace_period: 20s
     # host 网络下端口由进程绑定决定（18080/18443/19000），不需要 ports 映射。

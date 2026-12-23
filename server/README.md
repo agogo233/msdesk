@@ -24,7 +24,7 @@
 
 ## Core Capabilities
 
-- **Container-First Self-Hosting**: Multi-architecture images (`linux/amd64`, `linux/arm64`) at `ghcr.io/kongweiguang/nndesk-server`, fixed non-root UID/GID `10001:10001`, built-in `--healthcheck`, persistent `/data` volume, and a single-domain automatic HTTPS Compose + Caddy overlay.
+- **Container-First Self-Hosting**: Multi-architecture images (`linux/amd64`, `linux/arm64`) at `ghcr.io/agogo233/msdesk-server`, fixed non-root UID/GID `10001:10001`, built-in `--healthcheck`, persistent `/data` volume, and a single-domain automatic HTTPS Compose + Caddy overlay.
 - **Account Auth &amp; Hardened Security**: `Argon2id v19` password hashing, random 32-byte `nnds_` Bearer tokens (stored only as `BLAKE3` digests with automatic expired/revoked session purge), namespaced rate limiters with IPv6 `/64` grouping for login &amp; registration (checking duplicate username `409` before deducting quota), `open / closed / invite` registration modes, trusted reverse-proxy CIDR matching (`--trusted-proxy`), and controlled CORS (`--cors-allow-origin`).
 - **Multi-Device Directory &amp; Cross-Client Trust**: Bundled SQLite (WAL + foreign keys + automatic schema v2 migrations) persists desktop hosts (`role = "host"`) and browser/mobile controllers (`role = "controller"`). Tracks online status via `heartbeat_ttl`, enforces strict cross-account isolation, distributes `controller_endpoint_ids` for passwordless same-account trust across `nnDesk`, `nnDesk Web`, and `nnDesk Mobile`, and protects real hostnames from placeholder overwrites.
 - **Same-Origin Web Hosting &amp; `/relay` Gateway**: Mounts the static [**nnDesk Web**](https://github.com/kongweiguang/nndesk-web) WASM bundle under `/web/` via `--web-dir` with strict security headers, `ETag / 304`, and `no-cache` asset hygiene, while reverse-proxying HTTP &amp; WebSocket `/relay` on the same port with forged proxy-header stripping — enabling single-domain HTTPS deployment with zero CORS friction.
@@ -37,7 +37,7 @@
 
 ### Option 1: Docker (Recommended)
 
-Images are published on GHCR as `ghcr.io/kongweiguang/nndesk-server` for both `linux/amd64` and `linux/arm64`. Docker Compose reads deployment settings from `.env` in the repository directory (see [.env.example](.env.example)).
+Images are published on GHCR as `ghcr.io/agogo233/msdesk-server` for both `linux/amd64` and `linux/arm64`. Docker Compose reads deployment settings from `.env` in the repository directory (see [.env.example](.env.example)).
 
 #### Single Host / LAN
 
@@ -108,14 +108,14 @@ What the overlay does:
   - `X.Y`: only moved by the highest stable patch release on that `major.minor` line.
   - `latest`: only moved by the highest stable release across all stable `v*` tags.
   - Prereleases never update `X.Y` or `latest`, and re-running an older tag never rolls either tag back.
-- **Production pinning**: set `NNDESK_VERSION=v0.1.6` (replace with the desired release) and pull `ghcr.io/kongweiguang/nndesk-server:v0.1.6`.
+- **Production pinning**: set `NNDESK_VERSION=v0.1.6` (replace with the desired release) and pull `ghcr.io/agogo233/msdesk-server:v0.1.6`.
 
 ### Option 2: Download Prebuilt Binary
 
 Download prebuilt release archives for **Linux (`x86_64`)**, **Linux (`aarch64`)**, **macOS (`aarch64`)**, and **Windows (`x86_64`)** from [**GitHub Releases**](https://github.com/kongweiguang/nndesk-server/releases). Every archive includes `nndesk-server`, `README.md`, `docs/api.md`, and `LICENSE`; verify downloads with `SHA256SUMS.txt`. Docker users can also pull the multi-arch image directly:
 
 ```bash
-docker pull ghcr.io/kongweiguang/nndesk-server:v0.1.6
+docker pull ghcr.io/agogo233/msdesk-server:v0.1.6
 ```
 
 ### Option 3: Build and Run from Source

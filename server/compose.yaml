@@ -2,7 +2,7 @@
 # 单机开箱版 Compose：默认仅在本机回环地址暴露 HTTP API，UDP QAD/STUN 端口直接发布。
 services:
   nndesk-server:
-    image: ghcr.io/kongweiguang/nndesk-server:${NNDESK_VERSION:-latest}
+    image: ghcr.io/agogo233/msdesk-server:${NNDESK_VERSION:-latest}
     restart: unless-stopped
     stop_grace_period: 20s
     security_opt:

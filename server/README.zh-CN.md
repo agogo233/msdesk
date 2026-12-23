@@ -24,7 +24,7 @@
 
 ## 核心能力
 
-- **容器化开箱部署**：`ghcr.io/kongweiguang/nndesk-server` 提供 `linux/amd64` 与 `linux/arm64` 多架构镜像，固定非 root 用户/组 `10001:10001`，内置 `--healthcheck`、持久化 `/data` 卷，并提供单域名自动 HTTPS 的 Compose + Caddy 覆盖方案。
+- **容器化开箱部署**：`ghcr.io/agogo233/msdesk-server` 提供 `linux/amd64` 与 `linux/arm64` 多架构镜像，固定非 root 用户/组 `10001:10001`，内置 `--healthcheck`、持久化 `/data` 卷，并提供单域名自动 HTTPS 的 Compose + Caddy 覆盖方案。
 - **账号与安全加固**：`Argon2id v19` 密码哈希、随机 32 字节 `nnds_` Bearer Token（仅落盘 `BLAKE3` 摘要并自动定期回收过期/吊销会话）、命名空间隔离与 IPv6 `/64` 归并的登录/注册防爆破限流（注册重名 `409` 前置校验免扣配额）、`open / closed / invite` 注册模式、可信反向代理 CIDR 白名单（`--trusted-proxy`）与受控 CORS（`--cors-allow-origin`）。
 - **多端设备簿与跨端免密信任**：内置 SQLite（bundled WAL + 外键 + schema v2 自动迁移），同时支持桌面受控主机（`role = "host"`）与移动端/浏览器主控设备（`role = "controller"`）；基于 `heartbeat_ttl` 判定在线状态、严格隔离跨账号访问，下发 `controller_endpoint_ids` 实现 `nnDesk`、`nnDesk Web` 与 `nnDesk Mobile` 同账号免密信任，并防止占位名称或短哈希覆盖真实主机名。
 - **同源 Web 托管与 `/relay` 代理网关**：通过 `--web-dir` 在 `/web/` 直接托管 [**nnDesk Web**](https://github.com/kongweiguang/nndesk-web) 静态 WASM 包（附严格安全头、`ETag / 304` 与防错配缓存控制），同时在主端口同源反代 `/relay` HTTP 与 WebSocket 流量并清洗伪造反代头，单域名单端口即可 HTTPS 开箱运行。
@@ -37,7 +37,7 @@
 
 ### 方式一：Docker 部署（推荐）
 
-镜像已发布至 GHCR：`ghcr.io/kongweiguang/nndesk-server`，同时支持 `linux/amd64` 与 `linux/arm64`。Docker Compose 从仓库目录下的 `.env` 读取配置（字段说明见 [.env.example](.env.example)）。
+镜像已发布至 GHCR：`ghcr.io/agogo233/msdesk-server`，同时支持 `linux/amd64` 与 `linux/arm64`。Docker Compose 从仓库目录下的 `.env` 读取配置（字段说明见 [.env.example](.env.example)）。
 
 #### 单机 / 局域网快速启动
 
@@ -108,14 +108,14 @@ docker compose -f compose.yaml -f compose.caddy.yaml up -d --wait
   - `X.Y`：仅由该 `major.minor` 分支上最高的稳定补丁版本推进。
   - `latest`：仅由全仓库所有稳定 `v*` 标签中最高版本推进。
   - 预发布版本不会推进 `X.Y` 或 `latest`；重跑历史旧标签也不会让二者回退。
-- **生产锁定版本**：将 `.env` 中 `NNDESK_VERSION` 固定为如 `v0.1.6`，并拉取 `ghcr.io/kongweiguang/nndesk-server:v0.1.6`。
+- **生产锁定版本**：将 `.env` 中 `NNDESK_VERSION` 固定为如 `v0.1.6`，并拉取 `ghcr.io/agogo233/msdesk-server:v0.1.6`。
 
 ### 方式二：下载预编译二进制
 
 前往 [**GitHub Releases**](https://github.com/kongweiguang/nndesk-server/releases) 下载 **Linux (`x86_64`)**、**Linux (`aarch64`)**、**macOS (`aarch64`)** 或 **Windows (`x86_64`)** 预编译压缩包。每个归档均包含 `nndesk-server`、`README.md`、`docs/api.md` 与 `LICENSE`，请使用 `SHA256SUMS.txt` 校验完整性。Docker 用户也可以直接拉取多架构镜像：
 
 ```bash
-docker pull ghcr.io/kongweiguang/nndesk-server:v0.1.6
+docker pull ghcr.io/agogo233/msdesk-server:v0.1.6
 ```
 
 ### 方式三：从源码编译并运行
