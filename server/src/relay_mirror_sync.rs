@@ -97,17 +97,16 @@ pub async fn sync_once(
         .json()
         .await
         .map_err(|err| ServerError::Internal(format!("解析设备快照响应失败：{err}")))?;
-    let entries = payload
-        .devices
-        .into_iter()
-        .map(|entry| RelayMirrorEntry {
-            endpoint_id: entry.endpoint_id,
+    // 上游数据异常（重复端点）时保留首条标记，避免整表替换事务因主键冲突回滚。
+    let mut by_endpoint = std::collections::BTreeMap::new();
+    for entry in payload.devices {
+        let mirror = RelayMirrorEntry {
+            endpoint_id: entry.endpoint_id.clone(),
             disabled: entry.disabled,
-        })
-        // 上游数据异常（重复端点）时保留首条标记，避免整表替换事务因主键冲突回滚。
-        .collect::<std::collections::BTreeMap<String, RelayMirrorEntry>>()
-        .into_values()
-        .collect();
+        };
+        by_endpoint.entry(entry.endpoint_id).or_insert(mirror);
+    }
+    let entries: Vec<RelayMirrorEntry> = by_endpoint.into_values().collect();
     let written = store
         .replace_relay_mirror(entries, Utc::now())
         .await?;

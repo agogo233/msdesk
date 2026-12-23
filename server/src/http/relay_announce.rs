@@ -87,8 +87,13 @@ impl RelayAnnouncementRegistry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let announcement = guard.as_ref()?;
-        announcement.updated_at + chrono::TimeDelta::seconds(self.ttl.as_secs() as i64) > now
-            .then(|| announcement.clone())
+        let fresh_until =
+            announcement.updated_at + chrono::TimeDelta::seconds(self.ttl.as_secs() as i64);
+        if fresh_until > now {
+            Some(announcement.clone())
+        } else {
+            None
+        }
     }
 
     /// 返回当前通告（无论是否过期），供诊断与测试观测。

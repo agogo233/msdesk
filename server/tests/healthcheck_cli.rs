@@ -231,7 +231,10 @@ async fn binary_healthcheck_succeeds_against_live_server_without_startup_side_ef
 /// 验证纯函数在 IPv4-mapped IPv6 与 IPv6 具体地址上的规范化映射保持协议一致。
 #[test]
 fn healthcheck_target_addr_keeps_specific_ipv6_and_maps_ipv4_mapped_wildcard() {
-    let specific_v6 = SocketAddr::new(IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap()), 19000);
+    let specific_v6 = SocketAddr::new(
+        IpAddr::V6("2001:db8::1".parse::<Ipv6Addr>().unwrap()),
+        19000,
+    );
     assert_eq!(healthcheck_target_addr(specific_v6), specific_v6);
     let mapped_wildcard =
         SocketAddr::new(IpAddr::V6(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped()), 18080);

@@ -2069,6 +2069,7 @@ dependencies = [
  "clap",
  "futures-util",
  "getrandom 0.4.3",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-util",

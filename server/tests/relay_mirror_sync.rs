@@ -8,14 +8,11 @@
 use std::{net::SocketAddr, time::Duration};
 
 use nndesk_server::{
-    config::ServerConfig,
-    relay_mirror_sync::sync_once,
-    security::PasswordHashParams,
-    storage::SqliteStore,
-    RunningServer,
+    RunningServer, config::ServerConfig, relay_mirror_sync::sync_once,
+    security::PasswordHashParams, storage::SqliteStore,
 };
 use reqwest::{Client, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 /// 构造带管理令牌与 10 秒通告 TTL 的隔离测试服务端配置。
@@ -71,7 +68,10 @@ async fn register_user_and_device(
         .await?;
     assert_eq!(login.status(), StatusCode::OK, "登录应成功");
     let token: Value = login.json().await?;
-    let token = token["token"].as_str().expect("登录响应缺少 token").to_owned();
+    let token = token["token"]
+        .as_str()
+        .expect("登录响应缺少 token")
+        .to_owned();
 
     let register = client
         .post(format!("{base}/api/v1/devices/register"))
@@ -92,15 +92,20 @@ async fn register_user_and_device(
 /// 注册表新鲜度窗口由 `RelayAnnouncementRegistry` 单元逻辑与 120s 默认 TTL 保证。
 #[tokio::test]
 #[ignore = "依赖真实时钟推进 11 秒，时间敏感；TTL 回退逻辑由本地手动验证"]
-async fn announce_updates_health_and_fails_over_after_ttl()
--> Result<(), Box<dyn std::error::Error>> {
+async fn announce_updates_health_and_fails_over_after_ttl() -> Result<(), Box<dyn std::error::Error>>
+{
     let dir = TempDir::new()?;
     let server = start_admin_server(&dir, Some("admin-token-01".to_owned())).await?;
     let base = server.http_base_url();
     let client = test_http_client()?;
 
     // 未注册通告前：健康检查回退内置通告地址。
-    let health: Value = client.get(format!("{base}/api/v1/health")).send().await?.json().await?;
+    let health: Value = client
+        .get(format!("{base}/api/v1/health"))
+        .send()
+        .await?
+        .json()
+        .await?;
     assert_eq!(health["relay_url"], "https://relay.embedded.example");
 
     // 注册外部中继通告（家宽视角的上报载荷）。
@@ -118,14 +123,24 @@ async fn announce_updates_health_and_fails_over_after_ttl()
     assert_eq!(response.status(), StatusCode::OK, "通告注册应成功");
 
     // 通告新鲜：整组接管（地址、QAD 端口、QAD 证书同源切换）。
-    let health: Value = client.get(format!("{base}/api/v1/health")).send().await?.json().await?;
+    let health: Value = client
+        .get(format!("{base}/api/v1/health"))
+        .send()
+        .await?
+        .json()
+        .await?;
     assert_eq!(health["relay_url"], "http://gw.home.ddns.example:39210");
     assert_eq!(health["relay_quic_port"], 41881);
     assert_eq!(health["relay_quic_cert_pem"], cert_pem);
 
     // 等待通告超出 10 秒新鲜度上限后，整组回退内置中继地址。
     tokio::time::sleep(Duration::from_secs(11)).await;
-    let health: Value = client.get(format!("{base}/api/v1/health")).send().await?.json().await?;
+    let health: Value = client
+        .get(format!("{base}/api/v1/health"))
+        .send()
+        .await?
+        .json()
+        .await?;
     assert_eq!(health["relay_url"], "https://relay.embedded.example");
 
     server.shutdown().await?;
@@ -133,8 +148,7 @@ async fn announce_updates_health_and_fails_over_after_ttl()
 }
 
 #[tokio::test]
-async fn announce_rejects_bad_tokens_and_rate_limits()
--> Result<(), Box<dyn std::error::Error>> {
+async fn announce_rejects_bad_tokens_and_rate_limits() -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDir::new()?;
     let server = start_admin_server(&dir, Some("admin-token-01".to_owned())).await?;
     let base = server.http_base_url();
@@ -160,7 +174,11 @@ async fn announce_rejects_bad_tokens_and_rate_limits()
         .json(&json!({ "relay_url": "http://gw.example:1", "relay_quic_port": 1, "relay_quic_cert_pem": "x" }))
         .send()
         .await?;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN, "未启用管理端点时应 403");
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "未启用管理端点时应 403"
+    );
 
     // 全局限流：60 秒窗口 120 次配额耗尽后 429。
     let dir3 = TempDir::new()?;
@@ -181,7 +199,11 @@ async fn announce_rejects_bad_tokens_and_rate_limits()
             .await?
             .status();
     }
-    assert_eq!(last_status, StatusCode::TOO_MANY_REQUESTS, "第 121 次应触发 429");
+    assert_eq!(
+        last_status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "第 121 次应触发 429"
+    );
 
     server2.shutdown().await?;
     server3.shutdown().await?;
@@ -204,10 +226,11 @@ async fn snapshot_lists_all_registered_endpoints_with_disable_flags()
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let payload: Value = response.json().await?;
-    let devices = payload["devices"].as_array().expect("快照应包含 devices 数组");
+    let devices = payload["devices"]
+        .as_array()
+        .expect("快照应包含 devices 数组");
     assert!(devices.iter().any(|entry| {
-        entry["endpoint_id"]
-            == "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
+        entry["endpoint_id"] == "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
             && entry["disabled"] == false
     }));
 
@@ -217,7 +240,10 @@ async fn snapshot_lists_all_registered_endpoints_with_disable_flags()
         .send()
         .await?;
     assert!(
-        matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+        matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
         "未携带管理令牌应被拒绝"
     );
 
@@ -239,10 +265,13 @@ async fn mirror_sync_once_replaces_table_and_keeps_old_on_failure()
     let store = SqliteStore::open(mirror_dir.path().join("mirror.db").as_path())?;
     let written = sync_once(&store, &base, "admin-token-01").await?;
     assert!(written >= 1, "至少同步到一条设备记录");
-    assert!(store.mirror_find_active(
-        "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".to_owned()
-    )
-    .await?);
+    assert!(
+        store
+            .mirror_find_active(
+                "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".to_owned()
+            )
+            .await?
+    );
 
     // 同步失败（错误基址）时保留旧镜像继续服务。
     let result = sync_once(&store, "http://127.0.0.1:1", "admin-token-01").await;

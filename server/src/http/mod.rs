@@ -209,16 +209,11 @@ async fn health_handler(
     // 外部（家宽）中继通告在新鲜度窗口内整组接管下放材料（地址、QAD 端口与 QAD 证书同源切换）；
     // 超时时整组回退内置中继，避免地址与证书错配导致客户端 TLS 校验失败。
     // 通告新鲜期不把主服务端 STUN 站点拼到家宽主机上（必然不可达），`nat_discovery` 仅下发通告 QAD 端点。
+    // 通告地址经 `validate_relay_url_str` 校验必含主机名。
     let announcement_active = state.relay_announcement.fresh(Utc::now()).is_some();
     let (relay_url, qad) = match state.relay_announcement.fresh(Utc::now()) {
         Some(announcement) => {
             let host = url_host(&announcement.relay_url).unwrap_or_default();
-            if host.is_empty() {
-                return (
-                    None,
-                    None,
-                );
-            }
             (
                 Some(announcement.relay_url.clone()),
                 Some(QadAdvertisement {

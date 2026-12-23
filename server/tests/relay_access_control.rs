@@ -5,11 +5,7 @@
 //!
 //! @author kongweiguang
 
-use std::{
-    net::SocketAddr,
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use chrono::Utc;
 use iroh::PublicKey;
@@ -33,7 +29,9 @@ fn make_request(endpoint: &str, token: Option<&str>) -> ClientRequest {
     if let Some(token) = token {
         request.headers_mut().insert(
             http::header::AUTHORIZATION,
-            format!("Bearer {token}").parse().expect("合法 Authorization 头"),
+            format!("Bearer {token}")
+                .parse()
+                .expect("合法 Authorization 头"),
         );
     }
     ClientRequest::new(endpoint_id, ProtocolVersion::V1, request.into_parts().0)
@@ -58,7 +56,9 @@ async fn store_with_device(
     dir: &TempDir,
     endpoint: &str,
 ) -> Result<Arc<SqliteStore>, Box<dyn std::error::Error>> {
-    let store = Arc::new(SqliteStore::open(dir.path().join("nndesk-server.db").as_path())?);
+    let store = Arc::new(SqliteStore::open(
+        dir.path().join("nndesk-server.db").as_path(),
+    )?);
     let now = Utc::now();
     let user = store
         .create_user("alice".to_owned(), "phc-fixture-hash".to_owned(), now)
@@ -94,7 +94,10 @@ async fn none_mode_keeps_historical_allow_all_behavior() {
     let control = RelayAccessControl::none();
     let endpoint = "aa".repeat(32);
     let granted = AccessControl::on_connect(&control, &make_request(&endpoint, None)).await;
-    assert!(matches!(granted, Access::Allow), "none 模式必须全放行：{granted:?}");
+    assert!(
+        matches!(granted, Access::Allow),
+        "none 模式必须全放行：{granted:?}"
+    );
 }
 
 #[test]
@@ -122,10 +125,17 @@ fn token_constant_time_compare_matches_only_exact_secret() {
 #[tokio::test]
 async fn token_mode_admits_valid_secret_and_denies_others() {
     let control = RelayAccessControl::token("nndesk-relay-secret-01".to_owned());
-    let endpoint = "ab".repeat(32);
+    let endpoint = "ad".repeat(32);
 
-    let granted = AccessControl::on_connect(&control, &make_request(&endpoint, Some("nndesk-relay-secret-01"))).await;
-    assert!(matches!(granted, Access::Allow), "正确密钥应放行：{granted:?}");
+    let granted = AccessControl::on_connect(
+        &control,
+        &make_request(&endpoint, Some("nndesk-relay-secret-01")),
+    )
+    .await;
+    assert!(
+        matches!(granted, Access::Allow),
+        "正确密钥应放行：{granted:?}"
+    );
 
     let denied = AccessControl::on_connect(&control, &make_request(&endpoint, Some("wrong"))).await;
     assert!(
@@ -146,15 +156,16 @@ async fn device_mode_local_directory_admits_registered_endpoint() {
     let control = RelayAccessControl::device(Arc::clone(&store), false);
 
     let granted = AccessControl::on_connect(&control, &make_request(&endpoint, None)).await;
-    assert!(matches!(granted, Access::Allow), "已登记端点应放行：{granted:?}");
+    assert!(
+        matches!(granted, Access::Allow),
+        "已登记端点应放行：{granted:?}"
+    );
 }
 
 #[tokio::test]
 async fn device_mode_denies_unknown_endpoint_fail_closed() {
     let dir = TempDir::new().unwrap();
-    let store = Arc::new(
-        SqliteStore::open(dir.path().join("nndesk-server.db").as_path()).unwrap(),
-    );
+    let store = Arc::new(SqliteStore::open(dir.path().join("nndesk-server.db").as_path()).unwrap());
     let control = RelayAccessControl::device(Arc::clone(&store), false);
     let stranger = "bb".repeat(32);
 
@@ -221,7 +232,10 @@ async fn device_mode_denies_endpoint_of_disabled_user() {
 
     let control = RelayAccessControl::device(Arc::clone(&store), false);
     let granted = AccessControl::on_connect(&control, &make_request(&active_endpoint, None)).await;
-    assert!(matches!(granted, Access::Allow), "正常账号设备应放行：{granted:?}");
+    assert!(
+        matches!(granted, Access::Allow),
+        "正常账号设备应放行：{granted:?}"
+    );
     let denied = AccessControl::on_connect(&control, &make_request(&disabled_endpoint, None)).await;
     assert!(
         matches!(denied, Access::Deny { .. }),
@@ -232,13 +246,11 @@ async fn device_mode_denies_endpoint_of_disabled_user() {
 #[tokio::test]
 async fn device_mode_mirror_source_queries_mirror_table() {
     let dir = TempDir::new().unwrap();
-    let store = Arc::new(
-        SqliteStore::open(dir.path().join("nndesk-server.db").as_path()).unwrap(),
-    );
+    let store = Arc::new(SqliteStore::open(dir.path().join("nndesk-server.db").as_path()).unwrap());
 
     // 空镜像表：全部拒绝（fail-closed）。
     let control = RelayAccessControl::device(Arc::clone(&store), true);
-    let stranger = "dd".repeat(32);
+    let stranger = "bc".repeat(32);
     let denied = AccessControl::on_connect(&control, &make_request(&stranger, None)).await;
     assert!(
         matches!(denied, Access::Deny { .. }),
@@ -264,7 +276,10 @@ async fn device_mode_mirror_source_queries_mirror_table() {
         .await
         .unwrap();
     let granted = AccessControl::on_connect(&control, &make_request(&active, None)).await;
-    assert!(matches!(granted, Access::Allow), "镜像放行条目应放行：{granted:?}");
+    assert!(
+        matches!(granted, Access::Allow),
+        "镜像放行条目应放行：{granted:?}"
+    );
     let still_denied = AccessControl::on_connect(&control, &make_request(&stranger, None)).await;
     assert!(
         matches!(still_denied, Access::Deny { .. }),
@@ -293,16 +308,17 @@ async fn mirror_replace_is_atomic_and_exposes_last_synced() {
     assert!(store.mirror_find_active("ef".repeat(32)).await.unwrap());
 
     // 空快照清空全表（上游账号全被禁用场景），查询回到拒绝。
-    store.replace_relay_mirror(Vec::new(), Utc::now()).await.unwrap();
+    store
+        .replace_relay_mirror(Vec::new(), Utc::now())
+        .await
+        .unwrap();
     assert!(!store.mirror_find_active("ef".repeat(32)).await.unwrap());
 }
 
 #[tokio::test]
 async fn failure_gate_blocks_burst_unknown_endpoints() {
     let dir = TempDir::new().unwrap();
-    let store = Arc::new(
-        SqliteStore::open(dir.path().join("nndesk-server.db").as_path()).unwrap(),
-    );
+    let store = Arc::new(SqliteStore::open(dir.path().join("nndesk-server.db").as_path()).unwrap());
     let control = RelayAccessControl::device(Arc::clone(&store), false);
     let stranger = "bb".repeat(32);
 
@@ -312,7 +328,9 @@ async fn failure_gate_blocks_burst_unknown_endpoints() {
         last = AccessControl::on_connect(&control, &make_request(&stranger, None)).await;
     }
     match last {
-        Access::Deny { reason: Some(reason) } => {
+        Access::Deny {
+            reason: Some(reason),
+        } => {
             assert!(
                 reason.contains("频繁") || reason.contains("未登记"),
                 "超限拒绝应携带可识别原因：{reason}"
@@ -339,13 +357,13 @@ fn mirror_sync_and_announcement_bounds_are_validated() {
 
     // 同步间隔低于下限拒绝；通告新鲜度上限低于下限拒绝。
     config.relay_mirror_interval = Duration::from_secs(5);
-    assert!(config.validate().is_err(), "镜像同步间隔低于 10s 应拒绝启动");
-    config.relay_mirror_interval = Duration::from_secs(30);
-    config.relay_announcement_ttl = Duration::from_secs(5);
     assert!(
         config.validate().is_err(),
-        "通告新鲜度低于 10s 应拒绝启动"
+        "镜像同步间隔低于 10s 应拒绝启动"
     );
+    config.relay_mirror_interval = Duration::from_secs(30);
+    config.relay_announcement_ttl = Duration::from_secs(5);
+    assert!(config.validate().is_err(), "通告新鲜度低于 10s 应拒绝启动");
     config.relay_announcement_ttl = Duration::from_secs(120);
     assert!(config.validate().is_ok());
 }
