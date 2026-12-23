@@ -165,10 +165,8 @@ jobs:
             platform: linux-x86_64
             docker_platform: linux/amd64
             arch: amd64
-          - os: ubuntu-24.04-arm
-            platform: linux-aarch64
-            docker_platform: linux/arm64
-            arch: arm64
+          # 仅发布 linux/amd64（如需 arm64：加回 ubuntu-24.04-arm 条目并恢复
+          # merge-manifest 多架构合成，参见 git 历史）。
     steps:
       - name: Checkout release tag
         uses: actions/checkout@v4
@@ -295,15 +293,24 @@ jobs:
           assert payload.get("status") == "ok", payload
           PY
 
-      - name: Push runtime image by digest
-        id: push
+      - name: Push runtime image (latest only)
         uses: docker/build-push-action@v6
         with:
           context: server
           file: server/Dockerfile
           target: runtime
           platforms: ${{ matrix.docker_platform }}
-          outputs: "type=image,name=ghcr.io/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true"
+          push: true
+          tags: ghcr.io/${{ env.IMAGE_NAME }}:latest
+          labels: |
+            org.opencontainers.image.title=nnDesk Server
+            org.opencontainers.image.description=Self-hosted account, device directory, and embedded Iroh Relay server for NNDesk.
+            org.opencontainers.image.source=https://github.com/${{ env.IMAGE_NAME }}
+            org.opencontainers.image.authors=kongweiguang
+            org.opencontainers.image.licenses=GPL-3.0-or-later
+            org.opencontainers.image.version=${{ needs.resolve-release.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.resolve-release.outputs.commit }}
+            org.opencontainers.image.created=${{ needs.resolve-release.outputs.created }}
           build-args: |
             IMAGE_VERSION=${{ needs.resolve-release.outputs.version }}
             IMAGE_REVISION=${{ needs.resolve-release.outputs.commit }}
@@ -312,26 +319,14 @@ jobs:
           provenance: false
           sbom: false
 
-      - name: Save image digest
-        shell: bash
-        env:
-          ARCH: ${{ matrix.arch }}
-          DIGEST: ${{ steps.push.outputs.digest }}
-        run: |
-          set -euo pipefail
-          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "unexpected image digest: $DIGEST" >&2
-            exit 1
-          fi
-          mkdir -p dist/digest
-          printf '%s\n' "$DIGEST" > "dist/digest/${ARCH}.digest"
-
-      - name: Upload image digest
-        uses: actions/upload-artifact@v4
+      - name: Delete old image versions (keep only newest latest)
+        # 只保留当前最新：连同旧的带 tag 版本一并删除。
+        uses: actions/delete-package-versions@v5
         with:
-          name: image-digest-${{ matrix.arch }}
-          path: server/dist/digest/${{ matrix.arch }}.digest
-          if-no-files-found: error
+          package-name: msdesk-server
+          package-type: container
+          min-versions-to-keep: 1
+          delete-only-untagged-versions: 'false'
 
   build-other:
     name: Build Other (${{ matrix.platform }})
@@ -428,87 +423,11 @@ jobs:
           path: server/dist/*
           if-no-files-found: error
 
-  merge-manifest:
-    name: Merge Multi-Arch Image Manifest
-    needs: [resolve-release, build-linux]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Download image digests
-        uses: actions/download-artifact@v4
-        with:
-          path: digests
-          pattern: image-digest-*
-          merge-multiple: true
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Create and push multi-arch manifest
-        shell: bash
-        env:
-          TAG: ${{ needs.resolve-release.outputs.tag }}
-          VERSION: ${{ needs.resolve-release.outputs.version }}
-          IS_PRERELEASE: ${{ needs.resolve-release.outputs.is_prerelease }}
-          PUBLISH_LATEST: ${{ needs.resolve-release.outputs.publish_latest }}
-          PUBLISH_MINOR: ${{ needs.resolve-release.outputs.publish_minor }}
-          MINOR_TAG: ${{ needs.resolve-release.outputs.minor_tag }}
-          COMMIT: ${{ needs.resolve-release.outputs.commit }}
-          CREATED: ${{ needs.resolve-release.outputs.created }}
-        run: |
-          set -euo pipefail
-          image="ghcr.io/${IMAGE_NAME}"
-          sources=()
-          for arch in amd64 arm64; do
-            digest_file="digests/${arch}.digest"
-            if [[ ! -f "$digest_file" ]]; then
-              echo "Missing image digest for $arch: $digest_file" >&2
-              exit 1
-            fi
-            digest="$(tr -d '[:space:]' < "$digest_file")"
-            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "Invalid image digest for $arch: $digest" >&2
-              exit 1
-            fi
-            sources+=("${image}@${digest}")
-          done
-
-          tags=(-t "${image}:${TAG}" -t "${image}:${VERSION}")
-          if [[ "$IS_PRERELEASE" == "false" ]]; then
-            if [[ "$PUBLISH_MINOR" == "true" ]]; then
-              tags+=(-t "${image}:${MINOR_TAG}")
-            fi
-            if [[ "$PUBLISH_LATEST" == "true" ]]; then
-              tags+=(-t "${image}:latest")
-            fi
-          fi
-
-          docker buildx imagetools create \
-            --annotation "index:org.opencontainers.image.title=nnDesk Server" \
-            --annotation "index:org.opencontainers.image.description=Self-hosted account, device directory, and embedded Iroh Relay server for NNDesk." \
-            --annotation "index:org.opencontainers.image.source=https://github.com/${IMAGE_NAME}" \
-            --annotation "index:org.opencontainers.image.authors=kongweiguang" \
-            --annotation "index:org.opencontainers.image.licenses=GPL-3.0-or-later" \
-            --annotation "index:org.opencontainers.image.version=${VERSION}" \
-            --annotation "index:org.opencontainers.image.revision=${COMMIT}" \
-            --annotation "index:org.opencontainers.image.created=${CREATED}" \
-            "${tags[@]}" \
-            "${sources[@]}"
-
   publish:
     name: Publish GitHub Release
     # TODO: 暂禁用 GitHub Release 发布（先只产出 artifact），恢复时删除下行 if
     if: ${{ false }}
-    needs: [resolve-release, build-linux, build-other, merge-manifest]
+    needs: [resolve-release, build-linux, build-other]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

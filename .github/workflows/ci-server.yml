@@ -74,7 +74,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-24.04","platform":"linux/amd64","arch":"amd64"}]' || '[{"os":"ubuntu-24.04","platform":"linux/amd64","arch":"amd64"},{"os":"ubuntu-24.04-arm","platform":"linux/arm64","arch":"arm64"}]') }}
+        # 仅验证 linux/amd64（与发布镜像一致）。如需 arm64 验证，恢复下方注释条目：
+      # [{"os":"ubuntu-24.04-arm","platform":"linux/arm64","arch":"arm64"}]
+      include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-24.04","platform":"linux/amd64","arch":"amd64"}]' || '[{"os":"ubuntu-24.04","platform":"linux/amd64","arch":"amd64"}]') }}
 
     steps:
       - name: Checkout repository

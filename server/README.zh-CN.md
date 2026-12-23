@@ -24,7 +24,7 @@
 
 ## 核心能力
 
-- **容器化开箱部署**：`ghcr.io/agogo233/msdesk-server` 提供 `linux/amd64` 与 `linux/arm64` 多架构镜像，固定非 root 用户/组 `10001:10001`，内置 `--healthcheck`、持久化 `/data` 卷，并提供单域名自动 HTTPS 的 Compose + Caddy 覆盖方案。
+- **容器化开箱部署**：`ghcr.io/agogo233/msdesk-server` 提供 `linux/amd64` 单架构镜像（仅 `latest` 标签），固定非 root 用户/组 `10001:10001`，内置 `--healthcheck`、持久化 `/data` 卷，并提供单域名自动 HTTPS 的 Compose + Caddy 覆盖方案。
 - **账号与安全加固**：`Argon2id v19` 密码哈希、随机 32 字节 `nnds_` Bearer Token（仅落盘 `BLAKE3` 摘要并自动定期回收过期/吊销会话）、命名空间隔离与 IPv6 `/64` 归并的登录/注册防爆破限流（注册重名 `409` 前置校验免扣配额）、`open / closed / invite` 注册模式、可信反向代理 CIDR 白名单（`--trusted-proxy`）与受控 CORS（`--cors-allow-origin`）。
 - **多端设备簿与跨端免密信任**：内置 SQLite（bundled WAL + 外键 + schema v2 自动迁移），同时支持桌面受控主机（`role = "host"`）与移动端/浏览器主控设备（`role = "controller"`）；基于 `heartbeat_ttl` 判定在线状态、严格隔离跨账号访问，下发 `controller_endpoint_ids` 实现 `nnDesk`、`nnDesk Web` 与 `nnDesk Mobile` 同账号免密信任，并防止占位名称或短哈希覆盖真实主机名。
 - **同源 Web 托管与 `/relay` 代理网关**：通过 `--web-dir` 在 `/web/` 直接托管 [**nnDesk Web**](https://github.com/kongweiguang/nndesk-web) 静态 WASM 包（附严格安全头、`ETag / 304` 与防错配缓存控制），同时在主端口同源反代 `/relay` HTTP 与 WebSocket 流量并清洗伪造反代头，单域名单端口即可 HTTPS 开箱运行。
@@ -37,7 +37,7 @@
 
 ### 方式一：Docker 部署（推荐）
 
-镜像已发布至 GHCR：`ghcr.io/agogo233/msdesk-server`，同时支持 `linux/amd64` 与 `linux/arm64`。Docker Compose 从仓库目录下的 `.env` 读取配置（字段说明见 [.env.example](.env.example)）。
+镜像已发布至 GHCR：`ghcr.io/agogo233/msdesk-server`（`linux/amd64`，仅 `latest` 标签）。Docker Compose 从仓库目录下的 `.env` 读取配置（字段说明见 [.env.example](.env.example)）。
 
 #### 单机 / 局域网快速启动
 
@@ -70,7 +70,7 @@ grep '^INVITE_CODE=' .env
   ```
 
   同时放行宿主机防火墙/安全组的 TCP `18080` 与 UDP `19000`、`19001`、`19002`，客户端填写 `http://192.168.1.10:18080` 即可。
-- `NNDESK_VERSION=latest` 便于试用；生产环境请锁定具体版本（如 `NNDESK_VERSION=v0.1.6`，见 [升级与回滚](#数据目录备份恢复与升级回滚)）。
+- `NNDESK_VERSION=latest` 是唯一发布的标签；生产环境请按 digest 锁定以便复现（见 [支持架构与 GHCR 镜像标签](#支持架构与-ghcr-镜像标签)）。
 - 请妥善保管 `.env`（权限 `0600`）。该文件已在 `.gitignore` 中忽略，切勿提交到仓库。
 
 #### 单域名自动 HTTPS（Caddy）
@@ -102,20 +102,18 @@ docker compose -f compose.yaml -f compose.caddy.yaml up -d --wait
 
 #### 支持架构与 GHCR 镜像标签
 
-- **架构**：`linux/amd64` 与 `linux/arm64`，合并为同一个多架构镜像索引。
+- **架构**：仅 `linux/amd64`。
 - **标签策略**：
-  - `vX.Y.Z` 与 `X.Y.Z`：每次发布都会生成，预发布版本同理（如 `v0.1.7-rc.1`、`0.1.7-rc.1`）。
-  - `X.Y`：仅由该 `major.minor` 分支上最高的稳定补丁版本推进。
-  - `latest`：仅由全仓库所有稳定 `v*` 标签中最高版本推进。
-  - 预发布版本不会推进 `X.Y` 或 `latest`；重跑历史旧标签也不会让二者回退。
-- **生产锁定版本**：将 `.env` 中 `NNDESK_VERSION` 固定为如 `v0.1.6`，并拉取 `ghcr.io/agogo233/msdesk-server:v0.1.6`。
+  - 仅发布 `latest`：每次发布都会推进到最新构建，不再生成版本号标签。
+  - 每次发布后自动删除旧镜像版本（含带 tag 版本），GHCR 中只保留最新的 `latest`。
+- **生产锁定版本**：镜像没有版本号标签，改用 digest 锁定——部署后记录 `ghcr.io/agogo233/msdesk-server@sha256:...`，回滚时按 digest 拉取。
 
 ### 方式二：下载预编译二进制
 
-前往 [**GitHub Releases**](https://github.com/kongweiguang/nndesk-server/releases) 下载 **Linux (`x86_64`)**、**Linux (`aarch64`)**、**macOS (`aarch64`)** 或 **Windows (`x86_64`)** 预编译压缩包。每个归档均包含 `nndesk-server`、`README.md`、`docs/api.md` 与 `LICENSE`，请使用 `SHA256SUMS.txt` 校验完整性。Docker 用户也可以直接拉取多架构镜像：
+从 workflow artifacts 下载 **Linux (`x86_64`)**、**macOS (`aarch64`)** 或 **Windows (`x86_64`)** 预编译压缩包。每个归档均包含 `nndesk-server`、`README.md`、`docs/api.md` 与 `LICENSE`。Docker 用户也可以直接拉取镜像：
 
 ```bash
-docker pull ghcr.io/agogo233/msdesk-server:v0.1.6
+docker pull ghcr.io/agogo233/msdesk-server:latest
 ```
 
 ### 方式三：从源码编译并运行
@@ -286,7 +284,7 @@ docker compose start nndesk-server
 ```
 
 - 若无法停机，请复制整个 `/data` 目录（同时包含 `nndesk-server.db`、`-wal`、`-shm`）；WAL 活跃时只复制 `nndesk-server.db` 可能丢失近期写入或得到不一致快照。`.env` 请单独妥善备份并保持 `0600` 权限。
-- **升级**：先备份；在 `.env` 中将 `NNDESK_VERSION` 锁定为目标版本（如 `vX.Y.Z`），再执行 `docker compose pull && docker compose up -d --wait`。镜像替换不会删除命名卷；除非明确要清空数据，不要使用 `down -v`。
+- **升级**：先备份，再执行 `docker compose pull && docker compose up -d --wait` 即可推进到最新 `latest` 镜像。回滚时将 `compose.yaml` 的 `image` 改回此前记录的 `@sha256:...` digest 并执行 `up -d --wait`。镜像替换不会删除命名卷；除非明确要清空数据，不要使用 `down -v`。
 - **回滚**：将 `NNDESK_VERSION` 改回上一个固定版本并执行 `docker compose up -d --wait`。若新版本对数据库结构做了不兼容变更，请先恢复升级前的 `/data` 备份再启动旧镜像。
 
 ## 高级部署与故障排查
