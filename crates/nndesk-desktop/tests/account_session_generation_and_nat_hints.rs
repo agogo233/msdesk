@@ -419,7 +419,7 @@ async fn stale_restore_unauthorized_cannot_wipe_newer_logged_in_session() {
                 write_json(
                     &mut stream,
                     "200 OK",
-                    r#"{"status":"ok","version":"0.1.29","relay_url":null,"embedded_relay_enabled":false,"registration_mode":"open","nat_discovery":{"version":2,"stun_sites":[{"id":"edge","host":"198.51.100.7","ports":[3478,3479],"supports_rfc5780":false}],"qad":[]}}"#,
+                    r#"{"status":"ok","version":"0.1.29","relay_url":null,"embedded_relay_enabled":false,"registration_mode":"open","nat_discovery":{"version":2,"stun_sites":[{"id":"edge","host":"198.51.100.7","ports":[19001,19002],"supports_rfc5780":false}],"qad":[]}}"#,
                 )
                 .await;
             } else if line.starts_with("POST /api/v1/devices") {
@@ -464,8 +464,8 @@ async fn stale_restore_unauthorized_cannot_wipe_newer_logged_in_session() {
     assert_eq!(
         default_hint.stun_addrs,
         [
-            "198.51.100.7:3478".parse().unwrap(),
-            "198.51.100.7:3479".parse().unwrap(),
+            "198.51.100.7:19001".parse().unwrap(),
+            "198.51.100.7:19002".parse().unwrap(),
         ]
     );
     let disabled_hint = mgr.nat_discovery_hint_for(&RelayPolicy::Disabled);

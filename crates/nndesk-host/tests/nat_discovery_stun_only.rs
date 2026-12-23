@@ -21,7 +21,7 @@ fn stun_only_session_survives_without_relay_url() {
         "nat_discovery": {
             "version": 2,
             "stun_sites": [
-                {"id": "edge", "host": "203.0.113.9", "ports": [3478, 3479], "supports_rfc5780": false}
+                {"id": "edge", "host": "203.0.113.9", "ports": [19001, 19002], "supports_rfc5780": false}
             ],
             "qad": []
         }
@@ -31,8 +31,8 @@ fn stun_only_session_survives_without_relay_url() {
     assert_eq!(
         hint.stun_addrs,
         [
-            "203.0.113.9:3478".parse().unwrap(),
-            "203.0.113.9:3479".parse().unwrap()
+            "203.0.113.9:19001".parse().unwrap(),
+            "203.0.113.9:19002".parse().unwrap()
         ]
     );
     assert!(hint.extra_root_certs_der.is_empty());

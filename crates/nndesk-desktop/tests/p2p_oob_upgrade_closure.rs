@@ -18,7 +18,7 @@ fn advertised_ports_are_bound_to_the_relay_host() {
         let mut health = json!({"status":"ok","version":"1","registration_mode":"open","embedded_relay_enabled":true,"relay_url":url});
         let old: ServerHealthResponse = serde_json::from_value(health.clone()).unwrap();
         assert_eq!(old.relay_stun_ports, None);
-        health["relay_stun_ports"] = json!([3478, 3479]);
+        health["relay_stun_ports"] = json!([19001, 19002]);
         let new: ServerHealthResponse = serde_json::from_value(health).unwrap();
         let stored=json!({"server_url":url,"username":"viewer","token":"fixture","relay_url":new.relay_url,"relay_stun_ports":new.relay_stun_ports}).to_string();
         let hint = extract_startup_custom_relay_hint(
@@ -28,8 +28,8 @@ fn advertised_ports_are_bound_to_the_relay_host() {
         assert_eq!(
             hint.stun_addrs,
             [
-                format!("{host}:3478").parse().unwrap(),
-                format!("{host}:3479").parse().unwrap()
+                format!("{host}:19001").parse().unwrap(),
+                format!("{host}:19002").parse().unwrap()
             ]
         );
     }
@@ -179,7 +179,7 @@ fn stun_only_server_discovery_survives_default_n0_without_relay_url() {
         "nat_discovery": {
             "version": 2,
             "stun_sites": [
-                {"id": "edge", "host": "203.0.113.9", "ports": [3478, 3479], "supports_rfc5780": false}
+                {"id": "edge", "host": "203.0.113.9", "ports": [19001, 19002], "supports_rfc5780": false}
             ],
             "qad": []
         }
@@ -198,8 +198,8 @@ fn stun_only_server_discovery_survives_default_n0_without_relay_url() {
     assert_eq!(
         hint.stun_addrs,
         [
-            "203.0.113.9:3478".parse().unwrap(),
-            "203.0.113.9:3479".parse().unwrap()
+            "203.0.113.9:19001".parse().unwrap(),
+            "203.0.113.9:19002".parse().unwrap()
         ],
         "纯 STUN 服务器在默认 N0 策略下也必须把站点交付端点"
     );

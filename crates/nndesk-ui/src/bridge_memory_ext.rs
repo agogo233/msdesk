@@ -43,7 +43,7 @@ pub(super) fn login_account(
         sync_summary: format!("已同步 {} 台设备", state.devices.len()),
         last_synced_at: Some(Utc::now().format("%H:%M:%S").to_string()),
         advertised_relay_url,
-        relay_quic_port: Some(7842),
+        relay_quic_port: Some(19000),
     };
     state.account = snap.clone();
     state.ui_prefs.server_url = server.to_owned();
@@ -86,7 +86,7 @@ pub(super) fn test_server_connection(server_url: &str) -> Result<ServerProbeResu
         latency_ms: 8,
         relay_status: "自建中继就绪".to_owned(),
         relay_url: Some(trimmed.trim_end_matches('/').to_owned()),
-        relay_quic_port: Some(7842),
+        relay_quic_port: Some(19000),
         registration_mode: RegistrationMode::Open,
         embedded_relay_enabled: false,
     })

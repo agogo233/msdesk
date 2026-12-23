@@ -163,7 +163,7 @@ fn legacy_ui_preferences_with_file_receive_dir_loads_cleanly_and_isolates_downlo
         "mac_win": "command",
         "mac_alt": "option",
         "mac_ctrl": "control",
-        "server_url": "http://127.0.0.1:21116"
+        "server_url": "http://127.0.0.1:18080"
     }"#;
     fs::write(tmp.path().join("ui_preferences.json"), legacy_json).expect("write legacy json");
 
@@ -172,7 +172,7 @@ fn legacy_ui_preferences_with_file_receive_dir_loads_cleanly_and_isolates_downlo
     assert!(prefs.prevent_sleep);
     assert!(!prefs.clipboard_assist_auto_detect);
     assert!(!prefs.allow_same_account_control);
-    assert_eq!(prefs.server_url, "http://127.0.0.1:21116");
+    assert_eq!(prefs.server_url, "http://127.0.0.1:18080");
     assert_eq!(mgr.resolve_download_dir(), tmp.path().join("downloads"));
 }
 

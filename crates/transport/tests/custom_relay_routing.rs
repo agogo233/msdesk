@@ -32,7 +32,7 @@ use tokio::{
 async fn local_peer_address_and_share_ticket_populate_custom_http_relay_without_qad()
 -> Result<(), Box<dyn std::error::Error>> {
     let custom_policy = RelayPolicy::Custom(vec![
-        "http://127.0.0.1:3340".to_owned(),
+        "http://127.0.0.1:18443".to_owned(),
         "http://127.0.0.1:3341".to_owned(),
     ]);
     let config = EndpointConfig::loopback().with_relay_policy(custom_policy);
@@ -49,7 +49,7 @@ async fn local_peer_address_and_share_ticket_populate_custom_http_relay_without_
     let local_addr = ep.local_peer_address()?;
     assert_eq!(
         local_addr.relay_url.as_deref(),
-        Some("http://127.0.0.1:3340/")
+        Some("http://127.0.0.1:18443/")
     );
     let ticket = build_share_ticket(
         local_addr,
@@ -59,7 +59,7 @@ async fn local_peer_address_and_share_ticket_populate_custom_http_relay_without_
     let decoded = parse_share_ticket(&ticket)?;
     assert_eq!(
         decoded.address.relay_url.as_deref(),
-        Some("http://127.0.0.1:3340/")
+        Some("http://127.0.0.1:18443/")
     );
 
     // 启动纯 TCP HTTP `/ping` 响应器（零 UDP QAD），验证一旦 `home_relay_status` 出现条目，
@@ -134,7 +134,7 @@ async fn resolve_effective_dial_target_handles_custom_default_and_disabled_polic
 
     let bare_target = PeerAddress::from_endpoint(peer_id);
     let custom_policy = RelayPolicy::Custom(vec![
-        "http://192.168.50.10:3340, http://192.168.50.11:3340".to_owned(),
+        "http://192.168.50.10:18443, http://192.168.50.11:18443".to_owned(),
     ]);
 
     // 1. Custom + `relay_url: None` -> 自动补全首个合法自定义中继并注入 `EndpointAddr`。
@@ -142,7 +142,7 @@ async fn resolve_effective_dial_target_handles_custom_default_and_disabled_polic
     assert!(allow_custom);
     assert_eq!(
         eff_none.relay_url.as_deref(),
-        Some("http://192.168.50.10:3340/")
+        Some("http://192.168.50.10:18443/")
     );
     let iroh_addr = peer_address_to_endpoint_addr(&eff_none, allow_custom)?;
     assert_eq!(
@@ -151,7 +151,7 @@ async fn resolve_effective_dial_target_handles_custom_default_and_disabled_polic
             .next()
             .map(ToString::to_string)
             .as_deref(),
-        Some("http://192.168.50.10:3340/")
+        Some("http://192.168.50.10:18443/")
     );
 
     // 2. Custom + 空白字符串 `relay_url` -> 视同缺失并自动补全。
@@ -160,7 +160,7 @@ async fn resolve_effective_dial_target_handles_custom_default_and_disabled_polic
     let (eff_blank, _) = resolve_effective_dial_target(&blank_target, &custom_policy)?;
     assert_eq!(
         eff_blank.relay_url.as_deref(),
-        Some("http://192.168.50.10:3340/")
+        Some("http://192.168.50.10:18443/")
     );
 
     // 3. Custom + 目标已显式附带另一中继 URL -> 严格保留目标显式地址不覆盖。
@@ -187,13 +187,13 @@ async fn resolve_effective_dial_target_handles_custom_default_and_disabled_polic
     // 6. 配合 `diagnose_connect_failure`：补全后的目标在自定义中继已连通时不再误报“目标未附带中继地址”。
     let relay_snap = RelayConnectionSnapshot {
         connected: true,
-        home_relay_url: Some("http://192.168.50.10:3340/".to_owned()),
+        home_relay_url: Some("http://192.168.50.10:18443/".to_owned()),
         last_error: None,
         observed_public_addrs: 0,
     };
     let diag = diagnose_connect_failure(&custom_policy, &eff_none, &relay_snap, true, None);
     assert!(!diag.contains("目标未附带中继地址"), "实际诊断文本：{diag}");
-    assert!(diag.contains("192.168.50.10:3340"), "实际诊断文本：{diag}");
+    assert!(diag.contains("192.168.50.10:18443"), "实际诊断文本：{diag}");
 
     Ok(())
 }

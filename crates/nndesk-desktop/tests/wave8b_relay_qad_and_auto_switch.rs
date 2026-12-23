@@ -133,7 +133,7 @@ fn route_req(
                 "relay_url": ADVERTISED_RELAY_URL,
                 "embedded_relay_enabled": true,
                 "registration_mode": "open",
-                "relay_quic_port": 7842,
+                "relay_quic_port": 19000,
                 "relay_quic_cert_pem": SAMPLE_CERT_PEM
             }),
         ),
@@ -209,13 +209,13 @@ fn server_health_parses_quic_port_and_pem_to_der() {
         "relay_url": ADVERTISED_RELAY_URL,
         "embedded_relay_enabled": true,
         "registration_mode": "open",
-        "relay_quic_port": 7842,
+        "relay_quic_port": 19000,
         "relay_quic_cert_pem": SAMPLE_CERT_PEM
     });
     let parsed: ServerHealthResponse =
         serde_json::from_value(raw_full).expect("parse health with qad fields");
     assert_eq!(parsed.relay_url.as_deref(), Some(ADVERTISED_RELAY_URL));
-    assert_eq!(parsed.relay_quic_port, Some(7842));
+    assert_eq!(parsed.relay_quic_port, Some(19000));
     let ders = parse_pem_certs_to_der(parsed.relay_quic_cert_pem.as_deref());
     assert_eq!(ders, vec![vec![0x30, 0x82, 0x01, 0x0A]]);
 
@@ -260,7 +260,7 @@ fn login_auto_switches_default_n0_to_custom_relay_and_apply_custom_relay_persist
         .test_server_connection(&server_url)
         .expect("probe server");
     assert_eq!(probe.relay_url.as_deref(), Some(ADVERTISED_RELAY_URL));
-    assert_eq!(probe.relay_quic_port, Some(7842));
+    assert_eq!(probe.relay_quic_port, Some(19000));
     let hint = desktop_rt
         .account_sync
         .custom_relay_hint_for(&[ADVERTISED_RELAY_URL.to_owned()]);
@@ -268,7 +268,7 @@ fn login_auto_switches_default_n0_to_custom_relay_and_apply_custom_relay_persist
         hint.qad_state(ADVERTISED_RELAY_URL),
         nndesk_transport::QadState::Configured {
             host: ADVERTISED_RELAY_URL.to_owned(),
-            port: 7842,
+            port: 19000,
         }
     );
     assert_eq!(
@@ -285,7 +285,7 @@ fn login_auto_switches_default_n0_to_custom_relay_and_apply_custom_relay_persist
         snap.advertised_relay_url.as_deref(),
         Some(ADVERTISED_RELAY_URL)
     );
-    assert_eq!(snap.relay_quic_port, Some(7842));
+    assert_eq!(snap.relay_quic_port, Some(19000));
 
     let expected_custom = RelayPolicy::Custom(vec![ADVERTISED_RELAY_URL.to_owned()]);
     assert_eq!(

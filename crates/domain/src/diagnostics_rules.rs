@@ -115,7 +115,7 @@ pub fn build_ai_troubleshoot_prompt(
         host_os.trim()
     };
     let facts = format!(
-        "【诊断结论】{}：{}\n【本机网络】{}，公网 IPv6：{}，TUN：{}，系统代理：{}\n【对端网络】{}，公网 IPv6：{}，TUN：{}\n【链路】路径 {:?}，RTT {}/{}/{} ms（均/最小/最大），抖动 {} ms，丢包 {:.1}%\n【需直连进程】{}\n【需直连域名/IP】{}\n如使用自建服务器，请检查服务器防火墙及安全组是否放行 UDP 7842 / 3478 / 3479。",
+        "【诊断结论】{}：{}\n【本机网络】{}，公网 IPv6：{}，TUN：{}，系统代理：{}\n【对端网络】{}，公网 IPv6：{}，TUN：{}\n【链路】路径 {:?}，RTT {}/{}/{} ms（均/最小/最大），抖动 {} ms，丢包 {:.1}%\n【需直连进程】{}\n【需直连域名/IP】{}\n如使用自建服务器，请检查服务器防火墙及安全组是否放行 UDP 19000 / 19001 / 19002。",
         diagnosis.headline,
         diagnosis.detail,
         report.local_env.nat_kind.label_zh(),

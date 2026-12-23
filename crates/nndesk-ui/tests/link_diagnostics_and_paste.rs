@@ -125,7 +125,7 @@ fn link_diag_panel_preserves_stable_rows_during_loading_and_rejects_stale_genera
 fn proxy_rules_and_ai_prompt_include_custom_endpoints_and_process_names() {
     let endpoints = vec![
         "https://desk.example.com:8787".to_owned(),
-        "203.0.113.10:3340".to_owned(),
+        "203.0.113.10:18443".to_owned(),
     ];
     let rules = build_proxy_rules_clipboard_text(&endpoints);
     assert!(rules.contains("PROCESS-NAME,nndesk-desktop.exe,DIRECT"));

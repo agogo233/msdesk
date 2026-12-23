@@ -181,7 +181,7 @@ fn link_quality_verdict_prioritizes_jitter_loss_then_latency_then_bandwidth() {
 #[test]
 fn proxy_rule_and_ai_prompt_generators_cover_all_flavors_and_sanitize_inputs() {
     let endpoints = vec![
-        "https://Relay.NNDesk.Example:8443/relay, 203.0.113.42:7842".to_owned(),
+        "https://Relay.NNDesk.Example:8443/relay, 203.0.113.42:19000".to_owned(),
         "https://[2001:db8::88]:443/api; 198.51.100.0/24".to_owned(),
         "bad\"host\ninjection".to_owned(),
     ];
@@ -240,7 +240,7 @@ fn proxy_rule_and_ai_prompt_generators_cover_all_flavors_and_sanitize_inputs() {
     assert!(chat_prompt.contains("一步步指导"));
     assert!(chat_prompt.contains("每次只给我一个步骤"));
     for prompt in [agent_prompt, chat_prompt] {
-        assert!(prompt.contains("UDP 7842 / 3478 / 3479"));
+        assert!(prompt.contains("UDP 19000 / 19001 / 19002"));
         assert!(!prompt.contains("stun.qq.com"));
     }
 }

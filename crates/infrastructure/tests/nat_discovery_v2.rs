@@ -15,14 +15,14 @@ fn parses_nat_discovery_v2_and_falls_back_to_legacy_fields() {
             "version": "0.1.27",
             "relay_url": "https://relay.example/relay",
             "embedded_relay_enabled": true,
-            "relay_quic_port": 7842,
-            "relay_stun_ports": [3478, 3479],
+            "relay_quic_port": 19000,
+            "relay_stun_ports": [19001, 19002],
             "relay_quic_cert_pem": null,
             "registration_mode": "open",
             "nat_discovery": {
                 "version": 2,
                 "stun_sites": [
-                    {"id": "edge", "host": "stun.example", "ports": [3478, 3479], "supports_rfc5780": true},
+                    {"id": "edge", "host": "stun.example", "ports": [19001, 19002], "supports_rfc5780": true},
                     {"id": "backup", "host": "203.0.113.9", "ports": [3480, 3481], "supports_rfc5780": false}
                 ],
                 "qad": [
@@ -42,14 +42,14 @@ fn parses_nat_discovery_v2_and_falls_back_to_legacy_fields() {
     );
     assert_eq!(
         v2.effective_qad_port_for("https://missing.example/relay"),
-        Some(7842),
+        Some(19000),
         "未匹配 URL 应回退 legacy relay_quic_port"
     );
     let sites = collect_stun_sites_for_hint(&v2, v2.relay_url.as_deref());
     assert_eq!(
         sites,
         vec![
-            ("stun.example".to_owned(), [3478, 3479]),
+            ("stun.example".to_owned(), [19001, 19002]),
             ("203.0.113.9".to_owned(), [3480, 3481]),
         ]
     );
@@ -61,7 +61,7 @@ fn parses_nat_discovery_v2_and_falls_back_to_legacy_fields() {
             "relay_url": "https://relay.example/relay",
             "embedded_relay_enabled": true,
             "relay_quic_port": 7850,
-            "relay_stun_ports": [3478, 3479],
+            "relay_stun_ports": [19001, 19002],
             "relay_quic_cert_pem": null,
             "registration_mode": "open"
         }"#,
@@ -74,7 +74,7 @@ fn parses_nat_discovery_v2_and_falls_back_to_legacy_fields() {
     );
     assert_eq!(
         collect_stun_sites_for_hint(&legacy, legacy.relay_url.as_deref()),
-        vec![("relay.example".to_owned(), [3478, 3479])]
+        vec![("relay.example".to_owned(), [19001, 19002])]
     );
 
     let unsupported: ServerHealthResponse = serde_json::from_str(
@@ -84,12 +84,12 @@ fn parses_nat_discovery_v2_and_falls_back_to_legacy_fields() {
             "relay_url": "https://relay.example/relay",
             "embedded_relay_enabled": true,
             "relay_quic_port": 7860,
-            "relay_stun_ports": [3478, 3479],
+            "relay_stun_ports": [19001, 19002],
             "relay_quic_cert_pem": null,
             "registration_mode": "open",
             "nat_discovery": {
                 "version": 3,
-                "stun_sites": [{"id": "x", "host": "203.0.113.10", "ports": [3478, 3479], "supports_rfc5780": false}],
+                "stun_sites": [{"id": "x", "host": "203.0.113.10", "ports": [19001, 19002], "supports_rfc5780": false}],
                 "qad": [{"relay_url": "https://relay.example/relay", "host": "relay.example", "port": 7999}]
             }
         }"#,
@@ -102,6 +102,6 @@ fn parses_nat_discovery_v2_and_falls_back_to_legacy_fields() {
     );
     assert_eq!(
         collect_stun_sites_for_hint(&unsupported, unsupported.relay_url.as_deref()),
-        vec![("relay.example".to_owned(), [3478, 3479])]
+        vec![("relay.example".to_owned(), [19001, 19002])]
     );
 }

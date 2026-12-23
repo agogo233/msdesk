@@ -1245,7 +1245,7 @@ async fn host_cloud_sync_restore_saved_session_does_not_resurrect_session_after_
             "relay_url": "https://refreshed-relay.example.com",
             "embedded_relay_enabled": true,
             "registration_mode": "open",
-            "relay_quic_port": 7842
+            "relay_quic_port": 19000
         })
         .to_string();
         let response = format!(

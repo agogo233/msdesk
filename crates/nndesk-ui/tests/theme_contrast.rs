@@ -360,7 +360,7 @@ fn in_memory_bridge_tracks_active_sessions_recent_targets_and_account_lifecycle(
         probe.relay_url.as_deref(),
         Some("https://nndesk.example.com")
     );
-    assert_eq!(probe.relay_quic_port, Some(7842));
+    assert_eq!(probe.relay_quic_port, Some(19000));
 
     let logged = bridge
         .login_account("https://nndesk.example.com", "alice", "secret123")
@@ -371,7 +371,7 @@ fn in_memory_bridge_tracks_active_sessions_recent_targets_and_account_lifecycle(
         logged.advertised_relay_url.as_deref(),
         Some("https://nndesk.example.com")
     );
-    assert_eq!(logged.relay_quic_port, Some(7842));
+    assert_eq!(logged.relay_quic_port, Some(19000));
 
     // 默认策略为 DefaultN0，不应误判为已启用自建中继；一键切换后应写入 Custom 并递增 revision
     let rev_before = bridge.settings().revision;
