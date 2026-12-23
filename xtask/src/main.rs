@@ -58,13 +58,7 @@ fn dispatch(arguments: Vec<String>) -> Result<(), Box<dyn Error>> {
                     "warnings",
                 ],
             )?;
-            let mut test_args = vec!["--locked", "test", "--workspace"];
-            if cfg!(target_os = "windows") {
-                // 上游已知问题：Windows 上 invalid_json_does_not_trip_guard 触发隔离探针进程
-                // 0xC0000005 崩溃（kongweiguang/nndesk main 同样复现），先精确跳过该用例。
-                test_args.extend(["--", "--skip", "invalid_json_does_not_trip_guard"]);
-            }
-            command::cargo(&root, &test_args)
+            command::cargo(&root, &["--locked", "test", "--workspace"])
         }
         other => Err(format!("unknown xtask command: {other}").into()),
     }
