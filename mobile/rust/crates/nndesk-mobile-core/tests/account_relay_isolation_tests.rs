@@ -78,7 +78,7 @@ fn spawn_server(behavior: ServerBehavior) -> SocketAddr {
                     (
                         "200 OK",
                         format!(
-                            r#"{{"status":"ok","version":"0.2.0","relay_url":"{}","relay_quic_port":7842,"relay_stun_ports":[3478,3479],"relay_quic_cert_pem":null,"embedded_relay_enabled":true,"registration_mode":"open"}}"#,
+                            r#"{{"status":"ok","version":"0.2.0","relay_url":"{}","relay_quic_port":19000,"relay_stun_ports":[19001,19002],"relay_quic_cert_pem":null,"embedded_relay_enabled":true,"registration_mode":"open"}}"#,
                             behavior.relay_url
                         ),
                     )
@@ -114,7 +114,7 @@ fn spawn_server(behavior: ServerBehavior) -> SocketAddr {
 
 #[test]
 fn failed_server_b_login_preserves_active_server_a_relay_and_transport() {
-    const RELAY_A: &str = "http://127.0.0.1:3340";
+    const RELAY_A: &str = "http://127.0.0.1:18443";
     const RELAY_B: &str = "http://127.0.0.1:3341";
     let dir = tempdir().expect("tempdir");
     let runtime = MobileCoreRuntime::create(

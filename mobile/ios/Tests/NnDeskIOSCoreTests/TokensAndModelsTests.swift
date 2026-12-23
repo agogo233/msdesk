@@ -203,7 +203,7 @@ final class TokensAndModelsTests: XCTestCase {
         let legacy = AccountSnapshot(
             signedIn: true,
             username: "kong",
-            serverUrl: "http://47.95.236.2:21116",
+            serverUrl: "http://47.95.236.2:18080",
             syncSummary: "已同步 4 台电脑 · 兼容旧服只读列表",
             syncedHostCount: 4
         )
@@ -213,7 +213,7 @@ final class TokensAndModelsTests: XCTestCase {
         let ready = AccountSnapshot(
             signedIn: true,
             username: "kong",
-            serverUrl: "http://47.95.236.2:21116",
+            serverUrl: "http://47.95.236.2:18080",
             syncSummary: "已同步 4 台电脑 · 同账号免密已就绪",
             syncedHostCount: 4
         )
@@ -223,7 +223,7 @@ final class TokensAndModelsTests: XCTestCase {
         let shortSummary = AccountSnapshot(
             signedIn: true,
             username: "kong",
-            serverUrl: "http://47.95.236.2:21116",
+            serverUrl: "http://47.95.236.2:18080",
             syncSummary: "同账号免密已就绪",
             syncedHostCount: 2
         )

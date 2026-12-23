@@ -84,7 +84,7 @@ class MobileCoreV2UiModelsTest {
             detail = "请将 nnDesk 加入直连规则与 fake-ip-filter。",
             suggestGuides = true,
             pathMode = MobileLinkPathMode.RELAY,
-            remoteAddr = "relay.example.com:3340",
+            remoteAddr = "relay.example.com:18443",
             localAddr = "198.18.0.1:51234",
             rttAvgMs = 68,
             rttMinMs = 54,

@@ -236,7 +236,7 @@ fn logout_clears_advertised_custom_relay_legacy_mode_and_transport_hint() {
                     (
                         "200 OK",
                         "application/json",
-                        r#"{"status":"ok","version":"0.1.0","relay_url":"http://127.0.0.1:3340","relay_quic_port":7842,"relay_quic_cert_pem":null,"embedded_relay_enabled":true,"registration_mode":"open"}"#
+                        r#"{"status":"ok","version":"0.1.0","relay_url":"http://127.0.0.1:18443","relay_quic_port":19000,"relay_quic_cert_pem":null,"embedded_relay_enabled":true,"registration_mode":"open"}"#
                             .to_owned(),
                     )
                 } else if first_line.starts_with("POST /api/v1/devices/register") {
@@ -275,20 +275,20 @@ fn logout_clears_advertised_custom_relay_legacy_mode_and_transport_hint() {
     assert!(snap.signed_in);
     assert!(rt.is_legacy_server_mode());
     let (adv_before, hint_before) = rt.advertised_custom_relay();
-    assert_eq!(adv_before.as_deref(), Some("http://127.0.0.1:3340"));
-    let relay_url = "http://127.0.0.1:3340";
+    assert_eq!(adv_before.as_deref(), Some("http://127.0.0.1:18443"));
+    let relay_url = "http://127.0.0.1:18443";
     assert_eq!(
         hint_before.qad_state(relay_url),
         QadState::Configured {
             host: "127.0.0.1".to_owned(),
-            port: 7842,
+            port: 19000,
         }
     );
     assert_eq!(
         rt.active_transport_custom_relay_hint().qad_state(relay_url),
         QadState::Configured {
             host: "127.0.0.1".to_owned(),
-            port: 7842,
+            port: 19000,
         }
     );
 

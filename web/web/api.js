@@ -96,7 +96,7 @@ export function resolveDefaultRelayUrl(serverUrl, customRelayUrl) {
  *
  * 设计原因：
  * 1. 非 `localhost` 场景必须以 `https://` 打开 `/web/` 才能使用 WebCodecs，而桌面端票据或设备列表
- *    可能携带明文 `http://<host>:3340` 内置中继；若排在首位或传入 WASM，浏览器会因 Mixed Content
+ *    可能携带明文 `http://<host>:18443` 内置中继；若排在首位或传入 WASM，浏览器会因 Mixed Content
  *    直接抛 `SecurityError` 阻断 WebSocket 建连；
  * 2. 若某 `http://` 中继与当前页面或 `serverUrl` 同主机，自动映射为同源 `https://<origin>/relay` 优先使用，
  *    其余跨主机非环回 `http://` 地址在 HTTPS 页面下剔除；

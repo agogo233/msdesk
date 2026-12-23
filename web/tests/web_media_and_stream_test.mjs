@@ -131,9 +131,9 @@ test("readFileIn64KiBChunks 严格按 64 KiB 稳定分片且支持断点续传�
 test("sanitizeRelayUrlsForPage 在 HTTPS 页面剔除非环回明文中继并优先同源 /relay", () => {
   const out = sanitizeRelayUrlsForPage(
     [
-      "http://desk.example.com:3340",
-      "http://192.168.1.50:3340",
-      "http://127.0.0.1:3340",
+      "http://desk.example.com:18443",
+      "http://192.168.1.50:18443",
+      "http://127.0.0.1:18443",
       "https://backup.example.com/relay",
     ],
     {
@@ -148,13 +148,13 @@ test("sanitizeRelayUrlsForPage 在 HTTPS 页面剔除非环回明文中继并优
   assert.ok(out.every((u) => u.startsWith("https://")));
 
   // 本机 http://localhost 调试页保留本地环回中继
-  const localOut = sanitizeRelayUrlsForPage(["http://127.0.0.1:3340"], {
+  const localOut = sanitizeRelayUrlsForPage(["http://127.0.0.1:18443"], {
     pageOrigin: "http://localhost:8080",
     pageProtocol: "http:",
     serverUrl: "http://localhost:8080",
     customRelayUrl: "",
   });
-  assert.ok(localOut.includes("http://127.0.0.1:3340"));
+  assert.ok(localOut.includes("http://127.0.0.1:18443"));
 });
 
 test("computeDiagProbeStats 准确计算多包 RTT 抖动与独立上下行吞吐", () => {

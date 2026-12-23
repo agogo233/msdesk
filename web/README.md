@@ -59,7 +59,7 @@ tar -xzf nndesk-web-v0.1.12-dist.tar.gz
 nndesk-server --web-dir ./nndesk-web-v0.1.12
 ```
 
-3. Open `https://<your-server>/web/` in any modern Chromium/WebCodecs-capable browser (or `http://localhost:21116/web/` locally).
+3. Open `https://<your-server>/web/` in any modern Chromium/WebCodecs-capable browser (or `http://localhost:18080/web/` locally).
 
 ### Option 2: Build from Source
 

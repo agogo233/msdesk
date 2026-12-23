@@ -188,7 +188,7 @@ class RustCoreMappersTest {
     fun accountStateUi_preservesCoreSyncSummaryAndDetectsLegacyServerMode() {
         val legacy = AccountStateUi(
             loggedIn = true,
-            serverUrl = "http://47.95.236.2:21116",
+            serverUrl = "http://47.95.236.2:18080",
             username = "kong",
             syncedDeviceCount = 4,
             syncSummary = "已同步 4 台电脑 · 兼容旧服只读列表",
@@ -198,7 +198,7 @@ class RustCoreMappersTest {
 
         val ready = AccountStateUi(
             loggedIn = true,
-            serverUrl = "http://47.95.236.2:21116",
+            serverUrl = "http://47.95.236.2:18080",
             username = "kong",
             syncedDeviceCount = 4,
             syncSummary = "已同步 4 台电脑 · 同账号免密已就绪",

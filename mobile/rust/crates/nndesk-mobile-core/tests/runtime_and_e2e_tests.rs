@@ -258,13 +258,13 @@ fn pollster_block_on<F: std::future::Future>(fut: F) -> F::Output {
 /// 即使携带 STUN 端口，也只能把提示交给匹配通告的中继。
 #[test]
 fn effective_relay_policy_only_attaches_hint_when_custom_urls_match_advertised_relay() {
-    let adv_url = "https://relay.example.internal:3340/".to_owned();
-    let mut adv_hint = CustomRelayHint::from_stun_ports(Some(&adv_url), Some([3478, 3479]));
+    let adv_url = "https://relay.example.internal:18443/".to_owned();
+    let mut adv_hint = CustomRelayHint::from_stun_ports(Some(&adv_url), Some([19001, 19002]));
     adv_hint.extra_root_certs_der = vec![vec![0x30, 0x82, 0x01, 0x0A]];
-    adv_hint.set_qad_configured(&adv_url, "relay.example.internal", 7842);
+    adv_hint.set_qad_configured(&adv_url, "relay.example.internal", 19000);
 
     assert!(urls_contain_relay(
-        &["https://RELAY.example.internal:3340".to_owned()],
+        &["https://RELAY.example.internal:18443".to_owned()],
         &adv_url
     ));
     assert!(!urls_contain_relay(
@@ -276,7 +276,7 @@ fn effective_relay_policy_only_attaches_hint_when_custom_urls_match_advertised_r
     let (matched_policy, matched_hint) = resolve_effective_relay_policy_and_hint(
         RelayPolicy::Custom(vec![
             "https://backup.example.net".to_owned(),
-            "https://RELAY.EXAMPLE.INTERNAL:3340".to_owned(),
+            "https://RELAY.EXAMPLE.INTERNAL:18443".to_owned(),
         ]),
         Some(adv_url.clone()),
         adv_hint.clone(),
@@ -351,7 +351,7 @@ fn refreshed_health_qad_metadata_persists_to_vault_across_sync() {
     let rt = MobileCoreRuntime::create(cfg.clone(), keystore.clone()).expect("create rt");
     let mobile_ep = rt.local_endpoint_id();
 
-    let health_port = Arc::new(std::sync::atomic::AtomicU16::new(7842));
+    let health_port = Arc::new(std::sync::atomic::AtomicU16::new(19000));
     let health_port_srv = Arc::clone(&health_port);
     let mobile_ep_srv = mobile_ep.clone();
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();
@@ -377,7 +377,7 @@ fn refreshed_health_qad_metadata_persists_to_vault_across_sync() {
                         .to_owned()
                 } else if first_line.starts_with("GET /api/v1/health") {
                     format!(
-                        r#"{{"status":"ok","version":"0.2.0","relay_url":"http://127.0.0.1:3340","relay_quic_port":{qad_port},"relay_stun_ports":[3478,3479],"relay_quic_cert_pem":null,"embedded_relay_enabled":true,"registration_mode":"open"}}"#
+                        r#"{{"status":"ok","version":"0.2.0","relay_url":"http://127.0.0.1:18443","relay_quic_port":{qad_port},"relay_stun_ports":[19001,19002],"relay_quic_cert_pem":null,"embedded_relay_enabled":true,"registration_mode":"open"}}"#
                     )
                 } else if first_line.starts_with("GET /api/v1/auth/me") {
                     r#"{"id":"u_qad","username":"kong"}"#.to_owned()
@@ -408,7 +408,7 @@ fn refreshed_health_qad_metadata_persists_to_vault_across_sync() {
         "secret123".to_owned(),
     ))
     .expect("login");
-    assert_eq!(snap1.relay_quic_port, Some(7842));
+    assert_eq!(snap1.relay_quic_port, Some(19000));
 
     // 模拟服务端轮换 QAD 端口后执行同步：新端口必须持久化回 Vault，供重启冷启动直接加载
     health_port.store(7999, std::sync::atomic::Ordering::SeqCst);
@@ -427,6 +427,6 @@ fn refreshed_health_qad_metadata_persists_to_vault_across_sync() {
     assert_eq!(rt2.account_snapshot().relay_quic_port, Some(7999));
     assert_eq!(
         rt2.advertised_custom_relay().1.stun_addrs,
-        [3478, 3479].map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        [19001, 19002].map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)))
     );
 }

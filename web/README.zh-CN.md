@@ -59,7 +59,7 @@ tar -xzf nndesk-web-v0.1.12-dist.tar.gz
 nndesk-server --web-dir ./nndesk-web-v0.1.12
 ```
 
-3. 浏览器访问自建服地址 `https://<your-server>/web/`（本机调试访问 `http://localhost:21116/web/`）即可使用。
+3. 浏览器访问自建服地址 `https://<your-server>/web/`（本机调试访问 `http://localhost:18080/web/`）即可使用。
 
 ### 方式二：从源码本地构建
 

@@ -151,8 +151,8 @@ fn account() -> StoredMobileAccount {
         username: "kong".to_owned(),
         token: "token-a".to_owned(),
         relay_url: Some("https://relay-a.example".to_owned()),
-        relay_quic_port: Some(7842),
-        relay_stun_ports: Some([3478, 3479]),
+        relay_quic_port: Some(19000),
+        relay_stun_ports: Some([19001, 19002]),
         relay_quic_cert_pem: None,
         legacy_server_mode: false,
         synced_host_count: 0,
@@ -179,7 +179,7 @@ fn health(relay_url: &str, port: u16) -> ServerHealthDto {
         embedded_relay_enabled: true,
         registration_mode: "open".to_owned(),
         relay_quic_port: Some(port),
-        relay_stun_ports: Some([3478, 3479]),
+        relay_stun_ports: Some([19001, 19002]),
         relay_quic_cert_pem: None,
     }
 }
@@ -262,8 +262,8 @@ fn cross_server_health_metadata_cannot_replace_active_session_relay() {
         guard.session = Some(account());
         guard.discovered_server_url = Some("https://a.example".to_owned());
         guard.discovered_relay_url = Some("https://relay-a.example".to_owned());
-        guard.discovered_quic_port = Some(7842);
-        guard.discovered_stun_ports = Some([3478, 3479]);
+        guard.discovered_quic_port = Some(19000);
+        guard.discovered_stun_ports = Some([19001, 19002]);
     }
 
     block_on(manager.record_health_metadata_and_persist(
@@ -280,7 +280,7 @@ fn cross_server_health_metadata_cannot_replace_active_session_relay() {
         guard.discovered_relay_url.as_deref(),
         Some("https://relay-a.example")
     );
-    assert_eq!(guard.discovered_quic_port, Some(7842));
+    assert_eq!(guard.discovered_quic_port, Some(19000));
     assert_eq!(
         guard
             .session

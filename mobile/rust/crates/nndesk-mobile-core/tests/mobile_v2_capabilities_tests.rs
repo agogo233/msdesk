@@ -419,7 +419,7 @@ async fn link_diagnosis_evaluates_8_branch_causes_and_generates_proxy_rules_and_
 
     let endpoints = vec![
         "https://desk.example.com:8443".to_owned(),
-        "https://relay.nndesk.example.com:3340".to_owned(),
+        "https://relay.nndesk.example.com:18443".to_owned(),
     ];
     let diag = execute_link_diagnosis_over_transport(TransportDiagInput {
         transport: &tr,
