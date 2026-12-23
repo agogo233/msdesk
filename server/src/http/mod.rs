@@ -11,6 +11,7 @@ pub mod relay_proxy;
 pub mod web_static;
 
 pub use client_ip::ClientIp;
+pub use relay_announce::{AdminRateLimiter, RelayAnnouncementRegistry};
 
 use std::{
     net::SocketAddr,

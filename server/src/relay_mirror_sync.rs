@@ -117,7 +117,7 @@ pub fn spawn_mirror_sync_task(
     base_url: String,
     admin_token: String,
     period: Duration,
-    shutdown_rx: oneshot::Receiver<()>,
+    mut shutdown_rx: oneshot::Receiver<()>,
 ) -> JoinHandle<()> {
     let gate = SyncWarningGate::default();
     tokio::spawn(async move {
