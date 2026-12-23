@@ -57,11 +57,9 @@ jobs:
           ref: ${{ steps.meta.outputs.tag }}
 
       - name: Verify Cargo.toml version matches release tag
-        # Checkout 之后 workspace 才有 web/ 目录，working-directory 必须在此时才生效。
-        defaults:
-          run:
-            working-directory: web
         shell: bash
+        # Checkout 之后 workspace 才有 web/ 目录，此步骤可安全进入。
+        working-directory: web
         env:
           EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
         run: |
@@ -82,10 +80,8 @@ jobs:
           PY
 
       - name: Verify release notes generator self-tests
-        defaults:
-          run:
-            working-directory: web
         shell: bash
+        working-directory: web
         run: python3 scripts/test-generate-release-notes.py
 
   build:

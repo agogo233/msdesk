@@ -71,11 +71,10 @@ jobs:
 
       - name: Validate manifest and compute release metadata
         id: release
-        # Checkout 之后 workspace 才有 server/ 目录，working-directory 必须在此时才生效。
-        defaults:
-          run:
-            working-directory: server
         shell: bash
+        # Checkout 之后 workspace 才有 server/ 目录，此步骤可安全进入。
+        working-directory: server
+        env:
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
