@@ -75,7 +75,6 @@ jobs:
         # Checkout 之后 workspace 才有 server/ 目录，此步骤可安全进入。
         working-directory: server
         env:
-        env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           python3 - <<'PY'
