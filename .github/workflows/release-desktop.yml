@@ -5,8 +5,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.1.2)"
-        required: true
+        description: "Release tag to build and publish (e.g. v0.1.2); leave empty to build the dispatched commit and derive the version from Cargo.toml"
+        required: false
         type: string
       release_notes:
         description: "Optional extra Markdown release notes"
@@ -25,61 +25,80 @@ jobs:
     name: Preflight release checks
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-      version: ${{ steps.meta.outputs.version }}
+      ref: ${{ steps.meta.outputs.ref }}
+      tag: ${{ steps.verify.outputs.tag }}
+      version: ${{ steps.verify.outputs.version }}
 
     steps:
-      - name: Resolve and validate release tag format
+      - name: Resolve build ref and validate optional release tag
         id: meta
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            TAG="$INPUT_TAG"
-          else
+          TAG="${INPUT_TAG:-}"
+          if [[ -z "$TAG" && "$EVENT_NAME" != "workflow_dispatch" ]]; then
             TAG="$REF_NAME"
           fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          if [[ -n "$TAG" && ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid release tag format: '$TAG' (expected ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$)" >&2
             exit 1
           fi
-          VERSION="${TAG#v}"
+          if [[ -n "$TAG" ]]; then
+            REF="$TAG"
+          else
+            REF="$COMMIT_SHA"
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout release tag
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.meta.outputs.tag }}
+          ref: ${{ steps.meta.outputs.ref }}
 
       - name: Verify Cargo.toml workspace version matches release tag
+        id: verify
         shell: bash
         env:
-          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+          EXPECTED_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import os
+          import re
           import tomllib
           from pathlib import Path
 
-          expected = os.environ["EXPECTED_VERSION"]
           cargo_toml = Path("Cargo.toml")
           with cargo_toml.open("rb") as fh:
               data = tomllib.load(fh)
           actual = data.get("workspace", {}).get("package", {}).get("version")
-          if actual != expected:
+          if not isinstance(actual, str) or not re.match(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$", actual):
               raise SystemExit(
-                  f"Cargo.toml [workspace.package].version ({actual!r}) does not match release tag version ({expected!r})"
+                  f"Cargo.toml [workspace.package].version is missing or invalid: {actual!r}"
               )
-          print(f"Verified workspace version matches release tag: {actual}")
+          tag = os.environ["EXPECTED_TAG"].strip()
+          if tag:
+              expected = tag[1:]
+              if actual != expected:
+                  raise SystemExit(
+                      f"Cargo.toml [workspace.package].version ({actual!r}) does not match release tag version ({expected!r})"
+                  )
+              print(f"Verified workspace version matches release tag: {actual}")
+          else:
+              tag = f"v{actual}"
+              print(f"Derived release tag from Cargo.toml workspace version: {tag}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version={actual}\n")
           PY
 
-      - name: Verify NNDESK_UPDATE_PUBLIC_KEY_BASE64 repository variable
+      - name: Verify optional NNDESK_UPDATE_PUBLIC_KEY_BASE64 repository variable
         shell: bash
         env:
           NNDESK_UPDATE_PUBLIC_KEY_BASE64: ${{ vars.NNDESK_UPDATE_PUBLIC_KEY_BASE64 }}
@@ -91,9 +110,8 @@ jobs:
 
           raw = os.environ.get("NNDESK_UPDATE_PUBLIC_KEY_BASE64", "").strip()
           if not raw:
-              raise SystemExit(
-                  "Repository variable NNDESK_UPDATE_PUBLIC_KEY_BASE64 is missing or empty"
-              )
+              print("::notice::NNDESK_UPDATE_PUBLIC_KEY_BASE64 is empty; in-app updater is disabled (UPDATES_ENABLED=false), skipping public key injection")
+              raise SystemExit(0)
           try:
               decoded = base64.b64decode(raw, validate=True)
           except ValueError as error:
@@ -132,7 +150,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.preflight.outputs.tag }}
+          ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Install Linux system and packaging dependencies
         if: runner.os == 'Linux'
@@ -192,8 +210,8 @@ jobs:
           set -euo pipefail
           KEY="$(printf '%s' "$UPDATE_PUBLIC_KEY_BASE64" | tr -d '\r\n ')"
           if [[ -z "$KEY" ]]; then
-            echo "NNDESK_UPDATE_PUBLIC_KEY_BASE64 repository variable is empty" >&2
-            exit 1
+            echo "NNDESK_UPDATE_PUBLIC_KEY_BASE64 is empty; skipping updater public key injection (UPDATES_ENABLED=false)"
+            exit 0
           fi
           echo "NNDESK_UPDATE_PUBLIC_KEY_BASE64=$KEY" >> "$GITHUB_ENV"
 
@@ -317,10 +335,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout release tag
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.preflight.outputs.tag }}
+          ref: ${{ needs.preflight.outputs.ref }}
           # 发布说明需要按上一个发布 tag 计算提交区间，必须拉取完整历史与 tags。
           fetch-depth: 0
           fetch-tags: true

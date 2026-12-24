@@ -5,8 +5,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (e.g. v0.1.0)"
-        required: true
+        description: "Release tag to build and publish (e.g. v0.1.0); leave empty to build the dispatched commit and derive the version from mobile/rust/Cargo.toml"
+        required: false
         type: string
       release_notes:
         description: "Optional extra Markdown release notes"
@@ -24,84 +24,87 @@ jobs:
   preflight:
     name: Preflight release checks
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: mobile
     outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-      version: ${{ steps.meta.outputs.version }}
+      ref: ${{ steps.meta.outputs.ref }}
+      tag: ${{ steps.verify.outputs.tag }}
+      version: ${{ steps.verify.outputs.version }}
 
     steps:
-      - name: Resolve and validate release tag format
+      - name: Resolve build ref and validate optional release tag
         id: meta
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="$REF_NAME"
-          fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          TAG="${INPUT_TAG:-}"
+          if [[ -n "$TAG" && ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid release tag format: '$TAG' (expected ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$)" >&2
             exit 1
           fi
-          VERSION="${TAG#v}"
+          if [[ -n "$TAG" ]]; then
+            REF="$TAG"
+          else
+            REF="$COMMIT_SHA"
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout release tag
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.meta.outputs.tag }}
+          ref: ${{ steps.meta.outputs.ref }}
 
-      - name: Verify Rust, Android, and iOS versions match release tag
+      - name: Verify Rust and Android versions match release version
+        id: verify
         shell: bash
+        working-directory: mobile
         env:
-          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+          EXPECTED_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import os
-          import plistlib
           import re
           import tomllib
           from pathlib import Path
 
-          expected = os.environ["EXPECTED_VERSION"]
-
           cargo_data = tomllib.loads(Path("rust/Cargo.toml").read_text(encoding="utf-8"))
-          rust_version = cargo_data.get("workspace", {}).get("package", {}).get("version")
-          if rust_version != expected:
+          actual = cargo_data.get("workspace", {}).get("package", {}).get("version")
+          if not isinstance(actual, str) or not re.match(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$", actual):
               raise SystemExit(
-                  f"rust/Cargo.toml [workspace.package].version ({rust_version!r}) != {expected!r}"
+                  f"rust/Cargo.toml [workspace.package].version is missing or invalid: {actual!r}"
               )
+          tag = os.environ["EXPECTED_TAG"].strip()
+          if tag:
+              expected = tag[1:]
+              if actual != expected:
+                  raise SystemExit(
+                      f"rust/Cargo.toml [workspace.package].version ({actual!r}) != {expected!r}"
+                  )
+              print(f"Verified rust/Cargo.toml version matches release tag: {actual}")
+          else:
+              tag = f"v{actual}"
+              print(f"Derived release tag from rust/Cargo.toml workspace version: {tag}")
 
           gradle_text = Path("android/app/build.gradle.kts").read_text(encoding="utf-8")
           match = re.search(r'versionName\s*=\s*"([^"]+)"', gradle_text)
           android_version = match.group(1) if match else None
-          if android_version != expected:
+          if android_version != actual:
               raise SystemExit(
-                  f"android/app/build.gradle.kts versionName ({android_version!r}) != {expected!r}"
+                  f"android/app/build.gradle.kts versionName ({android_version!r}) != {actual!r}"
               )
 
-          with Path("ios/Resources/Info.plist").open("rb") as fh:
-              plist_data = plistlib.load(fh)
-          ios_version = plist_data.get("CFBundleShortVersionString")
-          if ios_version != expected:
-              raise SystemExit(
-                  f"ios/Resources/Info.plist CFBundleShortVersionString ({ios_version!r}) != {expected!r}"
-              )
-
-          print(f"Verified Rust, Android, and iOS versions all match release tag: {expected}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version={actual}\n")
           PY
 
       - name: Verify release notes generator self-tests
         shell: bash
+        working-directory: mobile
         run: python3 scripts/test-generate-release-notes.py
 
   android:
@@ -114,7 +117,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.preflight.outputs.tag }}
+          ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -254,6 +257,8 @@ jobs:
 
   ios:
     name: Build iOS Unsigned IPA (arm64)
+    # TODO: 当前仅需 Android 产物，恢复 iOS 构建时删除下行 if
+    if: ${{ false }}
     needs: preflight
     runs-on: macos-15
     timeout-minutes: 90
@@ -262,7 +267,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.preflight.outputs.tag }}
+          ref: ${{ needs.preflight.outputs.ref }}
 
       - name: Install Rust toolchain and iOS targets
         shell: bash
@@ -359,10 +364,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout release tag
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.preflight.outputs.tag }}
+          ref: ${{ needs.preflight.outputs.ref }}
           # 发布说明需要按上一个发布 tag 计算提交区间，必须拉取完整历史与 tags。
           fetch-depth: 0
           fetch-tags: true
