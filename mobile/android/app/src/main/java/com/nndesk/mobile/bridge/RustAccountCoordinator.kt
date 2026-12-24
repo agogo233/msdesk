@@ -36,10 +36,6 @@ internal class RustAccountCoordinator(
     @Volatile
     private var periodicSyncJob: Job? = null
 
-    /** 连接失败触发的静默同步冷却基线（60s 内至多触发一次，避免失败风暴）。 */
-    @Volatile
-    private var lastFailureSyncAtMs: Long = 0L
-
     companion object {
         /** 周期静默同步间隔（毫秒）。 */
         private const val PERIODIC_SYNC_INTERVAL_MS = 60_000L
