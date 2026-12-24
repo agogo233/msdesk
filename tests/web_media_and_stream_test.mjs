@@ -3,6 +3,7 @@
 // 覆盖 Annex-B 切分、`avcC`/`hvcC` 构造、4 字节长度前缀打包与 `64 KiB` 流式大文件切片。
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 
 import {
@@ -11,7 +12,11 @@ import {
   packLengthPrefixedNalus,
   splitAnnexBNalus,
 } from "../web/media_codec.js";
-import { STREAM_CHUNK_BYTES, readFileIn64KiBChunks } from "../web/files.js";
+import {
+  STREAM_CHUNK_BYTES,
+  StreamingFileManager,
+  readFileIn64KiBChunks,
+} from "../web/files.js";
 import { computeDiagProbeStats, resolveConnectTarget, sanitizeRelayUrlsForPage } from "../web/api.js";
 import { AccountAuthController } from "../web/auth_form.js";
 import {
@@ -2406,5 +2411,530 @@ test("popup.js 替换未绘帧不确认，且只有真实 drawImage 成功才回
     }
     if (previousNavigator) Object.defineProperty(globalThis, "navigator", previousNavigator);
     else delete globalThis.navigator;
+  }
+});
+
+/** 生成确定性字节样本，避免随机性并让续传前缀与分块字节比对可精确复现。 */
+function makeUploadBytes(length) {
+  const bytes = new Uint8Array(length);
+  for (let i = 0; i < length; i++) bytes[i] = (i * 29 + 7) & 0xff;
+  return bytes;
+}
+
+/** 拼接多个 Uint8Array 片段，用于核验发送分块与喂给哈希器的完整字节序。 */
+function concatUint8Arrays(parts) {
+  const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const part of parts) {
+    out.set(part, pos);
+    pos += part.byteLength;
+  }
+  return out;
+}
+
+/** 构造挂接真实 Blob 的模拟上传文件，使测试覆盖浏览器 `slice().stream()` 读取链路。 */
+function makeUploadBlob(bytes, name = "demo.bin") {
+  const blob = new Blob([bytes]);
+  Object.defineProperty(blob, "name", { value: name, configurable: true });
+  return blob;
+}
+
+/** 构造可中止的 AbortError，模拟 `webrtc_bulk.js` 在取消信号触发时打断发送。 */
+function makeAbortError() {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+/**
+ * 构造隔离的 `StreamingFileManager.uploadFile()` 离线测试夹具。
+ * 说明：`MockBlake3Hasher` 以 SHA-256 hex 占位并记录全部输入分块字节，只验证 JS 层喂入顺序与释放；
+ * 真实 BLAKE3 摘要已由 Rust 侧 `streaming_64kib_file_transfer_and_bulk_mux` 覆盖。
+ */
+function createUploadHarness({ onAccept, onAck, onChunk, canMutate = () => true } = {}) {
+  const state = {
+    snapshots: [],
+    sentOffers: [],
+    sentChunks: [],
+    sentCompletes: [],
+    sentCancels: [],
+    hashers: [],
+    streamFinishCalls: 0,
+    capturedTransferId: null,
+  };
+  let recvStep = 0;
+
+  class MockBlake3Hasher {
+    constructor() {
+      this.chunks = [];
+      this.hash = createHash("sha256");
+      this.freed = false;
+      state.hashers.push(this);
+    }
+    update(chunk) {
+      const copy = Uint8Array.from(chunk);
+      this.chunks.push(copy);
+      this.hash.update(copy);
+    }
+    finalize_hex() {
+      return this.hash.copy().digest("hex");
+    }
+    free() {
+      this.freed = true;
+    }
+  }
+
+  const wasm = {
+    WasmBlake3Hasher: MockBlake3Hasher,
+    wasm_encode_file_offer(transferId, fileName, remotePath, totalBytes, chunkSize, blake3Hex) {
+      state.capturedTransferId = transferId;
+      return { kind: "offer", transferId, fileName, remotePath, totalBytes, chunkSize, blake3Hex };
+    },
+    wasm_encode_file_chunk(transferId, offset, data) {
+      return { kind: "chunk", transferId, offset, data: Uint8Array.from(data) };
+    },
+    wasm_encode_file_complete(transferId, blake3Hex) {
+      return { kind: "complete", transferId, blake3Hex };
+    },
+    wasm_encode_file_ctrl(action, transferId, offsetOrZero, textArg) {
+      return { kind: "ctrl", action, transferId, offsetOrZero, textArg };
+    },
+  };
+
+  let manager = null;
+  const stream = {
+    async sendFrameBytes(frame, signal) {
+      if (signal?.aborted) throw makeAbortError();
+      if (frame.kind === "offer") {
+        state.sentOffers.push(frame);
+        return;
+      }
+      if (frame.kind === "chunk") {
+        state.sentChunks.push(frame);
+        if (onChunk) {
+          await onChunk({ frame, signal, index: state.sentChunks.length - 1, manager, state });
+          if (signal?.aborted) throw makeAbortError();
+        }
+        return;
+      }
+      if (frame.kind === "complete") {
+        state.sentCompletes.push(frame);
+        return;
+      }
+      if (frame.kind === "ctrl" && frame.action === "cancel") {
+        state.sentCancels.push(frame);
+      }
+    },
+    async recvFrameObj(signal) {
+      if (signal?.aborted) throw makeAbortError();
+      const step = recvStep++;
+      if (step === 0) {
+        return onAccept
+          ? onAccept(state.capturedTransferId, signal)
+          : {
+              plane: "file_transfer",
+              type: "accept",
+              transfer_id: state.capturedTransferId,
+              resume_offset: 0,
+            };
+      }
+      if (step === 1) {
+        const totalBytes = state.sentOffers[0]?.totalBytes ?? 0;
+        const finalHex = state.sentCompletes[0]?.blake3Hex ?? "";
+        return onAck
+          ? onAck(state.capturedTransferId, totalBytes, finalHex, signal)
+          : {
+              plane: "file_transfer",
+              type: "ack",
+              transfer_id: state.capturedTransferId,
+              next_offset: totalBytes,
+            };
+      }
+      throw new Error(`unexpected recv step: ${step}`);
+    },
+    async finish() {
+      state.streamFinishCalls += 1;
+    },
+  };
+
+  const transport = {
+    wasm,
+    async openBulkStream() {
+      return stream;
+    },
+  };
+
+  manager = new StreamingFileManager(
+    () => transport,
+    (tasks) => {
+      for (const task of tasks) {
+        state.snapshots.push({
+          id: task.id,
+          state: task.state,
+          remotePath: task.remotePath,
+          transferredBytes: task.transferredBytes,
+          detail: task.detail,
+        });
+      }
+    },
+    canMutate
+  );
+
+  return { manager, state };
+}
+
+test("uploadFile 普通 accept 保留原路径并校验完成后释放资源", async () => {
+  const payload = makeUploadBytes(STREAM_CHUNK_BYTES + 321);
+  const { manager, state } = createUploadHarness();
+
+  const task = await manager.uploadFile(makeUploadBlob(payload, "plain.bin"), "/incoming");
+  const expectedHex = state.hashers[0].finalize_hex();
+
+  assert.equal(task.state, "completed");
+  assert.equal(task.remotePath, "/incoming");
+  assert.equal(task.transferredBytes, payload.byteLength);
+  assert.ok(task.detail.includes(expectedHex.slice(0, 10)));
+  assert.deepEqual(concatUint8Arrays(state.sentChunks.map((c) => c.data)), payload);
+  assert.equal(state.sentCompletes.length, 1);
+  assert.equal(state.sentCompletes[0].transferId, state.capturedTransferId);
+  assert.equal(state.sentCompletes[0].blake3Hex, expectedHex);
+  assert.equal(state.hashers[0].freed, true);
+  assert.equal(state.streamFinishCalls, 1);
+});
+
+test("uploadFile 在 accept 携带 resolved_path 时于首次 in_progress 通知前更新 remotePath", async () => {
+  const payload = makeUploadBytes(STREAM_CHUNK_BYTES + 12);
+  const resolvedPath = "C:\\Users\\demo\\Desktop\\drop.bin";
+  const { manager, state } = createUploadHarness({
+    onAccept: (transferId) => ({
+      plane: "file_transfer",
+      type: "accept",
+      transfer_id: transferId,
+      resume_offset: 0,
+      resolved_path: resolvedPath,
+    }),
+  });
+
+  const task = await manager.uploadFile(makeUploadBlob(payload, "drop.bin"), "/@drop/0/100/200");
+  const firstInProgress = state.snapshots.find((snap) => snap.state === "in_progress");
+
+  assert.ok(firstInProgress);
+  assert.equal(firstInProgress.remotePath, resolvedPath);
+  assert.equal(task.remotePath, resolvedPath);
+  assert.equal(task.state, "completed");
+  assert.equal(state.hashers[0].freed, true);
+  assert.equal(state.streamFinishCalls, 1);
+});
+
+test("uploadFile 在 accept 省略 resolved_path 时保留原路径并继续合法断点续传", async () => {
+  const payload = makeUploadBytes(STREAM_CHUNK_BYTES * 2 + 19);
+  const resumeOffset = STREAM_CHUNK_BYTES;
+  const { manager, state } = createUploadHarness({
+    onAccept: (transferId) => ({
+      plane: "file_transfer",
+      type: "accept",
+      transfer_id: transferId,
+      resume_offset: resumeOffset,
+    }),
+  });
+
+  const task = await manager.uploadFile(makeUploadBlob(payload, "fallback.bin"), "/@drop/0/1/2");
+  const firstInProgress = state.snapshots.find((snap) => snap.state === "in_progress");
+
+  assert.equal(firstInProgress?.remotePath, "/@drop/0/1/2");
+  assert.equal(task.remotePath, "/@drop/0/1/2");
+  assert.equal(state.sentChunks[0]?.offset, resumeOffset);
+  assert.deepEqual(
+    concatUint8Arrays(state.sentChunks.map((c) => c.data)),
+    payload.subarray(resumeOffset)
+  );
+  assert.deepEqual(concatUint8Arrays(state.hashers[0].chunks), payload);
+  assert.equal(task.state, "completed");
+});
+
+test("uploadFile 携带 resolved_path 与非零 resume_offset 时哈希覆盖本地前缀与后续分块", async () => {
+  const payload = makeUploadBytes(STREAM_CHUNK_BYTES * 2 + 513);
+  const resumeOffset = STREAM_CHUNK_BYTES + 123;
+  const resolvedPath = "/Users/测试/桌面/resumed.bin";
+  const { manager, state } = createUploadHarness({
+    onAccept: (transferId) => ({
+      plane: "file_transfer",
+      type: "accept",
+      transfer_id: transferId,
+      resume_offset: resumeOffset,
+      resolved_path: resolvedPath,
+    }),
+  });
+
+  const task = await manager.uploadFile(makeUploadBlob(payload, "resumed.bin"), "/incoming");
+  const firstInProgress = state.snapshots.find((snap) => snap.state === "in_progress");
+
+  assert.equal(firstInProgress?.remotePath, resolvedPath);
+  assert.equal(task.remotePath, resolvedPath);
+  assert.equal(task.transferredBytes, payload.byteLength);
+  assert.equal(state.sentChunks[0]?.offset, resumeOffset);
+  assert.deepEqual(
+    concatUint8Arrays(state.sentChunks.map((c) => c.data)),
+    payload.subarray(resumeOffset)
+  );
+  assert.deepEqual(concatUint8Arrays(state.hashers[0].chunks), payload);
+  assert.equal(state.sentCompletes[0]?.blake3Hex, state.hashers[0].finalize_hex());
+  assert.equal(task.state, "completed");
+});
+
+test("uploadFile 将超出文件大小的 resume_offset 钳制至 file.size 且零分块完成", async () => {
+  const payload = makeUploadBytes(STREAM_CHUNK_BYTES + 77);
+  const { manager, state } = createUploadHarness({
+    onAccept: (transferId) => ({
+      plane: "file_transfer",
+      type: "accept",
+      transfer_id: transferId,
+      resume_offset: payload.byteLength + 4096,
+    }),
+  });
+
+  const task = await manager.uploadFile(makeUploadBlob(payload, "clamped.bin"), "/incoming");
+
+  assert.equal(state.sentChunks.length, 0);
+  assert.equal(task.transferredBytes, payload.byteLength);
+  assert.deepEqual(concatUint8Arrays(state.hashers[0].chunks), payload);
+  assert.equal(state.sentCompletes.length, 1);
+  assert.equal(task.state, "completed");
+});
+
+test("uploadFile 握手先验 plane 再验 transfer_id，不匹配或缺失时零分块失败", async () => {
+  const payload = makeUploadBytes(128);
+  const cases = [
+    {
+      name: "plane 错误优先于 transfer_id 校验",
+      makeAccept: () => ({ plane: "file_browser", type: "accept", transfer_id: "wrong" }),
+      pattern: /未响应文件传输握手/,
+    },
+    {
+      name: "transfer_id 不匹配",
+      makeAccept: () => ({
+        plane: "file_transfer",
+        type: "accept",
+        transfer_id: "00000000-0000-4000-8000-000000000000",
+        resume_offset: 0,
+      }),
+      pattern: /transfer_id/,
+    },
+    {
+      name: "transfer_id 缺失",
+      makeAccept: () => ({ plane: "file_transfer", type: "accept", resume_offset: 0 }),
+      pattern: /transfer_id/,
+    },
+    {
+      name: "transfer_id 为 null",
+      makeAccept: () => ({
+        plane: "file_transfer",
+        type: "accept",
+        transfer_id: null,
+        resume_offset: 0,
+      }),
+      pattern: /transfer_id/,
+    },
+  ];
+
+  for (const tc of cases) {
+    const { manager, state } = createUploadHarness({ onAccept: tc.makeAccept });
+    await assert.rejects(
+      () => manager.uploadFile(makeUploadBlob(payload, "bad-handshake.bin"), "/incoming"),
+      tc.pattern,
+      tc.name
+    );
+    assert.equal(state.sentChunks.length, 0, tc.name);
+    assert.equal(state.sentCompletes.length, 0, tc.name);
+    assert.equal(state.snapshots.at(-1)?.state, "failed", tc.name);
+    assert.equal(state.hashers[0].freed, true, tc.name);
+    assert.equal(state.streamFinishCalls, 1, tc.name);
+  }
+});
+
+test("uploadFile 收到匹配 transfer_id 的 reject 时失败并保留原因", async () => {
+  const payload = makeUploadBytes(128);
+  const { manager, state } = createUploadHarness({
+    onAccept: (transferId) => ({
+      plane: "file_transfer",
+      type: "reject",
+      transfer_id: transferId,
+      reason: "磁盘空间不足",
+    }),
+  });
+
+  await assert.rejects(
+    () => manager.uploadFile(makeUploadBlob(payload, "rejected.bin"), "/incoming"),
+    /磁盘空间不足/
+  );
+  assert.equal(state.sentChunks.length, 0);
+  assert.equal(state.snapshots.at(-1)?.state, "failed");
+  assert.equal(state.snapshots.at(-1)?.detail, "磁盘空间不足");
+  assert.equal(state.hashers[0].freed, true);
+  assert.equal(state.streamFinishCalls, 1);
+});
+
+test("uploadFile 对非法最终 ack（plane / transfer_id / next_offset）均禁止标记 completed", async () => {
+  const payload = makeUploadBytes(256);
+  const cases = [
+    {
+      name: "plane 错误",
+      makeAck: (transferId, total) => ({
+        plane: "file_browser",
+        type: "ack",
+        transfer_id: transferId,
+        next_offset: total,
+      }),
+      pattern: /确认/,
+    },
+    {
+      name: "transfer_id 不匹配",
+      makeAck: (_transferId, total) => ({
+        plane: "file_transfer",
+        type: "ack",
+        transfer_id: "00000000-0000-4000-8000-000000000000",
+        next_offset: total,
+      }),
+      pattern: /transfer_id/,
+    },
+    {
+      name: "不匹配任务的 reject 优先报 transfer_id 不匹配而非诱饵 reason",
+      makeAck: () => ({
+        plane: "file_transfer",
+        type: "reject",
+        transfer_id: "00000000-0000-4000-8000-000000000000",
+        reason: "其他任务的诱饵错误",
+      }),
+      pattern: /transfer_id 不匹配/,
+    },
+    {
+      name: "next_offset 小于 totalBytes",
+      makeAck: (transferId, total) => ({
+        plane: "file_transfer",
+        type: "ack",
+        transfer_id: transferId,
+        next_offset: total - 1,
+      }),
+      pattern: /偏移/,
+    },
+    {
+      name: "next_offset 大于 totalBytes",
+      makeAck: (transferId, total) => ({
+        plane: "file_transfer",
+        type: "ack",
+        transfer_id: transferId,
+        next_offset: total + 1,
+      }),
+      pattern: /偏移/,
+    },
+    {
+      name: "next_offset 缺失",
+      makeAck: (transferId) => ({
+        plane: "file_transfer",
+        type: "ack",
+        transfer_id: transferId,
+      }),
+      pattern: /偏移/,
+    },
+    {
+      name: "next_offset 为字符串",
+      makeAck: (transferId, total) => ({
+        plane: "file_transfer",
+        type: "ack",
+        transfer_id: transferId,
+        next_offset: String(total),
+      }),
+      pattern: /偏移/,
+    },
+  ];
+
+  for (const tc of cases) {
+    const { manager, state } = createUploadHarness({ onAck: tc.makeAck });
+    await assert.rejects(
+      () => manager.uploadFile(makeUploadBlob(payload, "bad-ack.bin"), "/incoming"),
+      tc.pattern,
+      tc.name
+    );
+    assert.equal(
+      state.snapshots.some((snap) => snap.state === "completed"),
+      false,
+      tc.name
+    );
+    assert.equal(state.snapshots.at(-1)?.state, "failed", tc.name);
+    assert.equal(state.hashers[0].freed, true, tc.name);
+    assert.equal(state.streamFinishCalls, 1, tc.name);
+  }
+});
+
+test("uploadFile 支持零字节文件正常完成", async () => {
+  const { manager, state } = createUploadHarness();
+  const task = await manager.uploadFile(makeUploadBlob(new Uint8Array(0), "empty.bin"), "/incoming");
+
+  assert.equal(task.state, "completed");
+  assert.equal(task.totalBytes, 0);
+  assert.equal(task.transferredBytes, 0);
+  assert.equal(state.sentChunks.length, 0);
+  assert.equal(state.sentCompletes.length, 1);
+  assert.equal(state.sentCompletes[0].blake3Hex, state.hashers[0].finalize_hex());
+  assert.equal(state.hashers[0].freed, true);
+  assert.equal(state.streamFinishCalls, 1);
+});
+
+test("uploadFile 在上传途中取消后进入 cancelled、发送 cancel 并释放哈希器与流", async () => {
+  const payload = makeUploadBytes(STREAM_CHUNK_BYTES * 3 + 11);
+  const { manager, state } = createUploadHarness({
+    onChunk: ({ index, manager: mgr, state: st }) => {
+      if (index === 0) {
+        mgr.cancelTask(st.capturedTransferId);
+      }
+    },
+  });
+
+  const task = await manager.uploadFile(makeUploadBlob(payload, "cancel.bin"), "/incoming");
+
+  assert.equal(task.state, "cancelled");
+  assert.equal(state.sentChunks.length, 1);
+  assert.equal(state.sentCompletes.length, 0);
+  assert.equal(state.sentCancels.length, 1);
+  assert.equal(state.sentCancels[0].transferId, state.capturedTransferId);
+  assert.equal(state.hashers[0].freed, true);
+  assert.equal(state.streamFinishCalls, 1);
+});
+
+test("uploadFile 归一化非法 resume_offset 并忽略空白或非字符串 resolved_path", async () => {
+  const payload = makeUploadBytes(256);
+  for (const [label, resumeOffset, resolvedPath, expectedPath] of [
+    ["NaN 与空串", Number.NaN, "", "/incoming"],
+    ["非数字字符串与纯空白", "abc", "   \t\n", "/incoming"],
+    ["负数与 null", -100, null, "/incoming"],
+    ["Infinity 与非字符串", Number.POSITIVE_INFINITY, 12345, "/incoming"],
+    ["小数偏移向下取整且保留含尖括号合法路径", 10.9, "/tmp/<demo>/报告.bin", "/tmp/<demo>/报告.bin"],
+  ]) {
+    const { manager, state } = createUploadHarness({
+      onAccept: (transferId) => ({
+        plane: "file_transfer",
+        type: "accept",
+        transfer_id: transferId,
+        resume_offset: resumeOffset,
+        resolved_path: resolvedPath,
+      }),
+    });
+    const task = await manager.uploadFile(makeUploadBlob(payload, "edge.bin"), "/incoming");
+    const expectedStart =
+      Number.isFinite(Number(resumeOffset)) && Number(resumeOffset) > 0
+        ? Math.floor(Number(resumeOffset))
+        : 0;
+    assert.equal(task.state, "completed", label);
+    assert.equal(task.remotePath, expectedPath, label);
+    assert.equal(task.transferredBytes, payload.byteLength, label);
+    assert.equal(Number.isFinite(task.speedBps), true, label);
+    assert.equal(state.sentChunks[0]?.offset, expectedStart, label);
+    assert.deepEqual(
+      concatUint8Arrays(state.sentChunks.map((c) => c.data)),
+      payload.subarray(expectedStart),
+      label
+    );
+    assert.deepEqual(concatUint8Arrays(state.hashers[0].chunks), payload, label);
   }
 });

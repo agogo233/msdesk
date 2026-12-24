@@ -7,6 +7,7 @@
 //! @author kongweiguang
 
 pub mod codec;
+pub mod file_transfer_compat;
 pub mod keymap_hid;
 pub mod quic_crypto;
 pub mod session_auth;

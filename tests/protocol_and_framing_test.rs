@@ -4,24 +4,26 @@
 
 use nndesk_domain::{
     CursorCaptureMode, CursorMode, CursorPresentation, DeviceOs, EndpointIdentity, LinkDiagReport,
-    LinkPathMode, LocalEnvStatus, NatTopologyKind,
+    LinkPathMode, LocalEnvStatus, NatTopologyKind, TransferId,
 };
 use nndesk_protocol::{
     AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ControlMessage, CursorBitmap,
     CursorPresentationUpdate, CursorShapeUpdate, CursorStateUpdate, CursorStreamScope,
-    DatagramPacket, FEAT_CURSOR_PRESENTATION, FileTransferFrame, FrameFlags, KeyState,
-    MobileViewportFitParams, ModifierFlags, PeerCapabilitiesExtInfo, ReliableInputEvent,
-    VideoFrameHeader, WebRtcChannelKind, WebRtcSignalKind, WireVideoCodec,
-    compute_auth_proof_digest, decode_bulk_frame, encode_control_frame,
+    DatagramPacket, FEAT_CURSOR_PRESENTATION, FEAT_TRANSFER_RESOLVED_PATH, FileTransferFrame,
+    FrameFlags, KeyState, MAX_APP_PATH_BYTES, MobileViewportFitParams, ModifierFlags,
+    PeerCapabilitiesExtInfo, ReliableInputEvent, VideoFrameHeader, WebRtcChannelKind,
+    WebRtcSignalKind, WireVideoCodec, compute_auth_proof_digest, decode_bulk_frame,
+    encode_control_frame,
 };
 use nndesk_web::codec::{
     STREAMING_FILE_CHUNK_BYTES, StreamingBlake3, WebDcReassembler, decode_control_frame_tolerant,
     decode_webrtc_bulk_mux, default_browser_net_env, encode_control_message,
     encode_diag_probe_request, encode_file_chunk_bulk_frame, encode_file_complete_bulk_frame,
-    encode_file_offer_bulk_frame, encode_mouse_move_datagram, encode_pong_frame,
-    encode_webrtc_bulk_mux, evaluate_web_diagnosis, evaluate_web_local_diagnosis,
-    parse_video_header, split_dc_chunks,
+    encode_file_offer_bulk_frame, encode_file_transfer_ctrl_frame, encode_mouse_move_datagram,
+    encode_pong_frame, encode_webrtc_bulk_mux, evaluate_web_diagnosis,
+    evaluate_web_local_diagnosis, parse_video_header, split_dc_chunks,
 };
+use nndesk_web::file_transfer_compat::sanitize_resolved_path;
 use nndesk_web::keymap_hid::{build_key_event, dom_code_to_hid};
 use nndesk_web::session_auth::{
     CREDENTIAL_AUTH_FAILED_REASON, TRUSTED_PEER_CREDENTIAL, WebAuthRetryState, WebConnectConfig,
@@ -834,4 +836,102 @@ fn cursor_transition_and_video_header_u64_fields_are_decimal_strings() {
         value["capture_timestamp_us"].as_str(),
         Some(expected.as_str())
     );
+}
+
+/// 验证 `Accept` 与 `AcceptWithPath` 的 Bulk 编解码及 WebRTC mux 往返一致，
+/// 同时确认 Web 当前保持防御性兼容、不主动宣告 `FEAT_TRANSFER_RESOLVED_PATH`。
+#[test]
+fn file_transfer_accept_and_accept_with_path_roundtrip_and_capability_gate() {
+    let tid = TransferId(Uuid::new_v4());
+    let frames = [
+        FileTransferFrame::Accept {
+            transfer_id: tid,
+            resume_offset: 65_536,
+        },
+        FileTransferFrame::AcceptWithPath {
+            transfer_id: tid,
+            resume_offset: 131_072,
+            resolved_path: r"C:\Users\测试\Desktop\report 2026.pdf".to_owned(),
+        },
+    ];
+
+    for (idx, frame) in frames.into_iter().enumerate() {
+        let wire = encode_file_transfer_ctrl_frame(frame.clone()).expect("encode accept frame");
+        let expected_bulk = BulkFrame::FileTransfer(frame);
+        let decoded = decode_bulk_frame(&wire).expect("decode accept frame");
+        assert_eq!(decoded, expected_bulk);
+
+        let stream_id = 5 + (idx as u32) * 2;
+        let muxed = encode_webrtc_bulk_mux(BulkChannelKind::FileTransfer, stream_id, &decoded)
+            .expect("encode accept mux");
+        let (kind, decoded_stream_id, decoded_muxed) =
+            decode_webrtc_bulk_mux(&muxed).expect("decode accept mux");
+        assert_eq!(kind, BulkChannelKind::FileTransfer);
+        assert_eq!(decoded_stream_id, stream_id);
+        assert_eq!(decoded_muxed, expected_bulk);
+    }
+
+    let cfg: WebConnectConfig = serde_json::from_str(
+        r#"{"endpoint_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+    )
+    .expect("parse cfg");
+    let ControlMessage::PeerCapabilitiesExt { feature_bits, .. } =
+        cfg.build_peer_capabilities_ext()
+    else {
+        panic!("expected PeerCapabilitiesExt");
+    };
+    assert_eq!(feature_bits & FEAT_TRANSFER_RESOLVED_PATH, 0);
+}
+
+/// 覆盖 `sanitize_resolved_path` 的跨平台路径形态、空白裁剪、控制字符拦截与 UTF-8 字节上限。
+#[test]
+fn sanitize_resolved_path_handles_cross_platform_boundaries_and_control_chars() {
+    for (raw, expected) in [
+        (
+            r"C:\Users\demo\Downloads\file.bin",
+            Some(r"C:\Users\demo\Downloads\file.bin"),
+        ),
+        (
+            r"\\server\share\dir\file.bin",
+            Some(r"\\server\share\dir\file.bin"),
+        ),
+        (
+            "/tmp/nndesk/upload.tar.gz",
+            Some("/tmp/nndesk/upload.tar.gz"),
+        ),
+        (
+            "/Users/测试/桌面/报告 2026.pdf",
+            Some("/Users/测试/桌面/报告 2026.pdf"),
+        ),
+        ("  /tmp/trimmed.bin  ", Some("/tmp/trimmed.bin")),
+        ("\t/tmp/a\n", Some("/tmp/a")),
+        ("", None),
+        ("   ", None),
+        ("\t\n\r", None),
+        ("/tmp/a\0b", None),
+        ("/tmp/a\nb", None),
+        ("/tmp/a\rb", None),
+        ("/tmp/a\tb", None),
+        ("/tmp/a\x7fb", None),
+    ] {
+        assert_eq!(sanitize_resolved_path(raw), expected, "raw={raw:?}");
+    }
+
+    // 长度上限按 UTF-8 字节数计算（MAX_APP_PATH_BYTES = 4096），避免多字节路径绕过约束。
+    let exact_ascii = "a".repeat(MAX_APP_PATH_BYTES);
+    let over_ascii = "a".repeat(MAX_APP_PATH_BYTES + 1);
+    assert_eq!(
+        sanitize_resolved_path(&exact_ascii),
+        Some(exact_ascii.as_str())
+    );
+    assert_eq!(sanitize_resolved_path(&over_ascii), None);
+
+    let exact_utf8 = "😀".repeat(MAX_APP_PATH_BYTES / 4);
+    let over_utf8 = "😀".repeat(MAX_APP_PATH_BYTES / 4 + 1);
+    assert_eq!(exact_utf8.len(), MAX_APP_PATH_BYTES);
+    assert_eq!(
+        sanitize_resolved_path(&exact_utf8),
+        Some(exact_utf8.as_str())
+    );
+    assert_eq!(sanitize_resolved_path(&over_utf8), None);
 }

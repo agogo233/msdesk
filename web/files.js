@@ -161,7 +161,8 @@ export class StreamingFileManager {
    * 真流式 `64 KiB` 上传单个本地文件至远端指定目录或画布拖拽落点。
    *
    * 约束：`Offer` 携带空哈希占位（被控端识别 `[0u8; 32]` 为流式上传），在逐块发送的同时用
-   * WASM `WasmBlake3Hasher` 增量计算完整文件摘要，末尾 `Complete` 校验通过并收到 `Ack` 才算完成。
+   * WASM `WasmBlake3Hasher` 增量计算完整文件摘要；握手 `accept` 与最终 `ack` 必须严格绑定
+   * 本次 `transferId` 且 `next_offset === totalBytes` 才允许推进到完成态。
    */
   async uploadFile(file, remotePath) {
     if (!this.canMutate()) throw new Error("当前为仅观看模式，禁止向远端上传文件");
@@ -209,14 +210,30 @@ export class StreamingFileManager {
       if (!accept || accept.plane !== "file_transfer") {
         throw new Error("对端未响应文件传输握手");
       }
+      if (accept.transfer_id !== transferId) {
+        throw new Error(
+          `文件传输握手 transfer_id 不匹配（期望 ${transferId}，实际 ${accept.transfer_id ?? "缺失"}）`
+        );
+      }
       if (accept.type === "reject") {
         throw new Error(accept.reason || "被控端拒绝接收文件");
       }
       if (accept.type !== "accept") {
         throw new Error(`非预期响应：${accept.type}`);
       }
+      // 须在首次 in_progress 通知前同步真实落盘路径，确保 UI 卡片与续传前缀提示展示一致
+      const resolvedPath =
+        typeof accept.resolved_path === "string" ? accept.resolved_path.trim() : "";
+      if (resolvedPath.length > 0) {
+        task.remotePath = resolvedPath;
+      }
 
-      const resumeOffset = Math.min(Number(accept.resume_offset || 0), task.totalBytes);
+      // 防御非法或损坏的 resume_offset（NaN、负数、非有限值、小数），避免污染 slice 与进度百分比
+      const rawResumeOffset = Number(accept.resume_offset);
+      const resumeOffset =
+        Number.isFinite(rawResumeOffset) && rawResumeOffset > 0
+          ? Math.min(Math.floor(rawResumeOffset), task.totalBytes)
+          : 0;
       // 断点续传场景：先流式扫过前缀喂给增量哈希器，绝不一次性读入内存
       if (resumeOffset > 0) {
         task.state = "in_progress";
@@ -264,13 +281,31 @@ export class StreamingFileManager {
       await stream.sendFrameBytes(wasm.wasm_encode_file_complete(transferId, finalHex), signal);
 
       const ack = await stream.recvFrameObj(signal);
-      if (ack?.type === "ack") {
+      if (
+        ack?.plane === "file_transfer" &&
+        ack.type === "ack" &&
+        ack.transfer_id === transferId &&
+        ack.next_offset === task.totalBytes
+      ) {
         task.state = "completed";
         task.detail = `校验通过 · ${finalHex.slice(0, 10)}`;
         this.emit();
         return task;
       }
-      throw new Error(ack?.reason || "对端 BLAKE3 校验未确认");
+      if (!ack || ack.plane !== "file_transfer") {
+        throw new Error("对端未返回有效的文件传输确认");
+      }
+      if (ack.transfer_id !== transferId) {
+        throw new Error(
+          `文件传输确认 transfer_id 不匹配（期望 ${transferId}，实际 ${ack.transfer_id ?? "缺失"}）`
+        );
+      }
+      if (ack.type !== "ack") {
+        throw new Error(ack.reason || "对端 BLAKE3 校验未确认");
+      }
+      throw new Error(
+        `文件传输确认偏移不一致（期望 ${task.totalBytes}，实际 ${ack.next_offset ?? "缺失"}）`
+      );
     } catch (err) {
       if (err?.name === "AbortError" || signal.aborted) {
         if (stream) {
