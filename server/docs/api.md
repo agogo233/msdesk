@@ -159,7 +159,7 @@
 
 > **防火墙提示**：云服务器安全组/防火墙**必须放行 UDP 19000**（或自定义 `--relay-quic-bind` 端口），否则客户端无法通过自建服完成 QUIC 地址发现（QAD）与跨网 P2P UDP 打洞，只能退化为纯中继转发。
 
-> **外部中继通告整组接管**：家宽中继实例经 `POST /api/v1/relay/announce`（4.11）上报新鲜通告时，`relay_url`、`relay_quic_port`、`relay_quic_cert_pem` 与 `nat_discovery.qad` **整组**切换为通告值（STUN 站点仍恒为主服务端）；通告超过 `--relay-announcement-ttl-secs`（默认 `120`）未续报则整组自动回退内置中继，避免地址与证书错配。客户端在登录心跳周期内自动跟随整组变化（地址/端口/证书任一变化即重绑提示），家宽随机端口变化后最长一个心跳周期（桌面/被控约 30s、移动端前台 60s）内恢复。
+> **外部中继通告整组接管**：家宽中继实例经 `POST /api/v1/relay/announce`（4.11）上报新鲜通告时，`relay_url`、`relay_quic_port`、`relay_quic_cert_pem` 与 `nat_discovery.qad` **整组**切换为通告值；通告生效期间 `nat_discovery.stun_sites` 为空数组（顶层 `relay_stun_ports` 仍保留主服务端端口），客户端仅在当前 `Custom` 中继地址与通告 `relay_url` 匹配时才会应用该组 QAD/证书提示。通告超过 `--relay-announcement-ttl-secs`（默认 `120`）未续报则整组自动回退内置中继，避免地址与证书错配。客户端不会自动替换已保存的 `Custom` 中继地址：通告地址/端口/证书变化后需在客户端按当前通告 `relay_url` 重新切换自建中继（保持主服务端地址的客户端可继续使用内置中继）。
 
 双端口 STUN 默认监听 `0.0.0.0:19001` 和 `0.0.0.0:19002`，与内置中继生命周期解耦：即使配置 `--disable-embedded-relay`，只要未显式关闭 STUN 仍会独立启动并通告。防火墙和安全组需放行 **UDP 19001、19002**；如使用 NAT 转发或不同外部端口，请通过 `--public-stun-host` / `--public-stun-ports` 配置 `nat_discovery` 中的外部可达值。客户端可从同一 UDP 套接字向服务端同一 IP 的两个端口发送 Binding 请求，比较观察到的映射端口差值。两次观测本身不足以确认 NAT 类型或预测下次分配。
 

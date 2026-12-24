@@ -1,8 +1,9 @@
 # @author kongweiguang
 # 家宽中继部署示例（单机）：内置 server 实例走设备镜像认证，Natter 容器负责双通道打洞上报。
-# 使用前复制为 compose.yaml 并逐项填写；`.env` 权限必须为 0600 且永不提交。
+# 使用前复制为 compose.yaml、复制 .env.example 为 .env 并逐项填写；`.env` 权限必须为 0600 且永不提交。
+# 完整部署步骤、认证 bootstrap 顺序与验收命令见 ../../docs/deploy-selfhosted.md。
 #
-# 拓扑：两容器均使用 host 网络，server 直接监听 18080(API)/18443(中继 TCP)/19000(QAD UDP)；
+# 拓扑：两容器均使用 host 网络，server 监听 127.0.0.1:18080(API) 与 18443(中继 TCP)/19000(QAD UDP)；
 # Natter 以 nftables 把随机外端口转发到 127.0.0.1 的 18443/19000，并回调上报主服务端。
 
 services:
@@ -14,6 +15,10 @@ services:
     network_mode: host
     environment:
       NNDESK_SERVER_REGISTRATION_MODE: closed
+      # API 仅监听回环：notify.sh 读本机 health 证书走 127.0.0.1；
+      # 中继 18443/tcp 与 QAD 19000/udp 仍由 Natter 转发到 127.0.0.1 对外服务。
+      # 如需局域网直连家宽实例 API，可删除此行（恢复默认 0.0.0.0:18080）。
+      NNDESK_SERVER_BIND: 127.0.0.1:18080
       # 设备模式准入：数据源为镜像表（家宽实例不保存账号库）。
       NNDESK_SERVER_RELAY_AUTH: device
       NNDESK_SERVER_RELAY_MIRROR: "true"
@@ -21,11 +26,10 @@ services:
       NNDESK_SERVER_RELAY_MIRROR_URL: ${RELAY_MIRROR_URL:?RELAY_MIRROR_URL 未设置}
       # 管理令牌须与主服务端 --relay-admin-token 一致。
       NNDESK_SERVER_RELAY_ADMIN_TOKEN: ${RELAY_ADMIN_TOKEN:?RELAY_ADMIN_TOKEN 未设置}
-      # 家宽服务器对外暴露的中继/QAD 地址（证书 SAN 覆盖；与 DDNS_DOMAIN 一致）。
-      NNDESK_SERVER_PUBLIC_RELAY_URL: "${RELAY_SCHEME:-http}://${DDNS_DOMAIN:-localhost}"
-      NNDESK_SERVER_PUBLIC_RELAY_QUIC_HOST: "${DDNS_DOMAIN:-localhost}"
-      # 家宽实例对外暴露的 QAD/中继端口（与 Natter 映射后外部端口无关，此处填写主机可见绑定值）。
-      # QAD 实际随机外端口由 Natter 决定，证书 SAN 只需覆盖主机名/IP。
+      # 家宽服务器对外暴露的中继/QAD 地址（证书 SAN 覆盖 DDNS_DOMAIN；必填）。
+      NNDESK_SERVER_PUBLIC_RELAY_URL: "${RELAY_SCHEME:-http}://${DDNS_DOMAIN:?DDNS_DOMAIN 未设置}"
+      NNDESK_SERVER_PUBLIC_RELAY_QUIC_HOST: "${DDNS_DOMAIN:?DDNS_DOMAIN 未设置}"
+      # 随机外端口由 Natter 打洞后通告决定，证书 SAN 只需覆盖 DDNS_DOMAIN。
       # 镜像轮询间隔（秒），默认 30；新设备最长延迟一个周期生效。
       NNDESK_SERVER_RELAY_MIRROR_INTERVAL_SECS: ${RELAY_MIRROR_INTERVAL_SECS:-30}
     volumes:
@@ -47,11 +51,11 @@ services:
       RELAY_ADMIN_URL: ${RELAY_ADMIN_URL:?RELAY_ADMIN_URL 未设置}
       # 家宽实例自身 API（同机同端口；独立进程部署时改指实例地址）。
       HOME_API_URL: ${HOME_API_URL:-http://127.0.0.1:18080}
-      # 可选 DDNS 域名；设置后通告 relay_url 以该域名为准（QAD 证书须覆盖该 SAN）。
-      DDNS_DOMAIN: ${DDNS_DOMAIN:-}
+      # 家宽 DDNS 域名（必填）：通告 relay_url 与家宽实例 QAD 证书 SAN 共用同一主机名。
+      DDNS_DOMAIN: ${DDNS_DOMAIN:?DDNS_DOMAIN 未设置}
       # Phase 1 明文 http；Phase 3 配置真实 TLS 后改为 https。
       RELAY_SCHEME: ${RELAY_SCHEME:-http}
-      ANNOUNCE_HEARTBEAT_INTERVAL: "60"
+      ANNOUNCE_HEARTBEAT_INTERVAL: "${ANNOUNCE_HEARTBEAT_INTERVAL:-60}"
 
 volumes:
   nndesk_home_data:

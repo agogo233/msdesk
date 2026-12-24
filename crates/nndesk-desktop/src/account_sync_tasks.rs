@@ -212,8 +212,8 @@ impl AccountSyncManager {
                         }
 
                         // 顺带拉取最新健康检查并应用中继/QAD 提示（`apply_relay_policy_with_hint`
-                        // 内部按提示去重，未变化零开销）：外部（家宽）中继地址/端口变化时，
-                        // 存量会话无需重新登录即可在一个心跳周期内自动跟随。
+                        // 内部按提示去重，未变化零开销）：仅刷新与当前 Custom 地址匹配的
+                        // QAD/证书/STUN 提示，不会替换已保存的 Custom 中继 URL。
                         if let Ok((health, _)) = mgr.api.health(&sess.server_url).await
                             && mgr.session_generation.load(Ordering::SeqCst) == expected_gen
                         {

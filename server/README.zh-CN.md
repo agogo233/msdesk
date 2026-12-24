@@ -37,13 +37,13 @@
 
 ### 方式一：Docker 部署（推荐）
 
-镜像已发布至 GHCR：`ghcr.io/agogo233/msdesk-server`（`linux/amd64`，仅 `latest` 标签）。Docker Compose 从仓库目录下的 `.env` 读取配置（字段说明见 [.env.example](.env.example)）。
+镜像已发布至 GHCR：`ghcr.io/agogo233/msdesk-server`（`linux/amd64`，仅 `latest` 标签）。Docker Compose 从仓库目录下的 `.env` 读取配置（字段说明见 [.env.example](.env.example)）。主服务端 + 家宽中继 + Windows 客户端的一站式生产部署步骤见 [docs/deploy-selfhosted.md](docs/deploy-selfhosted.md)。
 
 #### 单机 / 局域网快速启动
 
 ```bash
-git clone https://github.com/kongweiguang/nndesk-server.git
-cd nndesk-server
+git clone https://github.com/agogo233/msdesk.git
+cd msdesk/server
 
 # 使用 umask 077 创建仅当前用户可读的 .env，并生成强随机邀请码
 umask 077
@@ -78,8 +78,8 @@ grep '^INVITE_CODE=' .env
 前置要求：Docker Compose **2.24.4+**（支持 `!override`）；`nndesk.example.com` 的 DNS `A`/`AAAA` 记录指向本机；公网放行 TCP `80`/`443`、UDP `443`（HTTP/3）以及 UDP `19000`、`19001`、`19002`。仅用 TCP `80`/`443` 也可以签发证书，UDP `443` 用于 Caddy HTTP/3。TLS 证书持久化在 `caddy_data` 卷中。
 
 ```bash
-git clone https://github.com/kongweiguang/nndesk-server.git
-cd nndesk-server
+git clone https://github.com/agogo233/msdesk.git
+cd msdesk/server
 
 umask 077
 INVITE_CODE="$(openssl rand -hex 16)"
@@ -121,8 +121,8 @@ docker pull ghcr.io/agogo233/msdesk-server:latest
 安装仓库锁定的 Rust 工具链（见 [rust-toolchain.toml](rust-toolchain.toml)，Edition `2024` / MSRV `1.98`）：
 
 ```bash
-git clone https://github.com/kongweiguang/nndesk-server.git
-cd nndesk-server
+git clone https://github.com/agogo233/msdesk.git
+cd msdesk/server
 cargo build --release
 ```
 
@@ -237,7 +237,13 @@ session_ttl_secs = 2592000
 > 全新 Docker 部署默认处于 `closed` 模式且尚无任何账号，因此首次启动前请在 `.env` 中设置 `REGISTRATION_MODE=invite` 并填入生成的 `INVITE_CODE`（推荐），或临时设为 `open` 完成注册。修改 `.env` 后执行 `docker compose up -d --wait` 生效。
 
 > [!WARNING]
-> **安全边界**：`registration_mode` 与 `invite_code` 只限制**账号注册**，**不会限制 Iroh Relay 中继转发访问**。任何知道中继地址的人都可以通过该中继转发流量（服务端只能看到端到端加密负载，但仍会消耗服务器带宽）。如确需限制中继使用范围，请结合防火墙、VPN 或网络白名单；不要把邀请码当作中继访问控制。
+> **安全边界**：`registration_mode` 与 `invite_code` 只限制**账号注册**，**不会限制 Iroh Relay 中继转发访问**。任何知道中继地址的人都可以通过该中继转发流量（服务端只能看到端到端加密负载，但仍会消耗服务器带宽）。如确需限制中继使用范围，请设置下方**中继访问认证**，也可结合防火墙、VPN 或网络白名单；不要把邀请码当作中继访问控制。
+
+### 中继访问认证与家宽中继
+
+- `RELAY_AUTH`（`NNDESK_SERVER_RELAY_AUTH` / TOML `relay_auth` / `--relay-auth`）：中继转发准入模式。`none`（默认，任意端点可连）；`device`（仅设备目录中已登记且账号未禁用的端点可连，未知端点 **fail-closed** 拒绝并按端点限流）；`token`（静态 Bearer 令牌，预留给支持 `with_auth_token` 的客户端）。当前生效模式通过 `/api/v1/health` 的 `relay_auth` 字段通告（诊断字段，旧客户端忽略）。首次部署建议先 `none` 完成账号与设备登记，再切 `device`。
+- `RELAY_ADMIN_TOKEN`（`NNDESK_SERVER_RELAY_ADMIN_TOKEN` / `--relay-admin-token`）：设置后启用管理端点 `POST /api/v1/relay/announce` 与 `GET /api/v1/relay/devices-snapshot`（Bearer 令牌、常量时间比较、全局限流 120 次/分钟）。用 `openssl rand -hex 16` 生成并保密；主服务端、家宽实例与 Natter 上报方三方共用同一令牌。
+- **家宽中继（NAT 打洞）**：家宽 NAT 后的第二个服务端实例以 `--relay-auth device --relay-mirror --relay-mirror-url <主服务端> --relay-admin-token <令牌>` 运行，每 `RELAY_MIRROR_INTERVAL_SECS`（默认 `30` 秒）拉取主服务端设备快照到本地镜像表；随附的 Natter sidecar（`scripts/natter/`）通过 nftables 映射随机 TCP/UDP 外端口，并把「中继 URL + QAD 端口 + QAD 证书」整组通告到主服务端。通告在 TTL（默认 `120` 秒）内新鲜时 `/api/v1/health` 整组通告家宽中继，过期后**整组回退**主服务端内置中继。客户端不会自动把已保存的 `Custom` 中继替换为新的通告地址：通告变化后需在客户端按当前 `relay_url` 重新一键切换（桌面端「账号与同步」或「设置 → 网络」）；保持主服务端地址的客户端可继续走内置中继。完整步骤与模板见 **[docs/deploy-selfhosted.md](docs/deploy-selfhosted.md)** 与 [scripts/natter/README.md](scripts/natter/README.md)。
 
 ## 按需挂载 nnDesk Web
 

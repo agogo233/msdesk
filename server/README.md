@@ -37,13 +37,13 @@
 
 ### Option 1: Docker (Recommended)
 
-Images are published on GHCR as `ghcr.io/agogo233/msdesk-server` for `linux/amd64` with the `latest` tag only. Docker Compose reads deployment settings from `.env` in the repository directory (see [.env.example](.env.example)).
+Images are published on GHCR as `ghcr.io/agogo233/msdesk-server` for `linux/amd64` with the `latest` tag only. Docker Compose reads deployment settings from `.env` in the repository directory (see [.env.example](.env.example)). See [docs/deploy-selfhosted.md](docs/deploy-selfhosted.md) (Chinese) for the complete production runbook covering the main server, home relay, device-auth bootstrap, and Windows client.
 
 #### Single Host / LAN
 
 ```bash
-git clone https://github.com/kongweiguang/nndesk-server.git
-cd nndesk-server
+git clone https://github.com/agogo233/msdesk.git
+cd msdesk/server
 
 # Create a private .env (0600 via umask) with a strong random invite code.
 umask 077
@@ -78,8 +78,8 @@ grep '^INVITE_CODE=' .env
 Requirements: Docker Compose **2.24.4+** (supports `!override`), a DNS `A`/`AAAA` record for `nndesk.example.com` pointing at this host, and public inbound TCP `80`/`443`, UDP `443` (HTTP/3), UDP `19000`, `19001`, and `19002`. Caddy can also issue certificates with only TCP `80`/`443`; UDP `443` is used for HTTP/3. TLS certificates are persisted in the `caddy_data` volume.
 
 ```bash
-git clone https://github.com/kongweiguang/nndesk-server.git
-cd nndesk-server
+git clone https://github.com/agogo233/msdesk.git
+cd msdesk/server
 
 umask 077
 INVITE_CODE="$(openssl rand -hex 16)"
@@ -121,8 +121,8 @@ docker pull ghcr.io/agogo233/msdesk-server:latest
 Install the Rust toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml) (Edition `2024` / MSRV `1.98`):
 
 ```bash
-git clone https://github.com/kongweiguang/nndesk-server.git
-cd nndesk-server
+git clone https://github.com/agogo233/msdesk.git
+cd msdesk/server
 cargo build --release
 ```
 
@@ -260,7 +260,7 @@ A self-hosted `nndesk-server` provides **both** services in one instance: **mult
 
 - `RELAY_AUTH` (`NNDESK_SERVER_RELAY_AUTH` / TOML `relay_auth` / `--relay-auth`): `none` (default, any endpoint may connect), `device` (only endpoints registered in the device directory whose account is not disabled may connect; unknown endpoints are denied **fail-closed**, with per-endpoint failure rate limiting), or `token` (static bearer token via `RELAY_AUTH_TOKEN`; reserved for clients that support `with_auth_token`). The effective mode is advertised as `relay_auth` in `/api/v1/health` (diagnostic field; older clients ignore it).
 - `RELAY_ADMIN_TOKEN` (`NNDESK_SERVER_RELAY_ADMIN_TOKEN` / `--relay-admin-token`): enables the management endpoints `POST /api/v1/relay/announce` and `GET /api/v1/relay/devices-snapshot` (Bearer token, constant-time comparison, global rate limit 120/minute). Generate with `openssl rand -hex 16` and keep it secret; the same token is shared by the main server, the home-relay instance, and the Natter announcer.
-- **Home relay (NAT hole-punching)**: a second server instance behind a home NAT runs `--relay-auth device --relay-mirror --relay-mirror-url <main-server> --relay-admin-token <token>`; it polls the main server's device snapshot every `RELAY_MIRROR_INTERVAL_SECS` (default `30`) into a local mirror table. The bundled Natter sidecar (`scripts/natter/`) maps random outer TCP/UDP ports via nftables and announces the whole group (relay URL + QAD port + QAD certificate) to the main server. While the announcement is fresh (default TTL `120`s, `--relay-announcement-ttl-secs`), `/api/v1/health` advertises the home relay as a group; on expiry it **falls back as a group** to the embedded relay. Clients refresh health on their heartbeat cycle and follow address/port/certificate changes within one cycle. See `scripts/natter/README.md` for the full deployment guide.
+- **Home relay (NAT hole-punching)**: a second server instance behind a home NAT runs `--relay-auth device --relay-mirror --relay-mirror-url <main-server> --relay-admin-token <token>`; it polls the main server's device snapshot every `RELAY_MIRROR_INTERVAL_SECS` (default `30`) into a local mirror table. The bundled Natter sidecar (`scripts/natter/`) maps random outer TCP/UDP ports via nftables and announces the whole group (relay URL + QAD port + QAD certificate) to the main server. While the announcement is fresh (default TTL `120`s, `--relay-announcement-ttl-secs`), `/api/v1/health` advertises the home relay as a group; on expiry it **falls back as a group** to the embedded relay. Clients do not automatically replace a saved `Custom` relay URL with a newly advertised address: switch to the current advertised `relay_url` in the client (desktop: Account & Sync or Settings → Network; one-click self-hosted relay switch), while clients kept on the main server URL can keep using the embedded relay. See [docs/deploy-selfhosted.md](docs/deploy-selfhosted.md) (Chinese) for the full production runbook and [scripts/natter/README.md](scripts/natter/README.md) for the Natter sidecar notes.
 
 ## Optional: Mount nnDesk Web
 

@@ -225,8 +225,8 @@ impl HostCloudSyncManager {
 
     /// 登录态下刷新健康检查并把最新中继/QAD/STUN 发现材料写回会话，热重绑端点提示。
     ///
-    /// 由后台 30s 心跳周期调用：外部（家宽）中继地址或随机端口变化时，健康检查下放材料
-    /// 随之变化——本方法在一个心跳周期内自动跟随，存量被控端会话无需重新登录。
+    /// 由后台 30s 心跳周期调用：仅刷新与当前 `Custom` 中继地址匹配的 QAD/证书/STUN 提示，
+    /// 不会替换已保存的 `Custom` 中继 URL；外部通告地址变化后需用户在客户端重新切换自建中继。
     /// 发现材料无变化时直接返回，避免无谓的 Vault 写入与端点重绑。
     pub async fn refresh_relay_metadata_if_signed_in(self: &Arc<Self>) {
         let (server_url, expected_gen) = {
