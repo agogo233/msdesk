@@ -3,11 +3,16 @@
 #
 # msdesk 四仓聚合仓库：从上游同步最新代码。
 #   - 只做 git 静态操作，不编译、不推送。
-#   - 根（桌面）走 cherry-pick 逐提交；server/、mobile/、web/ 走 git subtree pull --squash。
+#   - 根（桌面）走 cherry-pick 逐提交（merge 提交用 -m 1 尝试，空 diff 自动跳过）；
+#     server/、mobile/、web/ 走 git subtree pull --squash（subtree 内部自管 split 点，天然幂等）。
+#   - 增量以仓库内 scripts/sync-upstream.state 记录的「上次同步点」为基准
+#     （cherry-pick 改写 SHA，不能用 main..upstream 计算，否则旧提交会重复重列）。
+#     状态文件随同步结果一并提交，保证任意 clone 都能续接；缺失时须先 --init。
 #   - 冲突时自动暂停并保留现场，输出处理指引；无冲突的致命错误自动回滚到备份分支。
 #
-# 用法: scripts/sync-upstream.sh
-# 前提: 分支为 main，工作区干净；建议先确认 4 个上游 remote 可 fetch。
+# 用法: scripts/sync-upstream.sh [--init]
+#   --init: 仅抓取并记录当前各上游 main 为基线（不同步旧历史），用于首次接入。
+# 前提: 分支为 main，工作区干净（状态文件改动除外）；建议先确认 4 个上游 remote 可 fetch。
 #
 # 注意：此处不用 `set -e`，而是用 `if ! git ...` 手动捕获 cherry-pick / subtree 的失败，
 #       以便区分「冲突（交人工）」与「致命错误（回滚）」两种路径。
@@ -16,6 +21,9 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BRANCH="main"
+# 各 remote 上次同步点（上游真实 SHA，纯文本 key=sha，每行一条）。
+# 放在仓库内并随同步结果提交：每个根提交成功后立即持久化，中途停止不丢进度，重跑自动续接。
+STATE_FILE="$REPO_ROOT/scripts/sync-upstream.state"
 
 # 上游远程映射：名称 -> URL；prefix 为子目录（空串表示根=桌面）
 declare -A REMOTE_URL=(
@@ -34,15 +42,92 @@ declare -A REMOTE_PREFIX=(
 log() { printf '[sync] %s\n' "$*"; }
 die() { printf '[sync] ERROR: %s\n' "$*" >&2; exit 1; }
 
+INIT=0
+case "${1:-}" in
+  "") ;;
+  --init) INIT=1 ;;
+  *) die "未知参数: $1（仅支持 --init）" ;;
+esac
+
 # mapfile / declare -A 需要 bash 4+
 (( BASH_VERSINFO[0] >= 4 )) || die "需要 bash 4+（当前 $BASH_VERSION）"
+
+# 读取某 remote 上次同步点；无记录输出空串
+get_state() {
+  local name="$1" line
+  [[ -f "$STATE_FILE" ]] || return 0
+  line="$(grep -E "^${name}=" "$STATE_FILE" | tail -n1)" || true
+  printf '%s' "${line#*=}"
+}
+
+# 持久化某 remote 的上次同步点（上游真实 SHA）
+set_state() {
+  local name="$1" sha="$2" tmp="${STATE_FILE}.tmp"
+  { if [[ -f "$STATE_FILE" ]]; then grep -vE "^${name}=" "$STATE_FILE" || true; fi
+    printf '%s=%s\n' "$name" "$sha"; } > "$tmp"
+  sort "$tmp" -o "$tmp"
+  mv "$tmp" "$STATE_FILE"
+}
+
+# 以状态文件为基准，输出该 remote 的新提交（旧->新）
+list_new_commits() {
+  local name="$1" base
+  base="$(get_state "$name")"
+  [[ -n "$base" ]] || die "状态文件缺少 $name 基线，请先运行 scripts/sync-upstream.sh --init"
+  git rev-list --reverse "$base..$name/main"
+}
+
+# 该上游提交是否已应用（-x 写入的 cherry-pick 溯源 trailer）
+is_applied() {
+  local sha="$1"
+  [[ -n "$(git log --fixed-strings --grep="(cherry picked from commit $sha)" --format=%H -n1 HEAD)" ]]
+}
+
+# 工作区是否有改动（可选仅统计已跟踪文件；统一排除状态文件）
+worktree_dirty() {
+  local untracked_flag="${1:-}"
+  if [[ "$untracked_flag" == "tracked-only" ]]; then
+    [[ -n "$(git status --porcelain --untracked-files=no -- . ':(exclude)scripts/sync-upstream.state')" ]]
+  else
+    [[ -n "$(git status --porcelain -- . ':(exclude)scripts/sync-upstream.state')" ]]
+  fi
+}
+
+# 是否为 merge 提交（提交自身 + 2 个及以上父）
+is_merge() {
+  local -a p
+  read -r -a p <<< "$(git rev-list --parents -n1 "$1")"
+  [[ "${#p[@]}" -ge 3 ]]
+}
+
+# 处理 cherry-pick 失败：冲突交人工暂停；空提交（内容已应用）跳过并推进基线；其余回滚
+handle_pick_failure() {
+  local sha="$1"
+  if git diff --name-only --diff-filter=U | grep -q .; then
+    pause_on_conflict
+  fi
+  # 空提交判定：CHERRY_PICK_HEAD 存在且工作区（含未跟踪）除状态文件外完全干净
+  if git rev-parse --verify CHERRY_PICK_HEAD >/dev/null 2>&1 && ! worktree_dirty; then
+    log "  提交为空（改动已应用），跳过并推进基线"
+    if git cherry-pick --skip >/dev/null 2>&1 || git cherry-pick --quit >/dev/null 2>&1; then
+      return 0
+    fi
+    log "  空提交清理失败，回滚"
+    rollback
+  fi
+  log "cherry-pick 失败且无未解决冲突，回滚"
+  rollback
+}
 
 cd "$REPO_ROOT"
 [[ -d .git ]] || die "必须在 msdesk 仓库内运行（当前: $REPO_ROOT）"
 [[ "$(git branch --show-current)" == "$BRANCH" ]] || die "当前分支必须是 $BRANCH（实际: $(git branch --show-current)）"
-# 仅检查已跟踪文件改动（忽略未跟踪文件，含本脚本自身）；merge/cherry-pick 若与未跟踪
-# 文件同名冲突，git 会自动拒绝覆盖，因此忽略未跟踪文件是安全的。
-[[ -z "$(git status --porcelain --untracked-files=no)" ]] || die "工作区有已跟踪文件改动，请先提交或 stash"
+# 仅检查已跟踪文件改动（忽略未跟踪文件，含本脚本自身，及本脚本维护的状态文件）；
+# merge/cherry-pick 若与未跟踪文件同名冲突，git 会自动拒绝覆盖，因此忽略未跟踪文件是安全的。
+! worktree_dirty tracked-only || die "工作区有已跟踪文件改动，请先提交或 stash"
+if [[ "$INIT" -eq 0 && ! -f "$STATE_FILE" ]]; then
+  die "状态文件 $STATE_FILE 缺失；首次使用请运行 scripts/sync-upstream.sh --init"
+fi
 
 # 1. 补配缺失的上游 remotes，并校验已有 remote 的 URL 未漂移
 for name in "${!REMOTE_URL[@]}"; do
@@ -59,18 +144,37 @@ log "上游 remotes: $(git remote | grep -c '^kwg-') 个"
 log "git fetch --all --prune"
 git fetch --all --prune || die "fetch 失败"
 
+if [[ "$INIT" -eq 1 ]]; then
+  if [[ -f "$STATE_FILE" ]] && grep -qE '=.+' "$STATE_FILE"; then
+    die "已存在非空状态文件 $STATE_FILE；如确需重置基线，请先手动删除（--init 会跳过未同步历史）"
+  fi
+  for name in "${!REMOTE_URL[@]}"; do
+    sha="$(git rev-parse "$name/main" 2>/dev/null)" || die "无法解析 $name/main，请检查 fetch 结果"
+    [[ -n "$sha" ]] || die "$name/main 为空，无法写入基线"
+    set_state "$name" "$sha"
+  done
+  log "--init 基线已记录到 $STATE_FILE（未同步历史，后续运行从此基线增量同步）"
+  log "请提交状态文件: git add scripts/sync-upstream.state"
+  cat "$STATE_FILE"
+  exit 0
+fi
+
 # 3. 备份分支
 stamp="$(date +%Y%m%d%H%M%S)"
 BACKUP="backup/sync-$stamp"
 git branch "$BACKUP" || die "创建备份分支失败：$BACKUP 已存在（同秒重复运行？）"
 log "备份分支: $BACKUP"
 
+# 状态文件启动快照：回滚时据此恢复（状态文件可能尚未提交/未跟踪，reset --hard 不会还原它）
+STATE_SNAPSHOT="$(cat "$STATE_FILE" 2>/dev/null || true)"
+
 rollback() {
   log "回滚到 $BACKUP ..."
   git cherry-pick --abort >/dev/null 2>&1 || true
   git merge --abort >/dev/null 2>&1 || true
   git reset --hard "$BACKUP"
-  log "已回滚到 $BACKUP"
+  printf '%s\n' "$STATE_SNAPSHOT" > "$STATE_FILE"
+  log "已回滚到 $BACKUP（状态文件已恢复；未跟踪文件可能残留，请 git status 检查）"
   exit 1
 }
 
@@ -84,31 +188,41 @@ pause_on_conflict() {
     log "  * 版本号/上游新特性(采纳上游):         git checkout --theirs <文件> && git add <文件>"
     log "  * 混合(路径改写+上游改动):              人工编辑后 git add <文件>"
     log "  完成后: 若正在 cherry-pick -> git cherry-pick --continue"
-    log "          若正在 subtree/merge -> git merge --continue"
+    log "          若正在 subtree/merge: MERGE_HEAD 存在 -> git merge --continue；否则 -> git commit"
     log "  放弃本次同步 -> git cherry-pick --abort 或 git merge --abort，再 git reset --hard $BACKUP"
+    log "  处理完毕后请重跑本脚本，以推进状态基线并继续剩余提交"
     exit 2
   fi
   return 1
 }
 
-# 4. 根（桌面）：cherry-pick 上游领先提交
+# 4. 根（桌面）：cherry-pick 上游新提交（增量以状态文件为基准）
 log "== 步骤 1/4: 根(桌面) 同步 kwg-nndesk/main =="
-git rev-list --reverse main..kwg-nndesk/main >/dev/null 2>&1 || die "无法读取 kwg-nndesk/main"
-mapfile -t ROOT_COMMITS < <(git rev-list --reverse main..kwg-nndesk/main)
-if [[ "${#ROOT_COMMITS[@]}" -eq 0 ]]; then
+ROOT_LIST="$(list_new_commits kwg-nndesk)" || exit 1
+if [[ -z "$ROOT_LIST" ]]; then
   log "根无上游增量，跳过"
 else
-  log "根上游领先 ${#ROOT_COMMITS[@]} 提交:"
+  mapfile -t ROOT_COMMITS <<< "$ROOT_LIST"
+  log "根上游新提交 ${#ROOT_COMMITS[@]} 个（增量基准: $(get_state kwg-nndesk)）:"
   for sha in "${ROOT_COMMITS[@]}"; do
-    log "  $(git log -1 --format='%h %s' "$sha")"
+    tag=""; is_merge "$sha" && tag=" [merge, -m 1]"
+    log "  $(git log -1 --format='%h %s' "$sha")$tag"
   done
   for sha in "${ROOT_COMMITS[@]}"; do
-    log "cherry-pick $(git log -1 --format='%h %s' "$sha")"
-    if ! git cherry-pick "$sha" >/dev/null 2>&1; then
-      pause_on_conflict
-      log "cherry-pick 失败且无未解决冲突，回滚"
-      rollback
+    if is_applied "$sha"; then
+      log "跳过已应用: $(git log -1 --format='%h %s' "$sha")"
+      set_state kwg-nndesk "$sha"
+      continue
     fi
+    if is_merge "$sha"; then
+      log "merge cherry-pick -m 1: $(git log -1 --format='%h %s' "$sha")"
+      git cherry-pick -m 1 -x "$sha" >/dev/null 2>&1 || handle_pick_failure "$sha"
+    else
+      log "cherry-pick: $(git log -1 --format='%h %s' "$sha")"
+      git cherry-pick -x "$sha" >/dev/null 2>&1 || handle_pick_failure "$sha"
+    fi
+    set_state kwg-nndesk "$sha"
+    log "  -> $(git rev-parse --short HEAD)"
   done
 fi
 
@@ -122,6 +236,7 @@ for name in "${!REMOTE_PREFIX[@]}"; do
     log "subtree pull($prefix) 失败且无未解决冲突，回滚"
     rollback
   fi
+  set_state "$name" "$(git rev-parse "$name/main")"
 done
 
 # 8. 改写清理与断言：统一 CI 到根，删除被 subtree 带回的子 .github
@@ -141,6 +256,7 @@ grep -Fq '"server"' Cargo.toml 2>/dev/null && grep -Fq '"mobile"' Cargo.toml 2>/
 # 9. 汇总
 log "== 同步完成 =="
 git log --oneline -8
+log "状态文件已更新，请与同步结果一并提交: $STATE_FILE"
 log "剩余人工核对项:"
 log "  * 上游子 .github 的 CI 逻辑变更需迁移到根 .github/workflows/（ci-server.yml/ci-web.yml 等）"
 log "  * Cargo.lock 若与 Cargo.toml 不一致，采纳上游 lock 或 CI 上 cargo update"
