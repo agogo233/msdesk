@@ -52,21 +52,36 @@ esac
 # mapfile / declare -A 需要 bash 4+
 (( BASH_VERSINFO[0] >= 4 )) || die "需要 bash 4+（当前 $BASH_VERSION）"
 
-# 读取某 remote 上次同步点；无记录输出空串
-get_state() {
-  local name="$1" line
+# 状态以内存为准（运行期间不改动工作区，避免弄脏工作区导致 git merge/subtree 拒绝）；
+# 仅在同步全部成功后由 save_state 一次性落盘。
+declare -A STATE=()
+STATE_DIRTY=0
+
+# 载入状态文件到内存
+load_state() {
+  local k v
   [[ -f "$STATE_FILE" ]] || return 0
-  line="$(grep -E "^${name}=" "$STATE_FILE" | tail -n1)" || true
-  printf '%s' "${line#*=}"
+  while IFS='=' read -r k v; do
+    [[ -n "$k" ]] && STATE["$k"]="$v"
+  done < "$STATE_FILE"
 }
 
-# 持久化某 remote 的上次同步点（上游真实 SHA）
-set_state() {
-  local name="$1" sha="$2" tmp="${STATE_FILE}.tmp"
-  { if [[ -f "$STATE_FILE" ]]; then grep -vE "^${name}=" "$STATE_FILE" || true; fi
-    printf '%s=%s\n' "$name" "$sha"; } > "$tmp"
-  sort "$tmp" -o "$tmp"
+# 读取某 remote 上次同步点；无记录输出空串
+get_state() { printf '%s' "${STATE[$1]:-}"; }
+
+# 更新内存中的同步点（上游真实 SHA）
+set_state() { STATE["$1"]="$2"; STATE_DIRTY=1; }
+
+# 将内存状态落到状态文件（按 key 排序，仅在有变更时写）
+save_state() {
+  local k tmp="${STATE_FILE}.tmp"
+  [[ "$STATE_DIRTY" -eq 1 ]] || return 0
+  : > "$tmp"
+  while IFS= read -r k; do
+    printf '%s=%s\n' "$k" "${STATE[$k]}" >> "$tmp"
+  done < <(printf '%s\n' "${!STATE[@]}" | LC_ALL=C sort)
   mv "$tmp" "$STATE_FILE"
+  STATE_DIRTY=0
 }
 
 # 以状态文件为基准，输出该 remote 的新提交（旧->新）
@@ -128,6 +143,7 @@ cd "$REPO_ROOT"
 if [[ "$INIT" -eq 0 && ! -f "$STATE_FILE" ]]; then
   die "状态文件 $STATE_FILE 缺失；首次使用请运行 scripts/sync-upstream.sh --init"
 fi
+load_state
 
 # 1. 补配缺失的上游 remotes，并校验已有 remote 的 URL 未漂移
 for name in "${!REMOTE_URL[@]}"; do
@@ -153,6 +169,7 @@ if [[ "$INIT" -eq 1 ]]; then
     [[ -n "$sha" ]] || die "$name/main 为空，无法写入基线"
     set_state "$name" "$sha"
   done
+  save_state
   log "--init 基线已记录到 $STATE_FILE（未同步历史，后续运行从此基线增量同步）"
   log "请提交状态文件: git add scripts/sync-upstream.state"
   cat "$STATE_FILE"
@@ -165,16 +182,12 @@ BACKUP="backup/sync-$stamp"
 git branch "$BACKUP" || die "创建备份分支失败：$BACKUP 已存在（同秒重复运行？）"
 log "备份分支: $BACKUP"
 
-# 状态文件启动快照：回滚时据此恢复（状态文件可能尚未提交/未跟踪，reset --hard 不会还原它）
-STATE_SNAPSHOT="$(cat "$STATE_FILE" 2>/dev/null || true)"
-
 rollback() {
   log "回滚到 $BACKUP ..."
   git cherry-pick --abort >/dev/null 2>&1 || true
   git merge --abort >/dev/null 2>&1 || true
   git reset --hard "$BACKUP"
-  printf '%s\n' "$STATE_SNAPSHOT" > "$STATE_FILE"
-  log "已回滚到 $BACKUP（状态文件已恢复；未跟踪文件可能残留，请 git status 检查）"
+  log "已回滚到 $BACKUP（状态文件未落盘无需恢复；未跟踪文件可能残留，请 git status 检查）"
   exit 1
 }
 
@@ -253,7 +266,8 @@ grep -Fq 'path = "../crates/' web/Cargo.toml 2>/dev/null || { log "警告: web/C
 grep -Fq 'path = "../../crates/' mobile/rust/Cargo.toml 2>/dev/null || { log "警告: mobile/rust/Cargo.toml 相对路径应为 ../../crates/*（需人工核对）"; ok=0; }
 grep -Fq '"server"' Cargo.toml 2>/dev/null && grep -Fq '"mobile"' Cargo.toml 2>/dev/null && grep -Fq '"web"' Cargo.toml 2>/dev/null || { log "警告: 根 Cargo.toml 应保留 exclude=[server,mobile,web]"; ok=0; }
 
-# 9. 汇总
+# 9. 落盘状态并汇总
+save_state
 log "== 同步完成 =="
 git log --oneline -8
 log "状态文件已更新，请与同步结果一并提交: $STATE_FILE"
