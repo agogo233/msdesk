@@ -46,13 +46,22 @@ class RustAccountCoordinatorTest {
         val job = SupervisorJob()
         val scope = CoroutineScope(job + Dispatchers.IO)
         val state = MutableStateFlow(ConsoleUiState())
-        val coordinator = RustAccountCoordinator(runtime, scope, state, {}, { _, _ -> })
+        val loginBanner = CountDownLatch(1)
+        val coordinator = RustAccountCoordinator(
+            runtime,
+            scope,
+            state,
+            {},
+            { _, isError -> if (!isError) loginBanner.countDown() },
+        )
         try {
             coordinator.onServerUrlDraftChanged(url)
             coordinator.probeServer(url)
             assertTrue(probeStarted.await(2, TimeUnit.SECONDS))
 
             coordinator.loginAccount(url, "kong", "secret")
+            // 登录成功的横幅在 startPeriodicSync 之后发出，等到它再停止周期任务可避免竞态。
+            assertTrue(loginBanner.await(2, TimeUnit.SECONDS))
             withTimeout(2_000) {
                 while (!state.value.account.loggedIn) delay(10)
             }
@@ -60,6 +69,8 @@ class RustAccountCoordinatorTest {
             assertTrue(authGeneration > 0)
 
             releaseProbe.countDown()
+            // 登录成功会启动 60s 周期静默同步无限循环任务，先停止避免 joinAll 永远等待。
+            coordinator.stopPeriodicSync()
             job.children.toList().joinAll()
             assertEquals(authGeneration, state.value.account.registration.generation)
             assertEquals(RegistrationModeUi.UNKNOWN, state.value.account.registration.mode)
@@ -106,6 +117,8 @@ class RustAccountCoordinatorTest {
             assertFalse(state.value.account.authenticating)
 
             releaseLogin.countDown()
+            // 统一停止可能启动的周期静默同步任务，确保 joinAll 只等待测试内的短任务。
+            coordinator.stopPeriodicSync()
             job.children.toList().joinAll()
             assertEquals(probeGeneration, state.value.account.registration.generation)
             assertEquals(RegistrationModeUi.OPEN, state.value.account.registration.mode)
