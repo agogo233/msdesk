@@ -6,6 +6,7 @@
 //! @author kongweiguang
 
 use js_sys::{Array, Object, Reflect, Uint8Array};
+use nndesk_domain::TransferId;
 use nndesk_protocol::{
     BulkChannelKind, BulkFrame, FileBrowserFrame, FileTransferFrame, decode_bulk_frame,
 };
@@ -16,6 +17,7 @@ use crate::codec::{
     encode_file_chunk_bulk_frame, encode_file_complete_bulk_frame, encode_file_offer_bulk_frame,
     encode_file_transfer_ctrl_frame, encode_webrtc_bulk_mux, parse_transfer_id, split_dc_chunks,
 };
+use crate::file_transfer_compat::sanitize_resolved_path;
 
 fn js_err(msg: impl Into<String>) -> JsValue {
     JsValue::from_str(&msg.into())
@@ -247,6 +249,30 @@ pub fn wasm_unwrap_webrtc_bulk(muxed: &[u8]) -> Result<JsValue, JsValue> {
     Ok(obj.into())
 }
 
+/// 统一写入 `Accept` 与 `AcceptWithPath` 的 JS 对象契约字段，避免双变体字段名或类型漂移；
+/// 仅在路径通过 `sanitize_resolved_path` 校验后才写入 `resolved_path` 自有属性，非法值直接省略。
+fn set_accept_fields(
+    obj: &Object,
+    transfer_id: TransferId,
+    resume_offset: u64,
+    resolved_path: Option<&str>,
+) {
+    let _ = Reflect::set(obj, &"type".into(), &"accept".into());
+    let _ = Reflect::set(
+        obj,
+        &"transfer_id".into(),
+        &transfer_id.0.to_string().into(),
+    );
+    let _ = Reflect::set(
+        obj,
+        &"resume_offset".into(),
+        &JsValue::from(resume_offset as f64),
+    );
+    if let Some(path) = resolved_path {
+        let _ = Reflect::set(obj, &"resolved_path".into(), &path.into());
+    }
+}
+
 /// 将 `BulkFrame` 转换为高效 JS 对象，确保文件传输 `Chunk` 与 `blake3_hash` 零冗余开销。
 fn bulk_frame_to_js(frame: BulkFrame) -> Result<JsValue, JsValue> {
     if let BulkFrame::FileTransfer(ft) = frame {
@@ -281,16 +307,18 @@ fn bulk_frame_to_js(frame: BulkFrame) -> Result<JsValue, JsValue> {
                 transfer_id,
                 resume_offset,
             } => {
-                let _ = Reflect::set(&obj, &"type".into(), &"accept".into());
-                let _ = Reflect::set(
+                set_accept_fields(&obj, transfer_id, resume_offset, None);
+            }
+            FileTransferFrame::AcceptWithPath {
+                transfer_id,
+                resume_offset,
+                resolved_path,
+            } => {
+                set_accept_fields(
                     &obj,
-                    &"transfer_id".into(),
-                    &transfer_id.0.to_string().into(),
-                );
-                let _ = Reflect::set(
-                    &obj,
-                    &"resume_offset".into(),
-                    &JsValue::from(resume_offset as f64),
+                    transfer_id,
+                    resume_offset,
+                    sanitize_resolved_path(&resolved_path),
                 );
             }
             FileTransferFrame::Reject {
