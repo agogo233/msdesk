@@ -75,7 +75,6 @@ impl Drop for GuardResetOnDrop {
 
 /// 验证 DXGI 硬件适配器打分函数严格剔除软件光栅化、Basic Render 与虚拟显示适配器，并正确择优真实 GPU。
 #[test]
-#[cfg_attr(windows, ignore = "上游已知 0xC0000005 崩溃，待上游修复后移除")]
 fn dxgi_adapter_scoring_rejects_software_basic_render_and_virtual_displays() {
     // 软件渲染器与 Microsoft Basic Render 必须剔除
     assert_eq!(
@@ -177,7 +176,6 @@ fn dxgi_adapter_scoring_rejects_software_basic_render_and_virtual_displays() {
 
 /// 验证退出码十六进制格式化、阶段提取、探针参数识别与布尔环境变量解析的精确性。
 #[test]
-#[cfg_attr(windows, ignore = "上游已知 0xC0000005 崩溃，待上游修复后移除")]
 fn exit_code_hex_stage_parsing_and_flags_are_exact() {
     let div_zero = 0xC000_0094u32 as i32;
     assert_eq!(format_exit_code_hex(div_zero), "0xC0000094");
@@ -211,7 +209,6 @@ fn exit_code_hex_stage_parsing_and_flags_are_exact() {
 /// M7 回归：通用负退出码、缺 DLL、DLL 初始化失败、Ctrl-C 与普通退出码不得误判为原生崩溃；
 /// 仅明确 Windows 硬件/运行时异常码（Unix 仅负值信号）视为真实崩溃。
 #[test]
-#[cfg_attr(windows, ignore = "上游已知 0xC0000005 崩溃，待上游修复后移除")]
 fn genuine_crash_classifier_rejects_generic_negative_loader_and_ctrl_c_exits() {
     assert!(!is_genuine_native_crash_exit_code(None));
     assert!(!is_genuine_native_crash_exit_code(Some(0)));
@@ -267,7 +264,6 @@ fn genuine_crash_classifier_rejects_generic_negative_loader_and_ctrl_c_exits() {
 
 /// S2 回归：用户/CLI 策略覆盖切换不得抹除底层探测不可用或内存驱动熔断诊断。
 #[test]
-#[cfg_attr(windows, ignore = "上游已知 0xC0000005 崩溃，待上游修复后移除")]
 fn raw_off_then_on_preserves_underlying_probe_unavailable_diagnostic() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
         .lock()
@@ -335,7 +331,6 @@ fn raw_off_then_on_preserves_underlying_probe_unavailable_diagnostic() {
 
 /// M7/S2 回归：缺失可执行文件路径走与临时失败一致的路径，且强制重测时保留磁盘或内存有效崩溃熔断。
 #[test]
-#[cfg_attr(windows, ignore = "上游已知 0xC0000005 崩溃，待上游修复后移除")]
 fn missing_executable_uses_transient_guard_and_preserves_prior_crash_guard() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
         .lock()
@@ -416,7 +411,6 @@ fn missing_executable_uses_transient_guard_and_preserves_prior_crash_guard() {
 
 /// S4 回归：子进程派生继承 stdout/stderr 管道的长寿命后代时，超时仍须在有界宽限内返回。
 #[test]
-#[cfg_attr(windows, ignore = "上游已知 0xC0000005 崩溃，待上游修复后移除")]
 fn timeout_completes_within_bound_even_with_inherited_pipe_descendant() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
         .lock()
@@ -537,7 +531,6 @@ impl Drop for TempTestDir {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "上游已知 0xC0000005 崩溃，待上游修复后移除")]
 fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
         .lock()
@@ -715,7 +708,6 @@ fn isolated_probe_crash_fuse_factory_gate_and_fingerprint_self_heal_closed_loop(
 
 /// 回归：历史旧版本将超时以 `exit_code: null` 落盘为永久熔断；同指纹新版本启动必须自动删除旧文件并正常探测成功。
 #[test]
-#[cfg_attr(windows, ignore = "上游已知 0xC0000005 崩溃，待上游修复后移除")]
 fn legacy_null_exit_code_self_heals() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
         .lock()
@@ -758,7 +750,6 @@ fn legacy_null_exit_code_self_heals() {
 
 /// 回归：历史旧版本将异常退出码 `Some(0)` 落盘为熔断时，也必须自动清理并恢复探测。
 #[test]
-#[cfg_attr(windows, ignore = "上游已知 0xC0000005 崩溃，待上游修复后移除")]
 fn legacy_zero_exit_code_self_heals() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
         .lock()
@@ -797,7 +788,6 @@ fn legacy_zero_exit_code_self_heals() {
 
 /// 回归：子进程返回非 JSON 垃圾输出属于临时失败，只能置位进程内临时门控，绝不写熔断文件。
 #[test]
-#[cfg_attr(windows, ignore = "上游已知 0xC0000005 崩溃，待上游修复后移除")]
 fn invalid_json_does_not_trip_guard() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
         .lock()
@@ -835,7 +825,6 @@ fn invalid_json_does_not_trip_guard() {
 
 /// 回归：探针可执行文件启动失败（spawn error）属于临时失败，不落盘熔断且进程内阻止工厂重试。
 #[test]
-#[cfg_attr(windows, ignore = "上游已知 0xC0000005 崩溃，待上游修复后移除")]
 fn spawn_failure_is_transient() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
         .lock()
@@ -864,7 +853,6 @@ fn spawn_failure_is_transient() {
 /// 回归：强制重测遇到超时等临时失败时，必须原样保留此前已落盘的有效原生崩溃熔断记录；
 /// 只有后续替换探针成功才允许清理旧记录。
 #[test]
-#[cfg_attr(windows, ignore = "上游已知 0xC0000005 崩溃，待上游修复后移除")]
 fn failed_reprobe_preserves_previous_native_crash_guard() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
         .lock()
@@ -962,7 +950,6 @@ fn run_simulated_crash_probe(state_dir: &Path) -> nndesk_media::IsolatedCodecPro
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "上游已知 0xC0000005 崩溃，待上游修复后移除")]
 fn disabling_hardware_overrides_preprobed_capabilities() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
         .lock()
@@ -1012,7 +999,6 @@ fn disabling_hardware_overrides_preprobed_capabilities() {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "上游已知 0xC0000005 崩溃，待上游修复后移除")]
 fn runtime_session_exhaustion_does_not_trip_driver_fault_guard() {
     let _lock = GLOBAL_GUARD_TEST_LOCK
         .lock()
