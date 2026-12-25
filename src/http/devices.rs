@@ -4,7 +4,7 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, State, rejection::JsonRejection},
     http::Uri,
 };
 use chrono::{DateTime, Utc};
@@ -12,14 +12,24 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     domain::{
-        DeviceOs, DeviceRecord, DeviceRole, EndpointIdStr, normalize_device_name,
+        ClientKind, DeviceOs, DeviceRecord, DeviceRole, EndpointIdStr, normalize_device_name,
         normalize_direct_addrs, normalize_mac_address, normalize_optional_relay_url,
-        normalize_wol_broadcast, resolve_device_role,
+        normalize_wol_broadcast, normalize_wol_port, resolve_device_role,
     },
     error::ServerError,
     http::{AppState, AuthenticatedSession, auth::StatusOkResponse},
     storage::{HeartbeatDeviceInput, PatchDeviceInput, RegisterDeviceInput},
 };
+
+/// 将 Axum 的 JSON 提取拒绝统一转换为领域输入错误。
+///
+/// 设计原因：注册与 PATCH 必须在反序列化阶段也保持结构化 `400 invalid_input`，不能让数据类型、
+/// JSON 语法、Content-Type 或请求体读取失败绕过领域校验并泄漏 Axum 默认的 422/415 文本响应。
+fn extract_json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ServerError> {
+    body.map(|Json(payload)| payload).map_err(|rejection| {
+        ServerError::invalid_input("body", format!("JSON 请求体无效：{rejection}"))
+    })
+}
 
 /// 绑定或更新本机设备的请求载荷（`os` 与 `role` 在领域层统一解析以输出结构化 `400 invalid_input`）。
 #[derive(Debug, Deserialize)]
@@ -35,6 +45,14 @@ pub struct RegisterDeviceRequest {
     pub wol_mac: Option<String>,
     #[serde(default)]
     pub wol_broadcast: Option<String>,
+    #[serde(default)]
+    pub wol_port: Option<u16>,
+    #[serde(default)]
+    pub host_endpoint_id: Option<String>,
+    #[serde(default)]
+    pub client_kind: Option<String>,
+    #[serde(default)]
+    pub rebind: bool,
     #[serde(default)]
     pub relay_url: Option<String>,
     #[serde(default)]
@@ -52,11 +70,20 @@ pub struct HeartbeatRequest {
 }
 
 /// 区分 PATCH 请求中“未提供字段”与“显式提供 `null` 清除字段”的三态反序列化辅助。
-fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
+}
+
+/// 保留 WoL 端口 PATCH 字段的 JSON omitted / null / value 三态。
+fn deserialize_double_option_u16<'de, D>(deserializer: D) -> Result<Option<Option<u16>>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    Ok(Some(Option::<String>::deserialize(deserializer)?))
+    deserialize_double_option::<u16, D>(deserializer)
 }
 
 /// `PATCH /api/v1/devices/{endpoint_id}` 局部修改请求载荷。
@@ -70,6 +97,8 @@ pub struct PatchDeviceRequest {
     pub wol_mac: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub wol_broadcast: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_u16")]
+    pub wol_port: Option<Option<u16>>,
 }
 
 /// 面向客户端的设备 JSON 视图，动态携带设备角色 `role` 与基于 `heartbeat_ttl` 计算的 `online` 字段。
@@ -82,6 +111,9 @@ pub struct DeviceView {
     pub favorite: bool,
     pub wol_mac: Option<String>,
     pub wol_broadcast: Option<String>,
+    pub wol_port: Option<u16>,
+    pub host_endpoint_id: Option<String>,
+    pub client_kind: Option<ClientKind>,
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
     pub last_seen_at: String,
@@ -115,6 +147,9 @@ fn to_device_view(
         favorite: record.favorite,
         wol_mac: record.wol_mac,
         wol_broadcast: record.wol_broadcast,
+        wol_port: record.wol_port,
+        host_endpoint_id: record.host_endpoint_id,
+        client_kind: record.client_kind,
         relay_url: record.relay_url,
         direct_addrs: record.direct_addrs,
         last_seen_at: record.last_seen_at.to_rfc3339(),
@@ -152,8 +187,9 @@ fn parse_include_controllers(raw_query: Option<&str>) -> Result<bool, ServerErro
 pub async fn register_device(
     State(state): State<AppState>,
     auth: AuthenticatedSession,
-    Json(payload): Json<RegisterDeviceRequest>,
+    payload: Result<Json<RegisterDeviceRequest>, JsonRejection>,
 ) -> Result<Json<DeviceView>, ServerError> {
+    let payload = extract_json_body(payload)?;
     let endpoint_id = EndpointIdStr::parse(&payload.endpoint_id)?;
     let name = normalize_device_name(&payload.name)?;
     let os = DeviceOs::parse(&payload.os)?;
@@ -165,6 +201,35 @@ pub async fn register_device(
         .map(DeviceRole::parse)
         .transpose()?;
     let role = resolve_device_role(os, requested_role)?;
+    let host_endpoint_id = payload
+        .host_endpoint_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(EndpointIdStr::parse)
+        .transpose()?
+        .map(|id| id.as_str().to_owned());
+    if let Some(host_endpoint_id) = host_endpoint_id.as_deref() {
+        if role != DeviceRole::Controller {
+            return Err(ServerError::invalid_input(
+                "host_endpoint_id",
+                "仅 controller 设备可以关联 host_endpoint_id",
+            ));
+        }
+        if host_endpoint_id == endpoint_id.as_str() {
+            return Err(ServerError::invalid_input(
+                "host_endpoint_id",
+                "host_endpoint_id 不能与当前 endpoint_id 相同",
+            ));
+        }
+    }
+    let client_kind = payload
+        .client_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ClientKind::parse)
+        .transpose()?;
     let wol_mac = payload
         .wol_mac
         .as_deref()
@@ -179,6 +244,7 @@ pub async fn register_device(
         .filter(|s| !s.is_empty())
         .map(normalize_wol_broadcast)
         .transpose()?;
+    let wol_port = payload.wol_port.map(normalize_wol_port).transpose()?;
     let relay_url = normalize_optional_relay_url(payload.relay_url.as_deref())?;
     let direct_addrs = normalize_direct_addrs(&payload.direct_addrs)?;
 
@@ -194,6 +260,10 @@ pub async fn register_device(
             favorite: payload.favorite,
             wol_mac,
             wol_broadcast,
+            wol_port,
+            host_endpoint_id,
+            client_kind,
+            rebind: payload.rebind,
             relay_url,
             direct_addrs,
             now,
@@ -272,8 +342,9 @@ pub async fn patch_device(
     State(state): State<AppState>,
     auth: AuthenticatedSession,
     Path(raw_endpoint_id): Path<String>,
-    Json(payload): Json<PatchDeviceRequest>,
+    payload: Result<Json<PatchDeviceRequest>, JsonRejection>,
 ) -> Result<Json<DeviceView>, ServerError> {
+    let payload = extract_json_body(payload)?;
     let endpoint_id = EndpointIdStr::parse(&raw_endpoint_id)?;
     let name = payload
         .name
@@ -292,6 +363,11 @@ pub async fn patch_device(
         Some(Some(raw)) if raw.trim().is_empty() => Some(None),
         Some(Some(raw)) => Some(Some(normalize_wol_broadcast(&raw)?)),
     };
+    let wol_port = match payload.wol_port {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(port)) => Some(Some(normalize_wol_port(port)?)),
+    };
 
     let now = Utc::now();
     let record = state
@@ -304,6 +380,7 @@ pub async fn patch_device(
                 favorite: payload.favorite,
                 wol_mac,
                 wol_broadcast,
+                wol_port,
             },
             now,
         )
