@@ -1,20 +1,63 @@
 // @author kongweiguang
-// 主控制台视图与事件模块：纯净侧栏（快速连接 + 可折叠我的设备）、顶栏账号/设置切换、
-// Apple HIG 设备指挥卡 + 2×2 快捷工具网格、最近连接胶囊与诚实剪贴板复制闭环。
+// 主控制台事件模块：快速连接、账号认证、主题与网络偏好操作。
+// 设备同步、分型选择与只读主控端列表由 `ui_devices.js` 集中维护。
 
 import {
-  fetchAccountDevices,
-  heartbeatBrowserController,
+  AUTH_SESSION_KEY,
   loadAuthSession,
   logoutAccount,
+  normalizeServerBase,
   probeServerHealth,
-  registerBrowserController,
-  resolveDefaultRelayUrl,
   saveServerSettings,
 } from "./api.js";
 import { AccountAuthController } from "./auth_form.js";
-import { detectBrowserClientName, ensureWasmLoaded } from "./transport.js";
-import { copyTextSafely, createOsBadgeElement, formatOsName } from "./ui_icons.js";
+import { ensureWasmLoaded } from "./transport.js";
+import { copyTextSafely } from "./ui_icons.js";
+import {
+  localBrowserDisplayName,
+  renderDevices,
+  selectedMoreDevice,
+  switchConsoleView,
+} from "./ui_devices.js";
+import {
+  resetDeviceManagementState,
+  wireDeviceManagementEvents,
+} from "./ui_device_manage.js";
+import {
+  registerAccountSessionResetHandler,
+  resetAccountSessionUi,
+  restoreLoggedOutSession,
+} from "./ui_device_session.js";
+import {
+  advanceAuthGeneration,
+  isCurrentAuthGeneration,
+  syncAccountAndDevices,
+} from "./ui_device_sync.js";
+
+export {
+  clearAccountDeviceSnapshot,
+  localBrowserDisplayName,
+  renderDevices,
+  switchConsoleView,
+} from "./ui_devices.js";
+export {
+  advanceAuthGeneration,
+  isCurrentAuthGeneration,
+  stopAccountSyncTimer,
+  syncAccountAndDevices,
+} from "./ui_device_sync.js";
+export {
+  configureHostWol,
+  deleteHostDevice,
+  renameHostDevice,
+  renameLocalBrowserDevice,
+  toggleFavoriteHostDevice,
+} from "./ui_device_mutations.js";
+export {
+  renderAccountSession,
+  resetAccountSessionUi,
+  restoreLoggedOutSession,
+} from "./ui_device_session.js";
 
 const RECENT_KEY = "nndesk_web_recent_v1";
 const $ = (id) => document.getElementById(id);
@@ -34,28 +77,6 @@ async function withButtonBusy(btn, busyText, fn) {
     btn.disabled = false;
     labelEl.textContent = orig;
   }
-}
-
-/**
- * 切换主控制台视图（`assist` / `devices` / `account` / `settings`），
- * 记录非浮层主视图以支持顶栏「账号 / 设置」再点一次返回原视图（1:1 对齐桌面端）。
- */
-export function switchConsoleView(state, view) {
-  if (view === "assist" || view === "devices") {
-    state.lastMainView = view;
-  }
-  state.activeConsoleView = view;
-  for (const name of ["assist", "devices", "account", "settings"]) {
-    const sec = $(`view-${name}`);
-    if (sec) sec.hidden = name !== view;
-  }
-  document.querySelectorAll(".sidebar .nav-item[data-nav]").forEach((btn) => {
-    const isAssist = btn.dataset.nav === "assist";
-    const isSelectedDev = btn.dataset.ep && btn.dataset.ep === state.selectedEndpointId;
-    btn.classList.toggle("active", (view === "assist" && isAssist) || (view === "devices" && Boolean(isSelectedDev)));
-  });
-  $("btn-nav-account")?.classList.toggle("active", view === "account");
-  $("btn-nav-settings")?.classList.toggle("active", view === "settings");
 }
 
 /**
@@ -136,162 +157,139 @@ export function renderRecentChips() {
   }
 }
 
-/**
- * 渲染左侧导航「我的设备」列表（含在线计数、原创几何 OS 图标）与右侧 Apple HIG 设备指挥卡。
- */
-export function renderDevices(state) {
-  const listEl = $("sidebar-device-list");
-  const countEl = $("devices-count");
-  const onlineCount = state.devices.filter((d) => d.online).length;
-  if (countEl) countEl.textContent = `${onlineCount}/${state.devices.length}`;
-
-  if (listEl) {
-    listEl.innerHTML = "";
-    listEl.hidden = Boolean(state.devicesCollapsed);
-    if (!state.auth?.token) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "sidebar-hint-btn";
-      btn.textContent = "登录账号以同步设备…";
-      btn.onclick = () => switchConsoleView(state, "account");
-      listEl.appendChild(btn);
-    } else if (!state.devices.length) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "sidebar-hint-btn";
-      btn.textContent = "暂无受控电脑（点击查看）";
-      btn.onclick = () => switchConsoleView(state, "devices");
-      listEl.appendChild(btn);
-    } else {
-      for (const dev of state.devices) {
-        const isSelected = state.activeConsoleView === "devices" && state.selectedEndpointId === dev.endpoint_id;
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = `nav-item${isSelected ? " active" : ""}${dev.online ? "" : " offline"}`;
-        btn.dataset.nav = "devices";
-        btn.dataset.ep = dev.endpoint_id;
-        const dot = document.createElement("span");
-        dot.className = `dot${dev.online ? " online" : ""}`;
-        const osIcon = createOsBadgeElement(dev.os, Boolean(dev.online), "sm");
-        const name = document.createElement("span");
-        name.className = "nav-item-name";
-        name.textContent = dev.name || dev.endpoint_id.slice(0, 12);
-        btn.append(dot, osIcon, name);
-        btn.onclick = () => {
-          state.selectedEndpointId = dev.endpoint_id;
-          switchConsoleView(state, "devices");
-          renderDevices(state);
-        };
-        listEl.appendChild(btn);
-      }
-    }
+/** 按真实的设备解绑与账号吊销结果生成中文反馈，绝不把 skipped/failed 包装成解绑成功。 */
+export function formatLogoutResultMessage(result) {
+  const unbindStatus = result?.unbindStatus || "skipped";
+  const logoutStatus = result?.logoutStatus || "skipped";
+  if (result?.localCleared === false) {
+    const unbindText =
+      unbindStatus === "unbound"
+        ? "服务器设备解绑已完成"
+        : unbindStatus === "failed"
+          ? "服务器设备解绑未完成"
+          : "未执行服务器设备解绑";
+    const logoutText =
+      logoutStatus === "revoked"
+        ? "账号吊销已完成"
+        : logoutStatus === "failed"
+          ? "账号吊销未确认"
+          : "未执行账号吊销";
+    return `本地登录状态可能未完全清除，请检查浏览器存储权限；${unbindText}，${logoutText}`;
   }
-
-  const selected =
-    state.devices.find((d) => d.endpoint_id === state.selectedEndpointId) || state.devices[0] || null;
-  const emptyCard = $("dev-empty-card");
-  const workbench = $("dev-workbench");
-  if (!state.auth?.token || !selected) {
-    if (emptyCard) emptyCard.hidden = false;
-    if (workbench) workbench.hidden = true;
-    const isLoggedIn = Boolean(state.auth?.token);
-    if ($("dev-empty-title")) {
-      $("dev-empty-title").textContent = isLoggedIn
-        ? "当前账号下暂无已注册的受控电脑"
-        : "登录账号以同步你的受控电脑";
-    }
-    if ($("dev-empty-desc")) {
-      $("dev-empty-desc").textContent = isLoggedIn
-        ? "在需要被控的电脑上安装 nnDesk 桌面端并登录同一账号后，将自动出现在左侧「我的设备」列表。"
-        : "登录后将自动把当前浏览器注册为同账号主控节点，一键免密直连在线设备。";
-    }
-    if ($("btn-dev-empty-action")) {
-      $("btn-dev-empty-action").textContent = isLoggedIn ? "立即同步设备" : "前往登录";
-    }
-    return;
+  if (unbindStatus === "unbound") {
+    return logoutStatus === "revoked"
+      ? "已退出登录并解绑当前浏览器"
+      : "已退出登录并解绑当前浏览器，但服务器账号吊销未确认";
   }
-
-  state.selectedEndpointId = selected.endpoint_id;
-  if (emptyCard) emptyCard.hidden = true;
-  if (workbench) workbench.hidden = false;
-
-  const osSlot = $("dev-os-slot");
-  if (osSlot) {
-    osSlot.innerHTML = "";
-    osSlot.appendChild(createOsBadgeElement(selected.os, Boolean(selected.online), "lg"));
+  if (unbindStatus === "failed") {
+    return logoutStatus === "revoked"
+      ? "本机已退出，但服务器设备解绑未完成（可稍后在其他端手动移除）"
+      : "本机已退出，但服务器设备解绑未完成，账号吊销未确认";
   }
-  $("dev-title").textContent = selected.name || selected.endpoint_id.slice(0, 12);
-  $("dev-status-badge").className = `status-badge${selected.online ? " online" : ""}`;
-  $("dev-status-badge").innerHTML = `<span class="dot${selected.online ? " online" : ""}"></span>${selected.online ? "在线" : "离线"}`;
-  const shortEp = `${selected.endpoint_id.slice(0, 14)}…`;
-  $("dev-summary").textContent = `${formatOsName(selected.os)} · 同账号 Ed25519 免密信任 · ${shortEp}`;
-  $("btn-dev-connect").disabled = !selected.online;
-  $("btn-dev-viewonly").disabled = !selected.online;
-  $("btn-dev-files").disabled = !selected.online;
-  $("btn-dev-force-relay").disabled = !selected.online;
+  if (logoutStatus === "revoked") {
+    return "已退出登录（当前浏览器身份尚未就绪，未执行设备解绑）";
+  }
+  if (logoutStatus === "skipped") return "已退出登录（未执行服务器设备解绑与账号吊销）";
+  return "本机已退出（未执行设备解绑），服务器账号吊销未确认";
+}
+
+/** 登出时只读取旧浏览器身份，不回写已清空的 state，避免异步解析重新污染登录界面。 */
+async function resolveCurrentBrowserEndpoint() {
+  const wasm = await ensureWasmLoaded();
+  const identity = wasm.get_or_create_browser_identity();
+  return String(identity?.endpoint_id || "").trim();
 }
 
 /**
- * 同步登录账号状态、将浏览器持久化 Ed25519 节点注册为同账号 `controller` 并拉取受控设备列表。
+ * 显式登出的统一入口：先清空 auth、递增代次中止请求并同步恢复登录 UI，再等待身份解析或网络。
+ * 将代次校验传入登出编排；新登录接管时跳过旧 DELETE，完成时也不展示误导新账号的 Toast。
  */
-export async function syncAccountAndDevices(state, showToast, quiet = false) {
-  const pillLabel = $("account-label");
-  const dot = $("account-dot");
-  if (!state.auth?.token) {
-    pillLabel.textContent = "登录账号";
-    dot.className = "dot";
-    $("account-logged-out").hidden = false;
-    $("account-logged-in").hidden = true;
-    state.devices = [];
-    state.selectedEndpointId = "";
-    renderDevices(state);
-    return;
-  }
+export async function logoutCurrentAccount(
+  state,
+  showToast,
+  { resolveEndpointId = resolveCurrentBrowserEndpoint } = {}
+) {
+  const expiredAuth = state.auth;
+  const endpointId = String(state.localEndpointId || "").trim();
+  state.auth = null;
+  const generation = advanceAuthGeneration(state);
+  restoreLoggedOutSession(state);
 
-  pillLabel.textContent = state.auth.user?.username || "已登录";
-  dot.className = "dot online";
-  $("account-logged-out").hidden = true;
-  $("account-logged-in").hidden = false;
-  $("acc-user-title").textContent = `账号：${state.auth.user?.username || ""}`;
-  $("acc-user-meta").textContent = `服务器：${state.auth.serverUrl}`;
-
-  try {
-    const serverUrl = state.auth.serverUrl || state.settings.serverUrl;
-    const relayUrl = resolveDefaultRelayUrl(serverUrl, state.settings.relayUrl);
-    const wasm = await ensureWasmLoaded();
-    const id = wasm.get_or_create_browser_identity();
-    state.localEndpointId = id.endpoint_id;
-    $("local-ep-display").value = id.endpoint_id;
-    await registerBrowserController(
-      serverUrl,
-      state.auth.token,
-      id.endpoint_id,
-      detectBrowserClientName(),
-      relayUrl
-    );
-    const resp = await fetchAccountDevices(serverUrl, state.auth.token);
-    state.devices = Array.isArray(resp.devices) ? resp.devices : [];
-    renderDevices(state);
-    if (state.heartbeatTimer) clearInterval(state.heartbeatTimer);
-    state.heartbeatTimer = setInterval(() => {
-      if (!state.auth?.token) return;
-      heartbeatBrowserController(serverUrl, state.auth.token, id.endpoint_id, relayUrl).catch(() => {});
-    }, 45_000);
-    if (!quiet) showToast(`已同步 ${state.devices.length} 台设备`);
-  } catch (err) {
-    if (err.status === 401) {
-      if (state.heartbeatTimer) {
-        clearInterval(state.heartbeatTimer);
-        state.heartbeatTimer = null;
-      }
-      await logoutAccount(state.auth.serverUrl, null, "", { rotateIdentity: false });
-      state.auth = null;
-      await syncAccountAndDevices(state, showToast, true);
-      showToast("登录已过期，请重新登录");
-    } else if (!quiet) {
-      showToast(`同步失败：${err.message}`);
+  const result = await logoutAccount(
+    expiredAuth?.serverUrl || state.settings?.serverUrl || "",
+    expiredAuth?.token || "",
+    endpointId,
+    {
+      rotateIdentity: true,
+      resolveEndpointId,
+      isStillCurrent: () => isCurrentAuthGeneration(state, generation) && !state.auth?.token,
     }
+  );
+  if (!isCurrentAuthGeneration(state, generation) || state.auth?.token) return result;
+  if (typeof showToast === "function") showToast(formatLogoutResultMessage(result));
+  return result;
+}
+
+/**
+ * 将页面收敛到指定外部会话；相同 Token/服务器重复通知直接返回，保证延迟或重复 storage 事件幂等。
+ * 新账号立即重新同步，存储清空则复用统一登出恢复路径，且此函数不反向改写 localStorage。
+ */
+export async function convergeAuthSession(state, stored, showToast) {
+  const previousAuth = state.auth;
+  const nextAuth = stored?.token ? stored : null;
+  const sameSession =
+    Boolean(previousAuth?.token) === Boolean(nextAuth?.token) &&
+    (!nextAuth ||
+      (previousAuth?.token === nextAuth.token &&
+        normalizeServerBase(previousAuth?.serverUrl) === normalizeServerBase(nextAuth.serverUrl)));
+  if (sameSession) return false;
+
+  state.auth = nextAuth;
+  const generation = advanceAuthGeneration(state);
+  if (nextAuth) {
+    resetAccountSessionUi(state, { clearLocalIdentity: true, resetAuthForm: true });
+  } else {
+    restoreLoggedOutSession(state);
   }
+
+  if (!nextAuth) {
+    if (typeof showToast === "function") {
+      showToast("登录状态已在其他标签页清除，请重新登录");
+    }
+    return true;
+  }
+
+  if (typeof showToast === "function") showToast("其他标签页已切换账号，正在同步设备…");
+  await syncAccountAndDevices(state, showToast, true, { expectedGeneration: generation });
+  if (isCurrentAuthGeneration(state, generation) && state.auth?.token === nextAuth.token) {
+    switchConsoleView(state, state.devices.length ? "devices" : "assist");
+    renderDevices(state);
+  }
+  return true;
+}
+
+/** storage 事件只负责读取最新存储，具体收敛与认证响应检测到的外部会话共用同一入口。 */
+export async function handleAuthStorageChange(state, event, showToast) {
+  if (event?.key !== AUTH_SESSION_KEY && event?.key !== null) return false;
+  return convergeAuthSession(state, loadAuthSession(), showToast);
+}
+
+/** 注册跨标签页认证存储监听，返回解绑函数；事件处理 Promise 统一捕获，避免后台 unhandled rejection。 */
+export function wireAuthStorageEvents(state, showToast) {
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
+    return () => {};
+  }
+  const listener = (event) => {
+    if (event.key !== AUTH_SESSION_KEY && event.key !== null) return Promise.resolve(false);
+    return handleAuthStorageChange(state, event, showToast).catch((err) => {
+      if (typeof showToast === "function") {
+        showToast(`跨标签页会话同步失败：${err?.message || err}`);
+      }
+      return false;
+    });
+  };
+  window.addEventListener("storage", listener);
+  return () => window.removeEventListener?.("storage", listener);
 }
 
 /**
@@ -302,7 +300,19 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
     const next = state.activeConsoleView === target ? state.lastMainView || "assist" : target;
     switchConsoleView(state, next);
     renderDevices(state);
+    if (next === "settings") {
+      const localNameInput = $("set-local-browser-name");
+      if (localNameInput && document.activeElement !== localNameInput) {
+        localNameInput.value = localBrowserDisplayName();
+      }
+    }
   };
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && state.auth?.token) {
+      void syncAccountAndDevices(state, showToast, true, { heartbeat: true });
+    }
+  });
 
   document.querySelector('.sidebar .nav-item[data-nav="assist"]').onclick = () => {
     switchConsoleView(state, "assist");
@@ -313,6 +323,12 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
     $("btn-devices-toggle").setAttribute("aria-expanded", String(!state.devicesCollapsed));
     $("devices-chevron")?.classList.toggle("collapsed", state.devicesCollapsed);
     $("sidebar-device-list").hidden = state.devicesCollapsed;
+  };
+  $("btn-more-toggle").onclick = () => {
+    state.moreCollapsed = !state.moreCollapsed;
+    $("btn-more-toggle").setAttribute("aria-expanded", String(!state.moreCollapsed));
+    $("more-chevron")?.classList.toggle("collapsed", state.moreCollapsed);
+    $("sidebar-more-list").hidden = state.moreCollapsed;
   };
   $("btn-nav-account").onclick = () => toggleTopView("account");
   $("btn-nav-settings").onclick = () => toggleTopView("settings");
@@ -392,6 +408,7 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
       const id = wasm.get_or_create_browser_identity();
       state.localEndpointId = id.endpoint_id;
       $("local-ep-display").value = id.endpoint_id;
+      renderDevices(state);
       const ok = await copyTextSafely(id.endpoint_id);
       showToast(ok ? "已复制浏览器 EndpointId" : "剪贴板写入受限，请手动复制输入框内容");
     } catch (err) {
@@ -419,9 +436,15 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
       state.settings = saveServerSettings({ serverUrl: server });
       $("set-server-url").value = server;
     },
+    onExternalSessionChange: (currentSession) =>
+      convergeAuthSession(state, currentSession, showToast),
     onAuthenticated: async () => {
       state.auth = loadAuthSession();
-      await syncAccountAndDevices(state, showToast, false);
+      const generation = advanceAuthGeneration(state);
+      // 密码已由 AuthController 在成功处清空；此处统一清理旧账号设备与管理弹层后再同步。
+      resetAccountSessionUi(state, { clearLocalIdentity: false, resetAuthForm: false });
+      await syncAccountAndDevices(state, showToast, false, { expectedGeneration: generation });
+      if (!isCurrentAuthGeneration(state, generation) || !state.auth?.token) return;
       switchConsoleView(state, state.devices.length ? "devices" : "assist");
       renderDevices(state);
     },
@@ -440,31 +463,23 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
   $("btn-sync-devices").onclick = () =>
     withButtonBusy($("btn-sync-devices"), "刷新中...", () => syncAccountAndDevices(state, showToast, false));
 
-  $("btn-acc-logout").onclick = async () => {
-    if (state.heartbeatTimer) {
-      clearInterval(state.heartbeatTimer);
-      state.heartbeatTimer = null;
-    }
-    let endpointId = state.localEndpointId || "";
-    if (!endpointId) {
-      try {
-        const wasm = await ensureWasmLoaded();
-        endpointId = wasm.get_or_create_browser_identity()?.endpoint_id || "";
-      } catch {}
-    }
-    await logoutAccount(state.auth?.serverUrl, state.auth?.token, endpointId, { rotateIdentity: true });
-    state.auth = null;
-    state.devices = [];
-    state.selectedEndpointId = "";
-    state.localEndpointId = "";
-    if ($("local-ep-display")) $("local-ep-display").value = "";
-    await syncAccountAndDevices(state, showToast, true);
-    showToast("已退出登录并解绑当前浏览器信任凭据");
+  $("btn-acc-logout").onclick = () => {
+    void logoutCurrentAccount(state, showToast, {
+      resolveEndpointId: resolveCurrentBrowserEndpoint,
+    }).catch((err) => {
+      showToast(
+        `退出登录处理异常：${err?.message || err}；本地登录状态可能未完全清除，请检查浏览器存储权限`
+      );
+    });
   };
 
+  const selectedHost = () => {
+    if (state.selectedItem?.kind !== "host") return null;
+    return state.devices.find((device) => String(device.endpoint_id ?? "") === state.selectedItem.endpointId) || null;
+  };
   const connectSelected = (extra = {}) => {
-    const dev = state.devices.find((d) => d.endpoint_id === state.selectedEndpointId);
-    if (!dev || !dev.online) return;
+    const dev = selectedHost();
+    if (!dev || !dev.online || !state.auth?.token) return;
     startSession({
       rawTarget: dev.endpoint_id,
       authMethod: "trusted",
@@ -478,9 +493,26 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
   $("btn-dev-files").onclick = () => connectSelected({ openFilesAfter: true });
   $("btn-dev-force-relay").onclick = () => connectSelected({ forceRelay: true });
   $("btn-dev-copy-ep").onclick = async () => {
-    const dev = state.devices.find((d) => d.endpoint_id === state.selectedEndpointId);
+    const dev = selectedHost();
     if (!dev) return;
     const ok = await copyTextSafely(dev.endpoint_id);
     showToast(ok ? "已复制设备 EndpointId" : "剪贴板写入受限，请检查浏览器权限");
   };
+  $("btn-dev-info-copy-ep").onclick = async () => {
+    if (state.selectedItem?.kind !== "info") return;
+    const device = selectedMoreDevice(state);
+    if (!device?.endpoint_id) return;
+    const ok = await copyTextSafely(device.endpoint_id);
+    showToast(ok ? "已复制主控端 EndpointId" : "剪贴板写入受限，请检查浏览器权限");
+  };
+
+  wireDeviceManagementEvents({ state, showToast, selectedHost });
+  registerAccountSessionResetHandler(state, (_state, { resetAuthForm }) => {
+    if (resetAuthForm) authController.resetForSession();
+  });
+  registerAccountSessionResetHandler(state, () => resetDeviceManagementState());
+  // 初始化复用同一渲染/重置契约，但不强行切换用户当前所在的主视图。
+  resetAccountSessionUi(state);
+
+  wireAuthStorageEvents(state, showToast);
 }

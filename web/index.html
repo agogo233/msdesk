@@ -32,7 +32,7 @@
     </header>
 
     <div class="console-body">
-      <!-- 228px 纯净左侧导航栏（快速连接 + 可折叠我的设备列表） -->
+      <!-- 228px 纯净左侧导航栏（快速连接、我的设备与可折叠更多列表） -->
       <aside class="sidebar">
         <button type="button" class="nav-item active" data-nav="assist">
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 11.5l3-3M6.8 9.2l-1.6 1.6a3 3 0 0 0 4.2 4.2L11 13.4M13.2 10.8l1.6-1.6a3 3 0 0 0-4.2-4.2L9 6.6"/></svg>
@@ -48,6 +48,16 @@
           </button>
         </div>
         <div id="sidebar-device-list" class="sidebar-device-list"></div>
+        <div class="nav-group-head more-group-head">
+          <button type="button" id="btn-more-toggle" class="nav-group-btn" aria-expanded="false" aria-controls="sidebar-more-list">
+            <span>更多</span>
+            <span class="nav-group-meta">
+              <span id="more-devices-count" class="mono">1</span>
+              <svg id="more-chevron" class="chevron collapsed" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5L8 10l3.5-3.5"/></svg>
+            </span>
+          </button>
+        </div>
+        <div id="sidebar-more-list" class="sidebar-more-list" hidden></div>
       </aside>
 
       <!-- 右侧主内容区（Apple HIG 精密工作台） -->
@@ -133,6 +143,24 @@
                 </div>
               </div>
 
+              <div class="card device-manage-card">
+                <div class="device-manage-head">
+                  <div>
+                    <div class="card-title">设备管理</div>
+                    <p class="hint">修改当前受控电脑的显示名称、收藏状态、网络唤醒参数，或从当前账号移除。</p>
+                  </div>
+                  <button type="button" id="btn-dev-favorite" class="btn fav-toggle" aria-pressed="false" aria-label="收藏此设备" title="收藏主机">
+                    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 2.8l2.22 4.5 4.97.72-3.6 3.5.85 4.95L10 14.13 5.56 16.47l.85-4.95-3.6-3.5 4.97-.72z"/></svg>
+                    <span id="btn-dev-favorite-label">收藏</span>
+                  </button>
+                </div>
+                <div class="device-manage-actions">
+                  <button type="button" id="btn-dev-rename" class="btn">重命名</button>
+                  <button type="button" id="btn-dev-wol" class="btn">网络唤醒 (WoL)</button>
+                  <button type="button" id="btn-dev-delete" class="btn btn-danger">删除主机</button>
+                </div>
+              </div>
+
               <div class="section-heading">快捷工具</div>
               <div class="tool-grid">
                 <button type="button" id="btn-dev-files" class="tool-card">
@@ -156,6 +184,31 @@
                   <span class="tool-card-arrow" aria-hidden="true">›</span>
                 </button>
               </div>
+            </div>
+
+            <div id="dev-info-pane" class="card device-info-pane" hidden>
+              <div class="device-info-head">
+                <div id="dev-info-os-slot" class="device-info-os-slot"></div>
+                <div class="device-info-heading">
+                  <div class="device-title-line">
+                    <h1 id="dev-info-title" class="device-title">主控端信息</h1>
+                    <span id="dev-info-role-badge" class="tag-soft">本机</span>
+                    <span id="dev-info-status-badge" class="status-badge"><span class="dot"></span>离线</span>
+                  </div>
+                  <p class="device-info-notice">此设备仅展示状态信息，不支持远程控制或设备操作</p>
+                </div>
+              </div>
+              <dl class="device-info-meta">
+                <div class="device-info-row"><dt>操作系统 / 平台</dt><dd id="dev-info-platform"></dd></div>
+                <div class="device-info-row"><dt>设备类型</dt><dd id="dev-info-kind"></dd></div>
+                <div class="device-info-row"><dt>在线状态</dt><dd id="dev-info-online"></dd></div>
+                <div id="dev-info-last-seen-row" class="device-info-row" hidden><dt>最近在线时间</dt><dd id="dev-info-last-seen"></dd></div>
+                <div class="device-info-row device-info-endpoint-row">
+                  <dt>EndpointId</dt>
+                  <dd><span id="dev-info-endpoint" class="mono"></span><button type="button" id="btn-dev-info-copy-ep" class="btn btn-sm">复制</button></dd>
+                </div>
+                <div id="dev-info-relay-row" class="device-info-row" hidden><dt>中继信息</dt><dd id="dev-info-relay" class="mono"></dd></div>
+              </dl>
             </div>
           </section>
 
@@ -203,6 +256,18 @@
               <h1 class="page-title">设置</h1>
               <p class="page-subtitle">所有修改即时自动保存至本地浏览器</p>
             </div>
+            <div class="card">
+              <div class="card-title" style="margin-bottom:12px;">本机浏览器</div>
+              <form id="form-local-browser-name" class="form-row" novalidate>
+                <label class="field-label" for="set-local-browser-name">本机浏览器名称（用于账号内设备识别）</label>
+                <div class="input-action-row">
+                  <input id="set-local-browser-name" class="field" maxlength="64" autocomplete="off" placeholder="例如：办公室浏览器" />
+                  <button type="submit" id="btn-save-local-browser-name" class="btn">保存</button>
+                </div>
+                <p id="set-local-browser-name-feedback" class="feedback-line" role="status" aria-live="polite"></p>
+              </form>
+            </div>
+
             <div class="card">
               <div class="card-title" style="margin-bottom:12px;">网络与中继</div>
               <div class="form-row">
@@ -429,6 +494,82 @@
 
     <textarea id="ime-proxy" class="ime-proxy" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
   </div>
+  <!-- 主机管理弹层：仅用于受控主机工作台，只读主控端详情不提供这些操作 -->
+  <div id="modal-device-rename" class="modal-backdrop" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-rename-title">
+      <div class="modal-head">
+        <h2 id="modal-rename-title" class="modal-title">重命名主机</h2>
+        <button type="button" class="icon-btn" data-modal-close="rename" aria-label="关闭">✕</button>
+      </div>
+      <form id="form-device-rename" novalidate>
+        <div class="modal-body">
+          <div class="form-row">
+            <label class="field-label" for="input-device-rename">设备名称</label>
+            <input id="input-device-rename" class="field" maxlength="64" autocomplete="off" placeholder="输入 1–64 个字符的设备名称" />
+          </div>
+          <div id="error-device-rename" class="form-error" role="alert" aria-live="assertive" hidden></div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" id="btn-device-rename-cancel" class="btn">取消</button>
+          <button type="submit" id="btn-device-rename-submit" class="btn btn-primary">保存名称</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="modal-device-wol" class="modal-backdrop" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-wol-title">
+      <div class="modal-head">
+        <h2 id="modal-wol-title" class="modal-title">网络唤醒 (WoL) 配置</h2>
+        <button type="button" class="icon-btn" data-modal-close="wol" aria-label="关闭">✕</button>
+      </div>
+      <form id="form-device-wol" novalidate>
+        <div class="modal-body">
+          <div class="form-row">
+            <label class="field-label" for="input-device-wol-mac">MAC 地址</label>
+            <input id="input-device-wol-mac" class="field mono" maxlength="17" autocomplete="off" placeholder="AA:BB:CC:DD:EE:FF" />
+          </div>
+          <div class="modal-grid">
+            <div class="form-row">
+              <label class="field-label" for="input-device-wol-broadcast">广播地址</label>
+              <input id="input-device-wol-broadcast" class="field mono" maxlength="64" autocomplete="off" placeholder="255.255.255.255" />
+            </div>
+            <div class="form-row">
+              <label class="field-label" for="input-device-wol-port">UDP 端口（1–65535）</label>
+              <input id="input-device-wol-port" class="field mono" type="number" min="1" max="65535" step="1" inputmode="numeric" placeholder="9" />
+            </div>
+          </div>
+          <div id="error-device-wol" class="form-error" role="alert" aria-live="assertive" hidden></div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" id="btn-device-wol-clear" class="btn btn-ghost modal-action-left">清除 WoL 配置</button>
+          <button type="button" id="btn-device-wol-cancel" class="btn">取消</button>
+          <button type="submit" id="btn-device-wol-save" class="btn btn-primary">保存 WoL 配置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="modal-device-delete" class="modal-backdrop" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-delete-title">
+      <div class="modal-head">
+        <h2 id="modal-delete-title" class="modal-title">删除主机</h2>
+        <button type="button" class="icon-btn" data-modal-close="delete" aria-label="关闭">✕</button>
+      </div>
+      <form id="form-device-delete" novalidate>
+        <div class="modal-body">
+          <p class="modal-copy">确定要删除主机「<strong id="delete-device-name"></strong>」吗？</p>
+          <p class="modal-warning">删除后将从当前账号的所有设备列表移除，如需恢复请在目标电脑上重新绑定。</p>
+          <div id="error-device-delete" class="form-error" role="alert" aria-live="assertive" hidden></div>
+        </div>
+        <div class="modal-actions">
+          <button type="button" id="btn-device-delete-cancel" class="btn">取消</button>
+          <button type="submit" id="btn-device-delete-confirm" class="btn btn-danger">确认删除主机</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div id="toast" class="toast" hidden></div>
   <script type="module" src="./ui.js"></script>
 </body>

@@ -2,8 +2,34 @@
 // nnDesk Server `/api/v1/*` 账号与设备目录客户端：支持同源自动发现、账号登录注册、
 // 浏览器主控节点注册（以 `role = "controller"` 写入同账号免 PIN 信任白名单）与在线心跳。
 
+import {
+  apiFetch,
+  createUnconfirmedResponseError,
+  normalizeDeviceRecord,
+} from "./api_http.js";
+import { normalizeServerBase, saveAuthSession } from "./api_session.js";
+
+// 保持既有 api.js 导出面不变，具体实现按存储、HTTP 和登出职责拆分，避免循环依赖。
+export {
+  AUTH_SESSION_KEY,
+  AUTH_SESSION_LOCK_NAME,
+  clearAuthSessionIfMatching,
+  clearAuthSessionIfMatchingLocked,
+  commitAuthSessionCore,
+  commitAuthSessionIfUnchanged,
+  loadAuthSession,
+  normalizeServerBase,
+  parseRawAuthSession,
+  readRawAuthSession,
+  saveAuthSession,
+  saveAuthSessionIfUnchanged,
+  tryClearAuthSessionIfMatchingLocked,
+  withAuthSessionLock,
+} from "./api_session.js";
+export { createApiAbortError, deleteDevice, patchDevice } from "./api_http.js";
+export { logoutAccount } from "./api_logout.js";
+
 const SERVER_CFG_KEY = "nndesk_web_server_cfg_v1";
-const AUTH_SESSION_KEY = "nndesk_web_auth_session_v1";
 
 /**
  * 读取已保存的自建服务器与自定义 ICE/中继配置；未显式填写时自动采用当前同源地址。
@@ -37,37 +63,6 @@ export function saveServerSettings(patch) {
     localStorage.setItem(SERVER_CFG_KEY, JSON.stringify(next));
   } catch {}
   return next;
-}
-
-/**
- * 读取已登录的账号 Bearer Token 会话。
- */
-export function loadAuthSession() {
-  try {
-    const raw = localStorage.getItem(AUTH_SESSION_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * 保存或清除账号 Bearer Token 会话。
- */
-export function saveAuthSession(session) {
-  try {
-    if (session) localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(session));
-    else localStorage.removeItem(AUTH_SESSION_KEY);
-  } catch {}
-}
-
-/**
- * 规范化后端基准 URL（去除末尾斜杠）；为空时回退当前页面 `location.origin`。
- */
-export function normalizeServerBase(rawUrl) {
-  const trimmed = String(rawUrl || "").trim().replace(/\/+$/, "");
-  if (trimmed) return trimmed;
-  return typeof window !== "undefined" ? window.location.origin : "";
 }
 
 /**
@@ -239,54 +234,6 @@ export function normalizeRegistrationMode(raw) {
 }
 
 /**
- * 统一 HTTP JSON 请求封装，解析服务端结构化中文错误信息。
- * 保留 `status`、`code`、`retryAfterSec` 等字段供调用方做策略分支与内联提示，
- * 同时兼容旧服务端嵌套 `error.message` 与纯字符串 `error` 两种响应结构。
- */
-async function apiFetch(baseUrl, path, { method = "GET", token = "", body = null } = {}) {
-  const base = normalizeServerBase(baseUrl);
-  const headers = { Accept: "application/json" };
-  if (body !== null) headers["Content-Type"] = "application/json";
-  if (token) headers.Authorization = `Bearer ${token}`;
-
-  const resp = await fetch(`${base}${path}`, {
-    method,
-    headers,
-    body: body !== null ? JSON.stringify(body) : undefined,
-  });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    const errorObj = typeof data?.error === "object" && data.error ? data.error : null;
-    const msg =
-      errorObj?.message ||
-      data?.message ||
-      (typeof data?.error === "string" ? data.error : "") ||
-      `请求失败（HTTP ${resp.status}）`;
-    const rawCode = errorObj?.code || data?.code || "";
-    const retryHeader =
-      typeof resp.headers?.get === "function"
-        ? resp.headers.get("Retry-After") ?? resp.headers.get("retry-after")
-        : null;
-    const retryFromHeader = Number.parseInt(String(retryHeader ?? ""), 10);
-    const retryFromBody = Number(
-      errorObj?.retry_after_secs ?? data?.retry_after_secs ?? data?.retryAfterSec ?? NaN
-    );
-    const retryAfterSec =
-      Number.isFinite(retryFromHeader) && retryFromHeader >= 0
-        ? retryFromHeader
-        : Number.isFinite(retryFromBody) && retryFromBody >= 0
-          ? retryFromBody
-          : undefined;
-    const err = new Error(msg);
-    err.status = resp.status;
-    err.code = typeof rawCode === "string" ? rawCode : "";
-    err.retryAfterSec = retryAfterSec;
-    throw err;
-  }
-  return data;
-}
-
-/**
  * 探测服务器健康状态（`/api/v1/health`），返回延迟毫秒与中继/版本信息。
  * 仅做纯读取与字段归一化，绝不改写本地中继偏好或当前登录 Token，
  * 避免切换服务器探测时污染现有会话配置。
@@ -306,67 +253,92 @@ export async function probeServerHealth(baseUrl) {
 }
 
 /**
- * 账号登录（`POST /api/v1/auth/login`）。
+ * 将认证响应用一处校验并构造为持久化会话，字段与服务端 AuthResponse 对齐。
+ * 无论 API 是否立即持久化都执行校验，避免 persist:false 成为畸形响应的旁路。
  */
-export async function loginAccount(baseUrl, username, password) {
+export function createAuthSession(baseUrl, res) {
+  const token = typeof res?.token === "string" ? res.token.trim() : "";
+  const expiresAt = typeof res?.expires_at === "string" ? res.expires_at.trim() : "";
+  const user = res?.user;
+  const username = typeof user?.username === "string" ? user.username.trim() : "";
+  if (
+    !token ||
+    !expiresAt ||
+    !user ||
+    typeof user !== "object" ||
+    Array.isArray(user) ||
+    !username
+  ) {
+    throw createUnconfirmedResponseError(
+      "认证响应必须包含非空 token、expires_at 和 user.username",
+      200
+    );
+  }
+  return {
+    token,
+    expiresAt,
+    user: { ...user, username },
+    serverUrl: normalizeServerBase(baseUrl),
+  };
+}
+
+/**
+ * 账号登录（`POST /api/v1/auth/login`）。
+ * 默认保留直接调用时的持久化行为；表单控制器传 persist:false 后，仅在提交代次仍有效时由调用方落库。
+ */
+export async function loginAccount(
+  baseUrl,
+  username,
+  password,
+  { persist = true, signal = null } = {}
+) {
   const res = await apiFetch(baseUrl, "/api/v1/auth/login", {
     method: "POST",
     body: { username: username.trim(), password },
+    signal,
+    strictJson: true,
   });
-  saveAuthSession({
-    token: res.token,
-    expiresAt: res.expires_at,
-    user: res.user,
-    serverUrl: normalizeServerBase(baseUrl),
-  });
+  const session = createAuthSession(baseUrl, res);
+  if (persist) saveAuthSession(session);
   return res;
 }
 
-/**
- * 账号注册（`POST /api/v1/auth/register`）。
- */
-export async function registerAccount(baseUrl, username, password, inviteCode = "") {
+/** 账号注册；参数与登录一致，inviteCode 后的可选配置保持既有直接调用兼容。 */
+export async function registerAccount(
+  baseUrl,
+  username,
+  password,
+  inviteCode = "",
+  { persist = true, signal = null } = {}
+) {
   const body = { username: username.trim(), password };
   if (inviteCode.trim()) body.invite_code = inviteCode.trim();
-  const res = await apiFetch(baseUrl, "/api/v1/auth/register", { method: "POST", body });
-  saveAuthSession({
-    token: res.token,
-    expiresAt: res.expires_at,
-    user: res.user,
-    serverUrl: normalizeServerBase(baseUrl),
+  const res = await apiFetch(baseUrl, "/api/v1/auth/register", {
+    method: "POST",
+    body,
+    signal,
+    strictJson: true,
   });
+  const session = createAuthSession(baseUrl, res);
+  if (persist) saveAuthSession(session);
   return res;
 }
 
 /**
- * 退出登录：先从服务端解绑当前浏览器 `controller` 信任白名单节点，再吊销 Bearer Token，
- * 并在显式登出时清除本地 Ed25519 私钥种子以防止公用浏览器残留免密远控权限。
+ * 严格拉取当前账号下的完整设备快照（包含 controller 节点）。
  */
-export async function logoutAccount(baseUrl, token, endpointId = "", { rotateIdentity = true } = {}) {
-  try {
-    if (token && endpointId) {
-      await apiFetch(baseUrl, `/api/v1/devices/${encodeURIComponent(endpointId)}`, {
-        method: "DELETE",
-        token,
-      }).catch(() => {});
-    }
-    if (token) await apiFetch(baseUrl, "/api/v1/auth/logout", { method: "POST", token });
-  } finally {
-    saveAuthSession(null);
-    if (rotateIdentity) {
-      try {
-        localStorage.removeItem("nndesk_web_ed25519_sk_v1");
-      } catch {}
-    }
-  }
+export async function fetchAccountDevices(baseUrl, token, { signal } = {}) {
+  const data = await apiFetch(baseUrl, "/api/v1/devices?include_controllers=true", { token, signal });
+  if (!Array.isArray(data?.devices)) throw new Error("服务器返回的设备列表格式无效");
+  return data;
 }
 
-/**
- * 拉取当前登录账号下的受控主机列表（`GET /api/v1/devices`）。
- */
-export async function fetchAccountDevices(baseUrl, token) {
-  return apiFetch(baseUrl, "/api/v1/devices", { token });
-}
+/** 暴露纯设备快照投影与本地格式化工具，供 UI 与 Node 契约测试共用。 */
+export {
+  LOCAL_BROWSER_KEY,
+  formatLocalTimestamp,
+  projectAccountDevices,
+} from "./device_projection.js";
 
 /**
  * 将当前浏览器持久化 Ed25519 节点注册为同账号 `controller`（使同账号受控主机自动信任免密直连）。
@@ -375,7 +347,7 @@ export async function fetchAccountDevices(baseUrl, token) {
  * 允许任意 OS 显式声明 `role = "controller"`，注册后所有同账号桌面端在下次同步设备时都会把
  * 该浏览器的 `endpoint_id` 写入 `controller_endpoint_ids` 信任白名单。
  */
-export async function registerBrowserController(baseUrl, token, endpointId, deviceName, relayUrl) {
+export async function registerDevice(baseUrl, token, endpointId, deviceName, relayUrl, { signal } = {}) {
   const ua = navigator.userAgent || "";
   let os = "linux";
   if (/iPhone|iPad/i.test(ua)) os = "ios";
@@ -383,33 +355,44 @@ export async function registerBrowserController(baseUrl, token, endpointId, devi
   else if (/Mac OS X|Macintosh/i.test(ua)) os = "macos";
   else if (/Windows/i.test(ua)) os = "windows";
 
-  return apiFetch(baseUrl, "/api/v1/devices/register", {
+  const data = await apiFetch(baseUrl, "/api/v1/devices/register", {
     method: "POST",
     token,
+    signal,
     body: {
       endpoint_id: endpointId,
       name: deviceName,
       os,
       role: "controller",
+      client_kind: "web",
       relay_url: relayUrl || null,
       direct_addrs: [],
     },
   });
+  return normalizeDeviceRecord(data);
 }
 
+/** 兼容既有调用名：注册浏览器主控节点并返回解析后的服务端记录或 null。 */
+export const registerBrowserController = registerDevice;
+
 /**
- * 续期浏览器主控节点在线心跳（`POST /api/v1/devices/heartbeat`）。
+ * 续期浏览器主控节点在线心跳（`POST /api/v1/devices/heartbeat`），返回解析后的服务端记录或 null。
  */
-export async function heartbeatBrowserController(baseUrl, token, endpointId, relayUrl) {
-  return apiFetch(baseUrl, "/api/v1/devices/heartbeat", {
+export async function heartbeatDevice(baseUrl, token, endpointId, relayUrl, { signal } = {}) {
+  const data = await apiFetch(baseUrl, "/api/v1/devices/heartbeat", {
     method: "POST",
     token,
+    signal,
     body: {
       endpoint_id: endpointId,
       relay_url: relayUrl || null,
     },
   });
+  return normalizeDeviceRecord(data);
 }
+
+/** 兼容既有调用名：续期心跳并返回解析后的服务端记录或 null。 */
+export const heartbeatBrowserController = heartbeatDevice;
 
 /**
  * 将 Windows 原始设备名（如 `\\.\DISPLAY1`）与显示器型号规整为易读中文标签（如 `显示器 1 · PHL 279P1`）。

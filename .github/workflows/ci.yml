@@ -87,7 +87,7 @@ jobs:
           for js in web/*.js; do
             node --check "$js"
           done
-          node --test tests/web_media_and_stream_test.mjs
+          node --test tests/*.mjs
 
       - name: Verify release notes generator self-tests
         shell: bash
