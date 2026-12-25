@@ -173,7 +173,7 @@ test("N1 PATCH EndpointId 按服务端小写归一化规则比较", async () => 
 });
 
 test("Release workflow 使用通配符运行全部 JS 测试", () => {
-  const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+  const release = readFileSync(new URL("../../.github/workflows/release-web.yml", import.meta.url), "utf8");
   assert.match(release, /node --test tests\/\*\.mjs/);
   assert.doesNotMatch(release, /node --test tests\/web_media_and_stream_test\.mjs/);
 });
