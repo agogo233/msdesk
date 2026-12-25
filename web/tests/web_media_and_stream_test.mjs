@@ -555,6 +555,15 @@ function createAuthControllerHarness({
   return { controller, state, elements };
 }
 
+/** 构造符合服务端 AuthResponse 的成功夹具，避免测试桩绕过必填字段校验。 */
+function createAuthResponse() {
+  return {
+    token: "token-a",
+    expires_at: "2030-01-01T00:00:00Z",
+    user: { id: "user-a", username: "alice" },
+  };
+}
+
 /** 构造可手动完成的 Promise，用于确定性地模拟乱序健康探测与登录/注册响应。 */
 function createDeferred() {
   let resolve;
@@ -731,7 +740,7 @@ test("AccountAuthController 防双重提交且 POST 期间迟到健康探测不�
   assert.equal(elements.submit.disabled, true);
   assert.equal(elements.inviteInput.value, "invite-1");
 
-  registration.resolve({});
+  registration.resolve(createAuthResponse());
   await Promise.all([first, second]);
   assert.equal(registerCalls.length, 1);
   assert.equal(controller.authSubmitting, false);
@@ -749,7 +758,7 @@ test("AccountAuthController 邀请码拒绝使旧 open 探测失效、open 策�
     api: {
       probeServerHealth: () => health.promise,
       registerAccount: () => registration.promise,
-      loginAccount: async () => {},
+      loginAccount: async () => createAuthResponse(),
     },
   });
   elements.inviteInput.value = "bad";
@@ -776,6 +785,7 @@ test("AccountAuthController 邀请码拒绝使旧 open 探测失效、open 策�
   let sentInvite = "unset";
   controller.api.registerAccount = async (...args) => {
     sentInvite = args[3];
+    return createAuthResponse();
   };
   await controller.submit({ preventDefault() {} });
   assert.equal(sentInvite, "");
@@ -789,7 +799,7 @@ test("AccountAuthController 邀请码拒绝使旧 open 探测失效、open 策�
     api: {
       probeServerHealth: async () => ({ registration_mode: "invite" }),
       registerAccount: () => lateRegistration.promise,
-      loginAccount: async () => {},
+      loginAccount: async () => createAuthResponse(),
     },
   });
   late.elements.inviteInput.value = "bad";
@@ -814,7 +824,7 @@ test("AccountAuthController HTTP 429 倒计时逐秒刷新、到期解禁且换�
     timers: clock.timers,
     api: {
       probeServerHealth: async () => ({ registration_mode: "unknown" }),
-      registerAccount: async () => {},
+      registerAccount: async () => createAuthResponse(),
       loginAccount: async () => {
         throw {
           status: 429,
@@ -865,7 +875,7 @@ test("AccountAuthController 冷却 Map 在模式切换及 URL 编辑后自动恢
     timers: clock.timers,
     api: {
       probeServerHealth: async () => ({ registration_mode: "unknown" }),
-      registerAccount: async () => {},
+      registerAccount: async () => createAuthResponse(),
       loginAccount: async () => {
         throw {
           status: 429,
