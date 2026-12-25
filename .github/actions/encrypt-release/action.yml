@@ -1,0 +1,41 @@
+# @author kongweiguang
+name: Encrypt release archives
+description: >
+  用 7-Zip AES-256 加密目录内所有发布归档（同时加密文件名），并删除明文原文件，
+  使上传的构建产物在发布记录页上也处于密码保护状态。desktop / mobile 发布工作流共用。
+
+inputs:
+  directory:
+    description: 含待加密发布归档的目录（相对仓库根，如 dist）
+    required: true
+  password:
+    description: 归档加密密码（通常传入 secrets.NNDESK_ARCHIVE_PASSWORD）
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Encrypt release archives with 7z AES-256
+      shell: bash
+      env:
+        ARCHIVE_PASSWORD: ${{ inputs.password }}
+        ARCHIVE_DIR: ${{ inputs.directory }}
+      run: |
+        set -euo pipefail
+        umask 077
+        # 归一化密码：剔除 CR/LF（secret 若带尾随换行会导致交互解密对不上）。
+        PASSWORD="$(printf '%s' "$ARCHIVE_PASSWORD" | tr -d '\r\n')"
+        if [[ -z "$PASSWORD" ]]; then
+          echo "Secret NNDESK_ARCHIVE_PASSWORD is empty after normalization" >&2
+          exit 1
+        fi
+        cd "$ARCHIVE_DIR"
+        shopt -s nullglob
+        for f in *; do
+          [[ -f "$f" ]] || continue
+          [[ "$f" == *.7z ]] && continue
+          echo "==> 加密 $f"
+          7z a -t7z -mhe=on -mem=AES256 -p"$PASSWORD" "$f.7z" "$f" >/dev/null
+          rm -f "$f"
+        done
+        ls -la

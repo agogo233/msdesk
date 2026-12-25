@@ -320,11 +320,43 @@ jobs:
             -OutputDirectory 'dist'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Install 7-Zip for archive encryption
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v 7z >/dev/null 2>&1; then
+            7z i >/dev/null 2>&1
+            exit 0
+          fi
+          case "$RUNNER_OS" in
+            Linux)
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends p7zip-full
+              ;;
+            Windows)
+              choco install 7zip -y --no-progress
+              ;;
+            macOS)
+              brew install p7zip
+              ;;
+            *)
+              echo "Unsupported runner OS: $RUNNER_OS" >&2
+              exit 1
+              ;;
+          esac
+          7z i >/dev/null 2>&1
+
+      - name: Encrypt release archives with 7z AES-256
+        uses: ./.github/actions/encrypt-release
+        with:
+          directory: dist
+          password: ${{ secrets.NNDESK_ARCHIVE_PASSWORD }}
+
       - name: Upload platform installer artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
-          path: dist/*
+          path: dist/*.7z
           if-no-files-found: error
 
   publish:
@@ -363,48 +395,6 @@ jobs:
             --extra-notes "$EXTRA_NOTES" \
             --out release-notes.md
           cat release-notes.md
-
-      - name: Install 7-Zip for archive encryption
-        run: |
-          set -euo pipefail
-          if ! command -v 7z >/dev/null 2>&1; then
-            sudo apt-get install -y --no-install-recommends p7zip-full
-          fi
-          7z i >/dev/null 2>&1
-
-      - name: Verify archive encryption secret is configured
-        shell: bash
-        env:
-          ARCHIVE_PASSWORD: ${{ secrets.NNDESK_ARCHIVE_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$ARCHIVE_PASSWORD" ]]; then
-            echo "Secret NNDESK_ARCHIVE_PASSWORD is missing or empty" >&2
-            exit 1
-          fi
-
-      - name: Encrypt release archives with 7z AES-256
-        shell: bash
-        env:
-          ARCHIVE_PASSWORD: ${{ secrets.NNDESK_ARCHIVE_PASSWORD }}
-        run: |
-          set -euo pipefail
-          umask 077
-          # 归一化密码：剔除 CR/LF（secret 若带尾随换行会导致交互解密对不上）。
-          PASSWORD="$(printf '%s' "$ARCHIVE_PASSWORD" | tr -d '\r\n')"
-          if [[ -z "$PASSWORD" ]]; then
-            echo "Secret NNDESK_ARCHIVE_PASSWORD is empty after normalization" >&2
-            exit 1
-          fi
-          cd release-assets
-          shopt -s nullglob
-          for f in *; do
-            [[ -f "$f" ]] || continue
-            echo "==> 加密 $f"
-            7z a -t7z -mhe=on -mem=AES256 -p"$PASSWORD" "$f.7z" "$f" >/dev/null
-            rm -f "$f"
-          done
-          ls -la
 
       - name: Append archive decryption guidance to release notes
         shell: bash
