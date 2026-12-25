@@ -116,6 +116,7 @@ class ConsoleParityTest {
             os = MobileDeviceOs.WINDOWS,
             status = MobileDeviceStatus.ONLINE,
             discoverySource = MobileDiscoverySource.SAVED,
+            accountOwned = true,
             favorite = true,
             lanAddresses = listOf(" 192.168.31.18:11204 ", "", "100.64.0.9:11204", "203.0.113.5:11204"),
             relayUrl = " https://relay.company.internal/ ",
@@ -134,6 +135,11 @@ class ConsoleParityTest {
         assertEquals("https://relay.company.internal/", card.relayUrl)
         assertTrue(card.sameAccountTrusted)
         assertEquals(DiscoverySourceUi.ACCOUNT_SYNC, card.discoverySource)
+        assertEquals(
+            "sameAccountTrusted must not be used as a substitute for explicit account ownership",
+            DiscoverySourceUi.SAVED,
+            coreItem.copy(accountOwned = false).toUiCard(activeEndpointId = null).discoverySource,
+        )
 
         val connectReq = buildMobileConnectRequest(
             params = ConnectSessionParams(
@@ -252,7 +258,8 @@ class ConsoleParityTest {
             discoverySource = DiscoverySourceUi.LAN_MDNS,
         )
         val trustedByFlag = untrustedLan.copy(sameAccountTrusted = true)
-        val trustedBySource = untrustedSaved.copy(discoverySource = DiscoverySourceUi.ACCOUNT_SYNC)
+        // P0 安全修复：仅凭账号同步来源不能获得免密直连信任，必须由内核显式下发 sameAccountTrusted。
+        val accountSyncedButUntrusted = untrustedSaved.copy(discoverySource = DiscoverySourceUi.ACCOUNT_SYNC)
 
         assertTrue(untrustedSaved.ownsSession(untrustedSaved.endpointId.uppercase()))
         assertFalse(untrustedSaved.copy(activeSessionOpen = true).ownsSession(null))
@@ -263,9 +270,10 @@ class ConsoleParityTest {
         assertTrue(requiresCredentialForQuickLaunch(untrustedSaved, cachedCredential = "   ", hasActiveSession = false))
         assertTrue(requiresCredentialForQuickLaunch(untrustedLan, cachedCredential = "", hasActiveSession = false))
 
-        // 同账号已信任（显式标记或 ACCOUNT_SYNC 来源）-> 保持直启
+        // 仅显式 sameAccountTrusted 标记保持直启；旧服仅 ACCOUNT_SYNC 来源仍必须弹凭据抽屉
         assertFalse(requiresCredentialForQuickLaunch(trustedByFlag, cachedCredential = null, hasActiveSession = false))
-        assertFalse(requiresCredentialForQuickLaunch(trustedBySource, cachedCredential = null, hasActiveSession = false))
+        assertFalse(accountSyncedButUntrusted.isSameAccountTrusted)
+        assertTrue(requiresCredentialForQuickLaunch(accountSyncedButUntrusted, cachedCredential = null, hasActiveSession = false))
 
         // 已缓存非空凭据 -> 保持直启
         assertFalse(requiresCredentialForQuickLaunch(untrustedSaved, cachedCredential = "847291", hasActiveSession = false))

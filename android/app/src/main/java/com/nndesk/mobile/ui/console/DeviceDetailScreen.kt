@@ -18,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -25,6 +26,8 @@ import androidx.compose.ui.unit.dp
 import com.nndesk.mobile.bridge.ConsoleBridge
 import com.nndesk.mobile.bridge.DeviceAppsSectionUi
 import com.nndesk.mobile.bridge.DeviceCardUi
+import com.nndesk.mobile.bridge.DeviceMutationResultUi
+import com.nndesk.mobile.bridge.DiscoverySourceUi
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -36,6 +39,17 @@ import com.nndesk.mobile.bridge.requiresCredentialForQuickLaunch
 import com.nndesk.mobile.theme.NnDeskTheme
 import com.nndesk.mobile.ui.components.ConfirmActionDialog
 import com.nndesk.mobile.ui.components.SingleInputDialog
+import kotlinx.coroutines.launch
+
+/**
+ * 删除受控主机的诚实确认文案：服务端会持久解除主机绑定，不会在下次同步时自动重新出现。
+ */
+internal const val DELETE_DEVICE_TOMBSTONE_MESSAGE =
+    "删除后将从当前账号的所有设备列表移除，如需恢复请在目标电脑上重新绑定。"
+
+/** 本地保存设备只删除本机记录，不得暗示已经解绑服务端或目标电脑。 */
+internal const val DELETE_LOCAL_DEVICE_MESSAGE =
+    "仅从本机保存的设备列表移除，不会解绑服务端账号或目标电脑；之后仍可通过局域网发现或重新添加。"
 
 /**
  * 指挥卡和管理菜单共享本机会话归属，所有远端动作经过同一授权入口。
@@ -59,6 +73,7 @@ internal fun DeviceDetailScreen(
     onCacheCredential: (String) -> Unit = {},
 ) {
     val colors = NnDeskTheme.colors
+    val scope = rememberCoroutineScope()
     val activeSessionForThisPeer = device.ownsSession(activeSessionEndpointId)
     val reachable = device.reachable(activeSessionForThisPeer)
     val controller = if (activeSessionForThisPeer) bridge.activeSessionController() else null
@@ -80,8 +95,14 @@ internal fun DeviceDetailScreen(
 
     var showMoreDrawer by remember(device.deviceId) { mutableStateOf(false) }
     var showRenameDialog by remember(device.deviceId) { mutableStateOf(false) }
+    var renameSubmitting by remember(device.deviceId) { mutableStateOf(false) }
+    var renameError by remember(device.deviceId) { mutableStateOf<String?>(null) }
     var showDeleteConfirm by remember(device.deviceId, activeSessionForThisPeer) { mutableStateOf(false) }
+    var deleteSubmitting by remember(device.deviceId) { mutableStateOf(false) }
+    var deleteError by remember(device.deviceId) { mutableStateOf<String?>(null) }
     var showWolDialog by remember(device.deviceId) { mutableStateOf(false) }
+    var wolSubmitting by remember(device.deviceId) { mutableStateOf(false) }
+    var wolError by remember(device.deviceId) { mutableStateOf<String?>(null) }
     var pendingPowerConfirm by remember(device.deviceId, reachable) { mutableStateOf<RemotePowerCommand?>(null) }
     var pendingCredentialAction by remember(device.deviceId, device.endpointId, reachable) {
         mutableStateOf<PendingDeviceCredentialAction?>(null)
@@ -132,10 +153,21 @@ internal fun DeviceDetailScreen(
                     runWithCredential(PendingDeviceCredentialAction.RefreshApps)
                 }
             },
-            onRename = { showRenameDialog = true },
-            onToggleFavorite = { bridge.setDeviceFavorite(device.deviceId, !device.favorite) },
-            onConfigureWol = { showWolDialog = true },
-            onDelete = { showDeleteConfirm = true },
+            onRename = {
+                renameError = null
+                showRenameDialog = true
+            },
+            onToggleFavorite = {
+                scope.launch { bridge.setDeviceFavorite(device.deviceId, !device.favorite) }
+            },
+            onConfigureWol = {
+                wolError = null
+                showWolDialog = true
+            },
+            onDelete = {
+                deleteError = null
+                showDeleteConfirm = true
+            },
         )
 
         androidx.compose.material3.HorizontalDivider(color = colors.border, thickness = 1.dp)
@@ -179,7 +211,7 @@ internal fun DeviceDetailScreen(
                         when {
                             activeSessionForThisPeer -> onReturnActiveSession()
                             reachable -> runWithCredential(PendingDeviceCredentialAction.EnterDesktop(null, null))
-                            device.canWakeOnLan -> bridge.wakeDevice(device.deviceId)
+                            device.canWakeOnLan -> scope.launch { bridge.wakeDevice(device.deviceId) }
                         }
                     },
                     onSecondary = {
@@ -238,7 +270,7 @@ internal fun DeviceDetailScreen(
             },
             onWakeOnLan = {
                 showMoreDrawer = false
-                bridge.wakeDevice(device.deviceId)
+                scope.launch { bridge.wakeDevice(device.deviceId) }
             },
             onConfigureWol = {
                 showMoreDrawer = false
@@ -264,36 +296,100 @@ internal fun DeviceDetailScreen(
             title = "重命名电脑",
             initialValue = device.name,
             placeholder = "输入便于识别的备注名",
+            confirmEnabled = !renameSubmitting,
+            errorMessage = renameError,
             onConfirm = { newName ->
-                bridge.renameDevice(device.deviceId, newName)
-                showRenameDialog = false
+                if (!renameSubmitting) {
+                    renameSubmitting = true
+                    renameError = null
+                    scope.launch {
+                        when (val result = bridge.renameDevice(device.deviceId, newName)) {
+                            DeviceMutationResultUi.Success -> {
+                                showRenameDialog = false
+                                renameError = null
+                            }
+                            is DeviceMutationResultUi.Failure -> renameError = result.message
+                        }
+                        renameSubmitting = false
+                    }
+                }
             },
-            onDismiss = { showRenameDialog = false },
+            onDismiss = {
+                if (!renameSubmitting) {
+                    showRenameDialog = false
+                    renameError = null
+                }
+            },
         )
     }
 
     if (showDeleteConfirm && !activeSessionForThisPeer) {
         ConfirmActionDialog(
             title = "删除设备",
-            message = "确定将「${device.name}」从设备列表中移除吗？移除后仍可通过账号同步或协助口令重新添加。",
-            confirmLabel = "删除",
-            onConfirm = {
-                showDeleteConfirm = false
-                bridge.deleteDevice(device.deviceId)
-                onBack()
+            message = if (device.discoverySource == DiscoverySourceUi.ACCOUNT_SYNC) {
+                DELETE_DEVICE_TOMBSTONE_MESSAGE
+            } else {
+                DELETE_LOCAL_DEVICE_MESSAGE
             },
-            onDismiss = { showDeleteConfirm = false },
+            confirmLabel = if (deleteSubmitting) "删除中…" else "删除",
+            confirmEnabled = !deleteSubmitting,
+            errorMessage = deleteError,
+            onConfirm = {
+                if (!deleteSubmitting) {
+                    deleteSubmitting = true
+                    deleteError = null
+                    scope.launch {
+                        when (val result = bridge.deleteDevice(device.deviceId)) {
+                            DeviceMutationResultUi.Success -> {
+                                deleteSubmitting = false
+                                showDeleteConfirm = false
+                                onBack()
+                            }
+                            is DeviceMutationResultUi.Failure -> {
+                                deleteError = result.message
+                                deleteSubmitting = false
+                            }
+                        }
+                    }
+                }
+            },
+            onDismiss = {
+                if (!deleteSubmitting) {
+                    showDeleteConfirm = false
+                    deleteError = null
+                }
+            },
         )
     }
 
     if (showWolDialog) {
         WolConfigurationDialog(
             device = device,
-            onSave = { mac, broadcast ->
-                bridge.configureDeviceWol(device.deviceId, mac, broadcast, device.wolPort)
-                showWolDialog = false
+            submitting = wolSubmitting,
+            errorMessage = wolError,
+            onDraftEdited = { wolError = null },
+            onSave = { mac, broadcast, port ->
+                if (!wolSubmitting) {
+                    wolSubmitting = true
+                    wolError = null
+                    scope.launch {
+                        when (val result = bridge.configureDeviceWol(device.deviceId, mac, broadcast, port)) {
+                            DeviceMutationResultUi.Success -> {
+                                showWolDialog = false
+                                wolError = null
+                            }
+                            is DeviceMutationResultUi.Failure -> wolError = result.message
+                        }
+                        wolSubmitting = false
+                    }
+                }
             },
-            onDismiss = { showWolDialog = false },
+            onDismiss = {
+                if (!wolSubmitting) {
+                    showWolDialog = false
+                    wolError = null
+                }
+            },
         )
     }
 

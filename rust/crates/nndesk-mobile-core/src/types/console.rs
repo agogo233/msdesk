@@ -7,8 +7,9 @@ use nndesk_application::ports::{
     transport::RelayPolicy,
 };
 use nndesk_domain::{
-    AccessMode, ChromaSubsampling, ColorDepth, CursorMode, Device, DeviceDiscoverySource, DeviceOs,
-    DeviceStatus, QualityPreset, StreamProfile, VideoCodecKind,
+    AccessMode, ChromaSubsampling, ColorDepth, CursorMode, Device, DeviceDiscoverySource,
+    DeviceInfoItem, DeviceInfoKind, DeviceOs, DeviceStatus, QualityPreset, StreamProfile,
+    VideoCodecKind,
 };
 
 /// 移动端硬件安全密钥库主密钥封装桥接接口（由 Android Keystore 或 iOS Keychain 实现并注入 Rust `EncryptedSecretVault`）。
@@ -151,6 +152,8 @@ pub struct MobileDeviceItem {
     pub os: MobileDeviceOs,
     pub status: MobileDeviceStatus,
     pub discovery_source: MobileDiscoverySource,
+    /// 显式账号关联归属；与免密信任标记独立，旧版只读账号主机也能准确识别。
+    pub account_owned: bool,
     pub favorite: bool,
     pub lan_addresses: Vec<String>,
     pub relay_url: Option<String>,
@@ -168,6 +171,7 @@ impl MobileDeviceItem {
         device: &Device,
         relay_url: Option<String>,
         same_account_trusted: bool,
+        account_owned: bool,
     ) -> Self {
         let (has_wol, wol_mac, wol_broadcast, wol_port) = match &device.wol {
             Some(cfg) => (
@@ -186,6 +190,7 @@ impl MobileDeviceItem {
             os: MobileDeviceOs::from(device.os),
             status: MobileDeviceStatus::from(device.status),
             discovery_source: MobileDiscoverySource::from(device.discovery_source),
+            account_owned,
             favorite: device.favorite,
             lan_addresses: device.lan_addresses.clone(),
             relay_url,
@@ -195,6 +200,70 @@ impl MobileDeviceItem {
             wol_port,
             same_account_trusted,
             last_seen_unix_secs: device.last_seen_at.map(|ts| ts.timestamp()),
+        }
+    }
+}
+
+/// 异步设备目录单次往返快照：同时返回可交互设备列表与“更多”只读投影，
+/// 供 Android / iOS 在主线程外通过 `load_device_snapshot_async` 无阻塞加载。
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct MobileDeviceSnapshotDto {
+    pub devices: Vec<MobileDeviceItem>,
+    pub more_devices: Vec<MobileDeviceInfoItem>,
+}
+
+/// “更多”页只读设备类别，刻意不携带设备主键、连接或修改能力。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+pub enum MobileDeviceInfoKind {
+    LocalHost,
+    LocalController,
+    MobileController,
+    DesktopController,
+    BrowserController,
+    UnknownController,
+}
+
+impl From<DeviceInfoKind> for MobileDeviceInfoKind {
+    /// 将领域只读类别无障碍映射为跨语言展示枚举。
+    fn from(value: DeviceInfoKind) -> Self {
+        match value {
+            DeviceInfoKind::LocalHost => Self::LocalHost,
+            DeviceInfoKind::LocalController => Self::LocalController,
+            DeviceInfoKind::MobileController => Self::MobileController,
+            DeviceInfoKind::DesktopController => Self::DesktopController,
+            DeviceInfoKind::BrowserController => Self::BrowserController,
+            DeviceInfoKind::UnknownController => Self::UnknownController,
+        }
+    }
+}
+
+/// “更多”页只读设备条目；不含 `device_id`，也不提供连接或修改入口。
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct MobileDeviceInfoItem {
+    pub endpoint_id: String,
+    pub name: String,
+    pub kind: MobileDeviceInfoKind,
+    pub platform: String,
+    pub online: Option<bool>,
+    pub last_seen_unix_secs: Option<i64>,
+    pub relay_url: Option<String>,
+    pub direct_addrs: Vec<String>,
+    pub is_local: bool,
+}
+
+impl From<DeviceInfoItem> for MobileDeviceInfoItem {
+    /// 将应用层只读投影转换为 UniFFI 记录，时间转换为秒级时间戳。
+    fn from(value: DeviceInfoItem) -> Self {
+        Self {
+            endpoint_id: value.endpoint_id.as_str().to_owned(),
+            name: value.name,
+            kind: MobileDeviceInfoKind::from(value.kind),
+            platform: value.platform,
+            online: value.online,
+            last_seen_unix_secs: value.last_seen_at.map(|at| at.timestamp()),
+            relay_url: value.relay_url,
+            direct_addrs: value.direct_addrs,
+            is_local: value.is_local,
         }
     }
 }
@@ -247,6 +316,19 @@ pub struct MobileAccountSnapshot {
     pub last_synced_unix_secs: Option<i64>,
     pub advertised_relay_url: Option<String>,
     pub relay_quic_port: Option<i32>,
+}
+
+/// 登出三段结果：本地清理、远端免密解绑与令牌注销分别返回，失败不得被丢弃或假报成功。
+#[derive(Clone, Debug, Default, Eq, PartialEq, uniffi::Record)]
+pub struct MobileLogoutResult {
+    pub local_cleared: bool,
+    pub local_error: Option<String>,
+    pub remote_unbind_attempted: bool,
+    pub remote_unbind_succeeded: bool,
+    pub remote_unbind_error: Option<String>,
+    pub token_logout_attempted: bool,
+    pub token_logout_succeeded: bool,
+    pub token_logout_error: Option<String>,
 }
 
 /// 移动端外观主题偏好。

@@ -68,6 +68,31 @@ enum LiveRustTypeMappers {
         }
     }
 
+    static func toDeviceInfoKind(_ kind: MobileDeviceInfoKind) -> DeviceInfoKindUI {
+        switch kind {
+        case .localHost: .localHost
+        case .localController: .localController
+        case .mobileController: .mobileController
+        case .desktopController: .desktopController
+        case .browserController: .browserController
+        case .unknownController: .unknownController
+        }
+    }
+
+    static func toDeviceInfoItem(_ item: MobileDeviceInfoItem) -> DeviceInfoItemUI {
+        DeviceInfoItemUI(
+            endpointId: item.endpointId,
+            name: item.name,
+            kind: toDeviceInfoKind(item.kind),
+            platform: item.platform,
+            online: item.online,
+            lastSeenUnixSecs: item.lastSeenUnixSecs,
+            relayUrl: item.relayUrl,
+            directAddrs: item.directAddrs,
+            isLocal: item.isLocal
+        )
+    }
+
     static func toDiscoveryOrigin(_ src: MobileDiscoverySource) -> DeviceDiscoveryOrigin {
         switch src {
         case .saved: .saved
@@ -84,7 +109,7 @@ enum LiveRustTypeMappers {
             shortEndpointId: item.shortEndpointId,
             os: toDeviceOs(item.os),
             status: toDeviceStatus(item.status),
-            discoverySource: toDiscoveryOrigin(item.discoverySource),
+            discoverySource: item.accountOwned ? .accountSync : toDiscoveryOrigin(item.discoverySource),
             favorite: item.favorite,
             lanAddresses: item.lanAddresses,
             relayUrl: item.relayUrl,
@@ -95,6 +120,21 @@ enum LiveRustTypeMappers {
             sameAccountTrusted: item.sameAccountTrusted,
             lastSeenUnixSecs: item.lastSeenUnixSecs
         )
+    }
+
+    /// 将 UniFFI 设备快照 DTO 无损转换为应用层模型，保证设备与「更多」投影来自同一时刻。
+    static func toDeviceSnapshot(_ dto: MobileDeviceSnapshotDto) -> DeviceSnapshot {
+        DeviceSnapshot(
+            devices: dto.devices.map(toDeviceItem),
+            moreDevices: dto.moreDevices.map(toDeviceInfoItem)
+        )
+    }
+
+    /// 从「更多」只读投影提取本机权威名称，供偏好快照与页面显示保持一致。
+    static func authoritativeLocalDeviceName(from moreDevices: [DeviceInfoItemUI]) -> String? {
+        guard let local = moreDevices.first(where: \.isLocal) else { return nil }
+        let trimmed = local.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     static func toParsedAssist(_ p: MobileParsedAssistInput) -> ParsedAssistTicket {
@@ -144,6 +184,20 @@ enum LiveRustTypeMappers {
             lastSyncedUnixSecs: a.lastSyncedUnixSecs,
             advertisedRelayUrl: a.advertisedRelayUrl,
             relayQuicPort: a.relayQuicPort.map(Int.init)
+        )
+    }
+
+    /// 保留本地、解绑与令牌三段状态，避免映射层重新推断远端是否成功。
+    static func toAccountLogoutResult(_ result: MobileLogoutResult) -> AccountLogoutResult {
+        AccountLogoutResult(
+            localCleared: result.localCleared,
+            localError: result.localError,
+            remoteUnbindAttempted: result.remoteUnbindAttempted,
+            remoteUnbindSucceeded: result.remoteUnbindSucceeded,
+            remoteUnbindError: result.remoteUnbindError,
+            tokenLogoutAttempted: result.tokenLogoutAttempted,
+            tokenLogoutSucceeded: result.tokenLogoutSucceeded,
+            tokenLogoutError: result.tokenLogoutError
         )
     }
 

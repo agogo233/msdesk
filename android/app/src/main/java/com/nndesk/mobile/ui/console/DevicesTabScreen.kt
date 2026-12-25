@@ -27,7 +27,12 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,6 +41,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nndesk.mobile.bridge.ConsoleUiState
 import com.nndesk.mobile.bridge.DeviceCardUi
+import com.nndesk.mobile.bridge.DeviceInfoItemUi
 import com.nndesk.mobile.bridge.DeviceReachability
 import com.nndesk.mobile.bridge.DiscoverySourceUi
 import com.nndesk.mobile.bridge.formatDeviceAddressLabel
@@ -59,6 +65,7 @@ fun DevicesTabScreen(
     onSwitchToAssist: () -> Unit,
     onSelectDevice: (DeviceCardUi) -> Unit,
     onConnectLanPeer: (DeviceCardUi) -> Unit,
+    onCopyEndpointId: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val savedEndpointSet = remember(state.devices) {
@@ -67,45 +74,71 @@ fun DevicesTabScreen(
     val unsavedLanPeers = remember(state.lanPeers, savedEndpointSet) {
         state.lanPeers.filterNot { it.endpointId.lowercase() in savedEndpointSet }
     }
+    // 只保存端点标识，显示条目始终从最新 moreDevices 响应式派生，避免同步/改名后抽屉展示旧快照。
+    var selectedMoreEndpointId by rememberSaveable { mutableStateOf<String?>(null) }
+    val selectedMoreDevice = resolveSelectedMoreDevice(selectedMoreEndpointId, state.moreDevices)
+    LaunchedEffect(selectedMoreEndpointId, state.moreDevices) {
+        val reconciled = reconcileSelectedMoreEndpointId(selectedMoreEndpointId, state.moreDevices)
+        if (reconciled != selectedMoreEndpointId) {
+            selectedMoreEndpointId = reconciled
+        }
+    }
 
     if (state.devices.isEmpty()) {
         EmptyDevicesBalancedView(
             lanPeers = state.lanPeers,
             lanDiscoveryEnabled = state.preferences.enableLanDiscovery,
             lanDiscoveryActive = state.lanDiscoveryActive,
+            moreDevices = state.moreDevices,
             onLoginServer = onSwitchToAccount,
             onEnterAssistCode = onSwitchToAssist,
             onConnectLanPeer = onConnectLanPeer,
+            onSelectMoreDevice = { selectedMoreEndpointId = it.endpointId },
             modifier = modifier.fillMaxSize(),
         )
-        return
-    }
+    } else {
+        LazyColumn(
+            modifier = modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            items(items = state.devices, key = { it.deviceId }) { device ->
+                DeviceSummaryCard(
+                    device = device,
+                    active = device.ownsSession(state.activeSessionEndpointId),
+                    onClick = { onSelectDevice(device) },
+                )
+            }
 
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        items(items = state.devices, key = { it.deviceId }) { device ->
-            DeviceSummaryCard(
-                device = device,
-                active = device.ownsSession(state.activeSessionEndpointId),
-                onClick = { onSelectDevice(device) },
-            )
-        }
+            if (unsavedLanPeers.isNotEmpty()) {
+                item(key = "lan-discovered-section") {
+                    LanQuickDiscoveryCard(
+                        lanPeers = unsavedLanPeers,
+                        lanDiscoveryEnabled = state.preferences.enableLanDiscovery,
+                        lanDiscoveryActive = state.lanDiscoveryActive,
+                        onConnectLanPeer = onConnectLanPeer,
+                        onOpenAssistTab = onSwitchToAssist,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            }
 
-        if (unsavedLanPeers.isNotEmpty()) {
-            item(key = "lan-discovered-section") {
-                LanQuickDiscoveryCard(
-                    lanPeers = unsavedLanPeers,
-                    lanDiscoveryEnabled = state.preferences.enableLanDiscovery,
-                    lanDiscoveryActive = state.lanDiscoveryActive,
-                    onConnectLanPeer = onConnectLanPeer,
-                    onOpenAssistTab = onSwitchToAssist,
+            item(key = "more-devices-section") {
+                MoreDevicesSection(
+                    items = state.moreDevices,
+                    onSelect = { selectedMoreEndpointId = it.endpointId },
                     modifier = Modifier.padding(top = 4.dp),
                 )
             }
         }
+    }
+
+    selectedMoreDevice?.let { info ->
+        DeviceInfoSheet(
+            item = info,
+            onDismiss = { selectedMoreEndpointId = null },
+            onCopyEndpointId = onCopyEndpointId,
+        )
     }
 }
 
@@ -213,9 +246,11 @@ private fun EmptyDevicesBalancedView(
     lanPeers: List<DeviceCardUi>,
     lanDiscoveryEnabled: Boolean,
     lanDiscoveryActive: Boolean,
+    moreDevices: List<DeviceInfoItemUi>,
     onLoginServer: () -> Unit,
     onEnterAssistCode: () -> Unit,
     onConnectLanPeer: (DeviceCardUi) -> Unit,
+    onSelectMoreDevice: (DeviceInfoItemUi) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = NnDeskTheme.colors
@@ -295,6 +330,14 @@ private fun EmptyDevicesBalancedView(
                 lanDiscoveryActive = lanDiscoveryActive,
                 onConnectLanPeer = onConnectLanPeer,
                 onOpenAssistTab = onEnterAssistCode,
+            )
+        }
+
+        // 即使 0 台远端受控电脑，也保留本机手机与主控端的只读「更多」入口。
+        item(key = "empty-more-devices-section") {
+            MoreDevicesSection(
+                items = moreDevices,
+                onSelect = onSelectMoreDevice,
             )
         }
     }

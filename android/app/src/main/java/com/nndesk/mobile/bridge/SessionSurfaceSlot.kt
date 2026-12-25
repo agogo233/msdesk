@@ -5,6 +5,17 @@ import android.view.Surface
 import com.nndesk.mobile.core.MobileRemoteSessionInterface
 
 /**
+ * 原子摘除会话时一并带出的 Surface 绑定快照与会话代次，
+ * 供锁外同步执行 JNI Surface 解绑并按 `(handle, sessionGeneration)` 精准回收音频泵。
+ */
+internal data class DetachedSession(
+    val session: MobileRemoteSessionInterface,
+    val sessionGeneration: Long,
+    val attachedHandle: Long,
+    val attachedGeneration: Long,
+)
+
+/**
  * 远程桌面 `Surface` 预挂载与活跃会话句柄同步锁槽位（从 [RustSessionControllerAdapter] 拆出以保持单文件精简）。
  *
  * 设计原因：支持 `SurfaceView` 在 QUIC 握手完成前先到达时缓存 `Surface`，握手完成后 0ms 自动挂载硬解；
@@ -17,6 +28,7 @@ internal class SessionSurfaceSlot(
     private val commitSurfacePresentationFn: (Long, Long, Long) -> Boolean,
 ) {
     private val lock = Any()
+    private var closed: Boolean = false
     private var pendingSurface: Surface? = null
     private var pendingWidth: Int = 0
     private var pendingHeight: Int = 0
@@ -25,26 +37,83 @@ internal class SessionSurfaceSlot(
     private var attachedWidth: Int = 0
     private var attachedHeight: Int = 0
     private var attachedGeneration: Long = 0L
+    private var sessionGeneration: Long = 0L
 
     @Volatile
     var session: MobileRemoteSessionInterface? = null
         private set
 
-    /** 安装新的活跃会话句柄。 */
-    fun setSession(next: MobileRemoteSessionInterface) {
-        synchronized(lock) { session = next }
+    /** 安装新的活跃会话句柄及其所属连接代次（纯内存操作，可在 `stateGate.lock` 内安全调用）；关闭后直接忽略。 */
+    fun setSession(next: MobileRemoteSessionInterface, generation: Long = 0L) {
+        synchronized(lock) {
+            if (closed) return@synchronized
+            session = next
+            sessionGeneration = generation
+        }
     }
 
     /** 原子摘下并清空当前会话句柄，保留已缓存 `Surface` 以便重连后自动复挂。 */
-    fun takeSession(): MobileRemoteSessionInterface? = synchronized(lock) {
-        val old = session
+    fun takeSession(): MobileRemoteSessionInterface? = takeSessionWithAttachment()?.session
+
+    /**
+     * 原子摘下当前会话及 Surface 绑定信息（纯内存操作，供锁外精准同步解绑与停音频）。
+     * `clearPending = true` 同时清空缓存 `Surface`，换代重连保持 `false` 以保留预挂载 `Surface`。
+     */
+    fun takeSessionWithAttachment(clearPending: Boolean = false): DetachedSession? = synchronized(lock) {
+        takeSessionWithAttachmentLocked(clearPending)
+    }
+
+    /**
+     * 永久关闭槽位并原子摘除当前会话与全部预挂载 `Surface` 引用（纯内存操作，可在 `stateGate.lock` 内调用）。
+     * 关闭后 [attach]、[setSession] 与 [bindPendingIfPresent] 一律拒绝，防止并发回调重新缓存 `Surface` 导致泄漏。
+     */
+    fun closeAndTakeSession(): DetachedSession? = synchronized(lock) {
+        closed = true
+        takeSessionWithAttachmentLocked(clearPending = true)
+    }
+
+    private fun takeSessionWithAttachmentLocked(clearPending: Boolean): DetachedSession? {
+        if (clearPending) {
+            pendingSurface = null
+            pendingWidth = 0
+            pendingHeight = 0
+        }
+        val old = session ?: return null
+        val detached = DetachedSession(
+            session = old,
+            sessionGeneration = sessionGeneration,
+            attachedHandle = attachedHandle,
+            attachedGeneration = attachedGeneration,
+        )
+        clearSessionFieldsLocked()
+        return detached
+    }
+
+    /** 仅当槽位仍持有 [expected] 时原子摘除，防止过期代次误摘或重复回收已接管的新句柄。 */
+    fun takeSessionIfSame(expected: MobileRemoteSessionInterface): Boolean =
+        takeSessionIfSameWithAttachment(expected) != null
+
+    /** 仅当槽位仍持有 [expected] 时原子摘除并返回其代次与 Surface 绑定快照。 */
+    fun takeSessionIfSameWithAttachment(expected: MobileRemoteSessionInterface): DetachedSession? = synchronized(lock) {
+        if (session !== expected) return@synchronized null
+        val detached = DetachedSession(
+            session = expected,
+            sessionGeneration = sessionGeneration,
+            attachedHandle = attachedHandle,
+            attachedGeneration = attachedGeneration,
+        )
+        clearSessionFieldsLocked()
+        detached
+    }
+
+    private fun clearSessionFieldsLocked() {
         session = null
+        sessionGeneration = 0L
         attachedHandle = 0L
         attachedSurface = null
         attachedWidth = 0
         attachedHeight = 0
         attachedGeneration = 0L
-        old
     }
 
     /**
@@ -55,6 +124,7 @@ internal class SessionSurfaceSlot(
     fun attach(surface: Surface, width: Int, height: Int): Boolean {
         if (!surface.isValid) return false
         return synchronized(lock) {
+            if (closed || !surface.isValid) return@synchronized false
             pendingSurface = surface
             pendingWidth = width
             pendingHeight = height
@@ -78,10 +148,21 @@ internal class SessionSurfaceSlot(
         }
     }
 
-    /** 握手完成后若已有缓存 `Surface` 立即串行挂载硬解，成功返回 `true`。 */
-    fun bindPendingIfPresent(handle: Long): Boolean {
+    /**
+     * 握手完成后若槽位未关闭且仍归属 `(expectedSession, expectedGeneration)`，将缓存 `Surface` 串行挂载硬解。
+     *
+     * 设计原因：防止迟到的旧代次握手在调用 JNI `attach` 前后覆盖新代次已建立的 `attachedHandle` / `attachedGeneration`。
+     */
+    fun bindPendingIfPresent(
+        expectedSession: MobileRemoteSessionInterface,
+        expectedGeneration: Long,
+        handle: Long,
+    ): Boolean {
         if (handle == 0L) return false
         return synchronized(lock) {
+            if (closed || session !== expectedSession || sessionGeneration != expectedGeneration) {
+                return@synchronized false
+            }
             val surf = pendingSurface
             if (surf == null || !surf.isValid) return@synchronized false
             if (attachedHandle == handle &&
@@ -132,13 +213,9 @@ internal class SessionSurfaceSlot(
             attachedWidth = 0
             attachedHeight = 0
             attachedGeneration = 0L
-            val currentSession = session
-            val handle = oldHandle.takeIf { it != 0L }
-                ?: runCatching { currentSession?.nativeHandle() ?: 0L }.getOrDefault(0L)
-            if (handle != 0L && (destroyedSurface == null || oldGeneration > 0L)) {
-                // Rust `detach_surface_for_generation` 是唯一解绑入口；不要再调用无代次的
-                // UniFFI detachSurface，否则旧回调会在 JNI 校验后再次误拆新 Surface。
-                detachVideoSurfaceFn(handle, oldGeneration)
+            if (oldHandle != 0L && oldGeneration > 0L) {
+                // 仅在确有已挂载正代次 Surface 时解绑，避免传 0L 触发 Rust 无条件解绑（expected_generation = None）。
+                detachVideoSurfaceFn(oldHandle, oldGeneration)
             }
         }
     }
