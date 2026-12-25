@@ -8,7 +8,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::{error::ServerError, storage::map_sqlite_err};
 
 /// 当前服务端支持的最高 SQLite schema 版本号。
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 /// 原子执行数据库表结构迁移，并拒绝高于当前服务端版本的未来 schema 防止静默损坏。
 pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
@@ -108,6 +108,7 @@ pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
     }
 
     // v2 -> v3：为中继设备目录认证按 `endpoint_id` 单列建索引，避免准入查询全表扫描。
+    // 注：上游同版本号的 v3 曾用于 WoL/关联列与解绑墓碑表，本仓库将其收敛到 v5 幂等补齐（见下）。
     if current < 3 {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_devices_endpoint_id ON devices(endpoint_id);",
@@ -141,7 +142,59 @@ pub(super) fn run_migrations(conn: &mut Connection) -> Result<(), ServerError> {
         .map_err(map_sqlite_err)?;
     }
 
-    // 为定期会话回收补充幂等索引（不提升 schema 版本号以保持 v2 兼容）。
+    // v4 -> v5：双路历史 schema 收敛 —— msdesk 存量 v4 库缺上游的 WoL 端口/主机关联/来源列与解绑墓碑表，
+    // 上游存量 v3 库缺 endpoint 索引与家宽镜像表；本步按列存在性与 IF NOT EXISTS 幂等补齐两者，
+    // 对已齐全的库为无操作，保证任一路径升级后结构一致。
+    if current < 5 {
+        for (column, definition) in [
+            ("wol_port", "INTEGER"),
+            ("host_endpoint_id", "TEXT"),
+            ("client_kind", "TEXT"),
+        ] {
+            if !table_has_column(&tx, "devices", column)? {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE devices ADD COLUMN {column} {definition};"
+                ))
+                .map_err(map_sqlite_err)?;
+            }
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_devices_endpoint_id ON devices(endpoint_id);
+             CREATE TABLE IF NOT EXISTS unbound_hosts (
+                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 endpoint_id TEXT NOT NULL,
+                 unbound_at TEXT NOT NULL,
+                 PRIMARY KEY (user_id, endpoint_id)
+             );
+             CREATE TABLE IF NOT EXISTS relay_mirror_devices (
+                 endpoint_id TEXT PRIMARY KEY,
+                 disabled INTEGER NOT NULL DEFAULT 0,
+                 synced_at TEXT NOT NULL
+             );",
+        )
+        .map_err(map_sqlite_err)?;
+
+        let applied_at = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![5_i64, applied_at],
+        )
+        .map_err(map_sqlite_err)?;
+    }
+
+    // 幂等修复历史存量数据（不提升版本号，确保已处于最高版本的旧库再次打开时也能纠正）：
+    // 有 MAC 但缺少端口的旧记录补默认端口 9；无 MAC 的孤立广播地址与端口按 WoL 整体约束清理。
+    tx.execute_batch(
+        "UPDATE devices
+         SET wol_port = 9
+         WHERE wol_mac IS NOT NULL AND wol_port IS NULL;
+         UPDATE devices
+         SET wol_broadcast = NULL, wol_port = NULL
+         WHERE wol_mac IS NULL AND (wol_broadcast IS NOT NULL OR wol_port IS NOT NULL);",
+    )
+    .map_err(map_sqlite_err)?;
+
+    // 为定期会话回收补充幂等索引（不提升 schema 版本号以保持旧版兼容）。
     tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);")
         .map_err(map_sqlite_err)?;
 

@@ -3,13 +3,22 @@
 //! @author kongweiguang
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter,
+    types::Value,
+};
 
 use crate::{
-    domain::{DeviceOs, DeviceRecord, DeviceRole, resolve_device_role},
+    domain::{
+        ClientKind, DeviceOs, DeviceRecord, DeviceRole, normalize_wol_port, normalize_wol_state,
+        resolve_device_role,
+    },
     error::ServerError,
     storage::{SqliteStore, map_sqlite_err, parse_rfc3339},
 };
+
+/// 设备在账号内解绑后返回给心跳与注册调用方的稳定提示。
+const DEVICE_UNBOUND_MESSAGE: &str = "该主机已从当前账号解绑，请重新绑定后再上线";
 
 /// 账号名下按设备角色分类的统计视图。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -31,6 +40,10 @@ pub struct RegisterDeviceInput {
     pub favorite: Option<bool>,
     pub wol_mac: Option<String>,
     pub wol_broadcast: Option<String>,
+    pub wol_port: Option<u16>,
+    pub host_endpoint_id: Option<String>,
+    pub client_kind: Option<ClientKind>,
+    pub rebind: bool,
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
     pub now: DateTime<Utc>,
@@ -53,13 +66,15 @@ pub struct PatchDeviceInput {
     pub favorite: Option<bool>,
     pub wol_mac: Option<Option<String>>,
     pub wol_broadcast: Option<Option<String>>,
+    pub wol_port: Option<Option<u16>>,
 }
 
 impl SqliteStore {
-    /// 绑定或更新当前账号下的设备记录（Upsert），并同步刷新最后在线时间、角色与寻址地址。
+    /// 绑定或刷新当前账号设备，并在同一事务内执行解绑门禁与设备字段所有权规则。
     ///
-    /// 设计约束：在持久化入口再次执行 `resolve_device_role` 领域不变量核验，
-    /// 确保任何调用路径都无法将移动端 OS 伪造写入为 `role = 'host'`。
+    /// `role` 在持久化入口再次校验；任何历史 Host 解绑记录都必须由显式 `rebind` 清除，
+    /// 不允许通过切换为 Controller 或旧客户端心跳静默复活设备。
+    /// `favorite` 与 WoL 字段归用户所有，只在首次插入时初始化，重复注册不得覆盖 `PATCH` 的修改。
     pub async fn upsert_device(
         &self,
         input: RegisterDeviceInput,
@@ -71,33 +86,65 @@ impl SqliteStore {
         let os_str = input.os.as_str().to_owned();
         let role_str = checked_role.as_str().to_owned();
         let fav_int = input.favorite.map(i64::from);
+        let client_kind = input.client_kind.map(|kind| kind.as_str().to_owned());
+        let host_endpoint_id = if checked_role == DeviceRole::Controller {
+            input.host_endpoint_id.clone()
+        } else {
+            None
+        };
 
         self.with_conn(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
-            let effective_name = match query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?
-            {
-                Some(existing)
-                    if is_placeholder_device_name(&input.name)
-                        && !is_placeholder_device_name(&existing.name) =>
-                {
-                    existing.name
+            if has_unbound_host_tombstone(&tx, &input.user_id, &input.endpoint_id)? {
+                if !input.rebind {
+                    return Err(ServerError::DeviceUnbound(
+                        DEVICE_UNBOUND_MESSAGE.to_owned(),
+                    ));
                 }
-                _ => input.name.clone(),
+                tx.execute(
+                    "DELETE FROM unbound_hosts WHERE user_id = ?1 AND endpoint_id = ?2",
+                    params![input.user_id, input.endpoint_id],
+                )
+                .map_err(map_sqlite_err)?;
+            }
+
+            let existing = query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?;
+
+            let effective_name = match existing.as_ref() {
+                Some(existing)
+                    if is_placeholder_device_name(&existing.name)
+                        && !is_placeholder_device_name(&input.name) =>
+                {
+                    input.name.clone()
+                }
+                Some(existing) => existing.name.clone(),
+                None => input.name.clone(),
             };
+            // WoL 作为整体值对象初始化：缺少 MAC 时丢弃孤立的广播与端口，存在 MAC 时端口缺省为 9；
+            // 冲突更新分支不再触碰这些用户字段，防止旧客户端重复注册复活已清除配置。
+            let (wol_mac, wol_broadcast, wol_port) =
+                normalize_wol_state(input.wol_mac, input.wol_broadcast, input.wol_port)?;
+
             tx.execute(
                 "INSERT INTO devices (
                     user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
-                    relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, 0), ?7, ?8, ?9, ?10, ?11, ?11, ?11)
+                    wol_port, host_endpoint_id, client_kind, relay_url, direct_addrs_json,
+                    last_seen_at, created_at, updated_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, COALESCE(?6, 0), ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                    ?14, ?14, ?14
+                 )
                  ON CONFLICT(user_id, endpoint_id) DO UPDATE SET
                     name = excluded.name,
                     os = excluded.os,
                     role = excluded.role,
-                    favorite = COALESCE(?6, devices.favorite),
-                    wol_mac = COALESCE(excluded.wol_mac, devices.wol_mac),
-                    wol_broadcast = COALESCE(excluded.wol_broadcast, devices.wol_broadcast),
+                    host_endpoint_id = CASE
+                        WHEN excluded.role = 'host' THEN NULL
+                        ELSE COALESCE(excluded.host_endpoint_id, devices.host_endpoint_id)
+                    END,
+                    client_kind = COALESCE(excluded.client_kind, devices.client_kind),
                     relay_url = excluded.relay_url,
                     direct_addrs_json = excluded.direct_addrs_json,
                     last_seen_at = excluded.last_seen_at,
@@ -109,8 +156,11 @@ impl SqliteStore {
                     os_str,
                     role_str,
                     fav_int,
-                    input.wol_mac,
-                    input.wol_broadcast,
+                    wol_mac,
+                    wol_broadcast,
+                    wol_port.map(i64::from),
+                    host_endpoint_id,
+                    client_kind,
                     input.relay_url,
                     addrs_json,
                     now_str,
@@ -126,7 +176,7 @@ impl SqliteStore {
         .await
     }
 
-    /// 续期指定设备的在线心跳并按需刷新中继与直连地址；跨账号或未注册设备返回 `NotFound`。
+    /// 续期指定设备的在线心跳；已持久解绑的主机返回 409，其余未注册设备返回 404。
     pub async fn heartbeat_device(
         &self,
         input: HeartbeatDeviceInput,
@@ -143,6 +193,11 @@ impl SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
+            if has_unbound_host_tombstone(&tx, &input.user_id, &input.endpoint_id)? {
+                return Err(ServerError::DeviceUnbound(
+                    DEVICE_UNBOUND_MESSAGE.to_owned(),
+                ));
+            }
             let Some(mut device) = query_device_in_tx(&tx, &input.user_id, &input.endpoint_id)?
             else {
                 return Err(ServerError::NotFound(format!(
@@ -189,7 +244,8 @@ impl SqliteStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
-                            relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+                            wol_port, host_endpoint_id, client_kind, relay_url, direct_addrs_json,
+                            last_seen_at, created_at, updated_at
                      FROM devices
                      WHERE user_id = ?1
                      ORDER BY favorite DESC, last_seen_at DESC, LOWER(name) ASC, endpoint_id ASC",
@@ -207,7 +263,7 @@ impl SqliteStore {
         .await
     }
 
-    /// 局部更新当前账号下指定设备的名称、收藏态或 WoL 配置；跨账号严格返回 `NotFound`。
+    /// 局部更新当前账号下指定设备的显式字段；每次 PATCH 都将 WoL 三态补丁与当前行合并后整体写回。
     pub async fn patch_device(
         &self,
         user_id: String,
@@ -225,35 +281,61 @@ impl SqliteStore {
                     "未找到当前账号下的设备 {endpoint_id}"
                 )));
             };
+
+            let mut assignments = Vec::new();
+            let mut sql_values = Vec::<Value>::new();
             if let Some(name) = patch.name
                 && !(is_placeholder_device_name(&name) && !is_placeholder_device_name(&device.name))
             {
                 device.name = name;
+                assignments.push("name = ?");
+                sql_values.push(Value::Text(device.name.clone()));
             }
             if let Some(favorite) = patch.favorite {
                 device.favorite = favorite;
+                assignments.push("favorite = ?");
+                sql_values.push(Value::Integer(i64::from(favorite)));
             }
-            if let Some(wol_mac) = patch.wol_mac {
-                device.wol_mac = wol_mac;
+            let merged_mac = match patch.wol_mac {
+                Some(wol_mac) => wol_mac,
+                None => device.wol_mac.clone(),
+            };
+            let merged_broadcast = match patch.wol_broadcast {
+                Some(wol_broadcast) => wol_broadcast,
+                None => device.wol_broadcast.clone(),
+            };
+            let merged_port = match patch.wol_port {
+                Some(wol_port) => wol_port,
+                None => device.wol_port,
+            };
+            let (wol_mac, wol_broadcast, wol_port) =
+                normalize_wol_state(merged_mac, merged_broadcast, merged_port)?;
+
+            // 三字段必须一起写回：仅设置端口/广播或同时清除 MAC 并传入端口都不能留下孤儿状态。
+            assignments.push("wol_mac = ?");
+            sql_values.push(wol_mac.map(Value::Text).unwrap_or(Value::Null));
+            assignments.push("wol_broadcast = ?");
+            sql_values.push(wol_broadcast.map(Value::Text).unwrap_or(Value::Null));
+            assignments.push("wol_port = ?");
+            sql_values.push(
+                wol_port
+                    .map(|port| Value::Integer(i64::from(port)))
+                    .unwrap_or(Value::Null),
+            );
+
+            if !assignments.is_empty() {
+                assignments.push("updated_at = ?");
+                sql_values.push(Value::Text(now_str));
+                sql_values.push(Value::Text(user_id.clone()));
+                sql_values.push(Value::Text(endpoint_id.clone()));
+                let sql = format!(
+                    "UPDATE devices SET {} WHERE user_id = ? AND endpoint_id = ?",
+                    assignments.join(", ")
+                );
+                tx.execute(&sql, params_from_iter(sql_values))
+                    .map_err(map_sqlite_err)?;
             }
-            if let Some(wol_broadcast) = patch.wol_broadcast {
-                device.wol_broadcast = wol_broadcast;
-            }
-            tx.execute(
-                "UPDATE devices
-                 SET name = ?1, favorite = ?2, wol_mac = ?3, wol_broadcast = ?4, updated_at = ?5
-                 WHERE user_id = ?6 AND endpoint_id = ?7",
-                params![
-                    device.name,
-                    i64::from(device.favorite),
-                    device.wol_mac,
-                    device.wol_broadcast,
-                    now_str,
-                    user_id,
-                    endpoint_id
-                ],
-            )
-            .map_err(map_sqlite_err)?;
+
             let updated = query_device_in_tx(&tx, &user_id, &endpoint_id)?
                 .ok_or_else(|| ServerError::Storage("更新设备后回读失败".to_owned()))?;
             tx.commit().map_err(map_sqlite_err)?;
@@ -262,24 +344,37 @@ impl SqliteStore {
         .await
     }
 
-    /// 删除当前账号下指定设备；跨账号或不存在严格返回 `NotFound`。
+    /// 删除设备并持久记录 Host 解绑；纯 Controller 不新增墓碑，但已有的 Host 墓碑仍保持有效。
     pub async fn delete_device(
         &self,
         user_id: String,
         endpoint_id: String,
     ) -> Result<(), ServerError> {
+        let unbound_at = Utc::now().to_rfc3339();
         self.with_conn(move |conn| {
-            let affected = conn
-                .execute(
-                    "DELETE FROM devices WHERE user_id = ?1 AND endpoint_id = ?2",
-                    params![user_id, endpoint_id],
-                )
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
-            if affected == 0 {
+            let Some(existing) = query_device_in_tx(&tx, &user_id, &endpoint_id)? else {
                 return Err(ServerError::NotFound(format!(
                     "未找到当前账号下的设备 {endpoint_id}"
                 )));
+            };
+            tx.execute(
+                "DELETE FROM devices WHERE user_id = ?1 AND endpoint_id = ?2",
+                params![user_id, endpoint_id],
+            )
+            .map_err(map_sqlite_err)?;
+            if existing.role == DeviceRole::Host {
+                tx.execute(
+                    "INSERT INTO unbound_hosts (user_id, endpoint_id, unbound_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(user_id, endpoint_id) DO UPDATE SET unbound_at = excluded.unbound_at",
+                    params![user_id, endpoint_id, unbound_at],
+                )
+                .map_err(map_sqlite_err)?;
             }
+            tx.commit().map_err(map_sqlite_err)?;
             Ok(())
         })
         .await
@@ -373,6 +468,26 @@ pub(super) fn query_user_device_counts(
     })
 }
 
+/// 在同一事务内判定 `(user_id, endpoint_id)` 是否存在有效的 Host 解绑墓碑。
+///
+/// 注册与心跳共用该规则，确保角色切换、历史脏数据或设备行是否存在都不能绕过解绑门禁。
+fn has_unbound_host_tombstone(
+    tx: &Transaction<'_>,
+    user_id: &str,
+    endpoint_id: &str,
+) -> Result<bool, ServerError> {
+    let exists: i64 = tx
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM unbound_hosts WHERE user_id = ?1 AND endpoint_id = ?2
+             )",
+            params![user_id, endpoint_id],
+            |row| row.get(0),
+        )
+        .map_err(map_sqlite_err)?;
+    Ok(exists != 0)
+}
+
 /// 在事务内按 `(user_id, endpoint_id)` 复合主键读取单条设备记录。
 fn query_device_in_tx(
     tx: &Transaction<'_>,
@@ -381,7 +496,8 @@ fn query_device_in_tx(
 ) -> Result<Option<DeviceRecord>, ServerError> {
     tx.query_row(
         "SELECT user_id, endpoint_id, name, os, role, favorite, wol_mac, wol_broadcast,
-                relay_url, direct_addrs_json, last_seen_at, created_at, updated_at
+                wol_port, host_endpoint_id, client_kind, relay_url, direct_addrs_json,
+                last_seen_at, created_at, updated_at
          FROM devices
          WHERE user_id = ?1 AND endpoint_id = ?2",
         params![user_id, endpoint_id],
@@ -402,15 +518,30 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceRecor
     let favorite: i64 = row.get(5)?;
     let wol_mac: Option<String> = row.get(6)?;
     let wol_broadcast: Option<String> = row.get(7)?;
-    let relay_url: Option<String> = row.get(8)?;
-    let direct_addrs_json: String = row.get(9)?;
-    let last_seen_raw: String = row.get(10)?;
-    let created_raw: String = row.get(11)?;
-    let updated_raw: String = row.get(12)?;
+    let wol_port_raw: Option<i64> = row.get(8)?;
+    let host_endpoint_id: Option<String> = row.get(9)?;
+    let client_kind_raw: Option<String> = row.get(10)?;
+    let relay_url: Option<String> = row.get(11)?;
+    let direct_addrs_json: String = row.get(12)?;
+    let last_seen_raw: String = row.get(13)?;
+    let created_raw: String = row.get(14)?;
+    let updated_raw: String = row.get(15)?;
 
     let parsed = (|| -> Result<DeviceRecord, ServerError> {
         let os = DeviceOs::parse(&os_raw)?;
         let role = DeviceRole::parse(&role_raw)?;
+        let wol_port = wol_port_raw
+            .map(|raw| {
+                u16::try_from(raw)
+                    .map_err(|_| ServerError::Storage(format!("数据库 WoL 端口 `{raw}` 超出范围")))
+            })
+            .transpose()?
+            .map(normalize_wol_port)
+            .transpose()?;
+        let client_kind = client_kind_raw
+            .as_deref()
+            .map(ClientKind::parse)
+            .transpose()?;
         let direct_addrs: Vec<String> = serde_json::from_str(&direct_addrs_json)
             .map_err(|err| ServerError::Storage(format!("解析设备直连地址 JSON 失败：{err}")))?;
         Ok(DeviceRecord {
@@ -422,6 +553,9 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceRecor
             favorite: favorite != 0,
             wol_mac,
             wol_broadcast,
+            wol_port,
+            host_endpoint_id,
+            client_kind,
             relay_url,
             direct_addrs,
             last_seen_at: parse_rfc3339(&last_seen_raw)?,
