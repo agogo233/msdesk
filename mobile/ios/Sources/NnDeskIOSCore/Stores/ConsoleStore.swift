@@ -1,6 +1,7 @@
 // @author kongweiguang
 
 import Foundation
+import NnDeskMobileCore
 import Observation
 
 /// 三栏主控台（设备列表、独立设备详情与快速启动、远程协助口令拆填、自建服账号与设置）状态容器。
@@ -20,8 +21,24 @@ public final class ConsoleStore {
             }
         }
     }
+    /// 「更多」只读设备信息列表（本机固定居首，不含任何可连接/可修改标识）。
+    public internal(set) var moreDevices: [DeviceInfoItemUI] = []
+    /// 当前打开的只读设备信息弹窗条目；条目在同步/登出/切账号后消失时自动清空以关闭弹窗。
+    public var selectedDeviceInfo: DeviceInfoItemUI?
+    /// 「更多」列表当前选中项的 endpointId 投影，供异步快照刷新后对账选中状态。
+    public var selectedMoreEndpointId: String? {
+        get { selectedDeviceInfo?.endpointId }
+        set {
+            guard let setValue = newValue else {
+                selectedDeviceInfo = nil
+                return
+            }
+            selectedDeviceInfo = moreDevices.first { $0.endpointId == setValue }
+        }
+    }
     public internal(set) var isRefreshing: Bool = false
     public internal(set) var lanDiscoveryEnabled: Bool = false
+    @ObservationIgnored private var isHeartbeatRefreshing: Bool = false
     public internal(set) var deviceAppsMap: [String: DeviceAppsState] = [:]
     @ObservationIgnored private var catalogRequests: [String: UUID] = [:]
 
@@ -37,8 +54,21 @@ public final class ConsoleStore {
     public var deviceAuthorization = DeviceAuthorization()
     public internal(set) var account: AccountSnapshot = AccountSnapshot() {
         didSet {
-            if oldValue.signedIn != account.signedIn || oldValue.username != account.username || oldValue.serverUrl != account.serverUrl {
+            let previousIdentity = AccountIdentity(oldValue)
+            let nextIdentity = AccountIdentity(account)
+            if previousIdentity != nextIdentity {
                 deviceAuthorization = DeviceAuthorization()
+                deviceSnapshotGeneration &+= 1
+                // 立即剔除上一账号的远端设备与「更多」远端主控，等待异步快照回填新账号数据，
+                // 防止切换/登出/401 期间残留他人主机或仍让旧弹窗可交互。
+                devices = devices.filter { $0.discoverySource != .accountSync }
+                let localOnly = moreDevices.filter(\.isLocal)
+                if localOnly != moreDevices {
+                    moreDevices = localOnly
+                }
+                if let selected = selectedDeviceInfo, !selected.isLocal {
+                    selectedDeviceInfo = nil
+                }
             }
         }
     }
@@ -77,6 +107,7 @@ public final class ConsoleStore {
     public var registrationMode: RegistrationMode { registrationState.mode }
     public var registrationErrorCode: String? { registrationState.errorCode }
     @ObservationIgnored var accountAuthGeneration: UInt64 = 0
+    @ObservationIgnored var deviceSnapshotGeneration: UInt64 = 0
     public internal(set) var isProbingServer: Bool = false
     public internal(set) var isAccountBusy: Bool = false
     public internal(set) var accountError: String?
@@ -111,6 +142,16 @@ public final class ConsoleStore {
         devices.filter { $0.discoverySource == .lanMdns }
     }
 
+    /// 「我的」设置页展示的本机权威设备名称：优先取服务端回拉后的只读投影本机条目。
+    public var localDeviceName: String {
+        if let local = moreDevices.first(where: \.isLocal) {
+            let trimmed = local.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        let trimmedSettings = settings.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedSettings.isEmpty ? "nnDesk iOS" : trimmedSettings
+    }
+
     public init(
         backend: (any MobileBackendProtocol)?,
         bonjourBrowser: (any BonjourPeerBrowserProtocol)? = nil
@@ -135,7 +176,31 @@ public final class ConsoleStore {
             usernameDraft = user
         }
         self.recentPeers = backend.listRecentPeers()
-        self.devices = (try? backend.listDevices()) ?? []
+        self.refreshMoreDevices(clearOnFailure: true)
+        // 初始设备目录必须在后台异步聚合，禁止在 @MainActor 同步调用会触发 Rust block_on 的 listDevices。
+        let initialIdentity = AccountIdentity(account)
+        deviceSnapshotGeneration &+= 1
+        let initialGeneration = deviceSnapshotGeneration
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.deviceSnapshotGeneration == initialGeneration,
+                  AccountIdentity(self.account) == initialIdentity else { return }
+            do {
+                let snapshot = try await backend.loadDeviceSnapshotAsync()
+                guard self.deviceSnapshotGeneration == initialGeneration,
+                      AccountIdentity(self.account) == initialIdentity else { return }
+                self.devices = snapshot.devices
+                self.moreDevices = snapshot.moreDevices
+                self.reconcileSelectedDeviceInfo()
+                self.syncSettingsDeviceNameFromLocalProjection()
+            } catch {
+                if await self.handleSessionAuthFailureIfNeeded(error, expectedIdentity: initialIdentity) { return }
+                guard self.deviceSnapshotGeneration == initialGeneration,
+                      AccountIdentity(self.account) == initialIdentity else { return }
+                self.moreDevices = self.moreDevices.filter(\.isLocal)
+                self.reconcileSelectedDeviceInfo()
+            }
+        }
         // 持久数据存放至 Application Support（而非 Library/Caches），避免系统低存储清理时丢失用户自定义快速启动列表。
         if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             let nndeskDir = appSupport.appendingPathComponent("nnDesk", isDirectory: true)
@@ -169,15 +234,23 @@ public final class ConsoleStore {
         if let user = account.username, usernameDraft.isEmpty {
             usernameDraft = user
         }
+        refreshMoreDevices()
     }
 
-    /// 轻量刷新本地设备簿与局域网 mDNS 实时发现缓存（不发起远端 HTTP 同步、不触发顶部刷新指示器）。
-    public func refreshLocalDevicesOnly() {
+    /// 轻量异步刷新本地设备簿与局域网 mDNS 实时发现缓存（2.5 秒周期任务使用，不发起远端 HTTP 同步）。
+    public func refreshLocalDevicesOnly() async {
         guard let backend else { return }
-        if let local = try? backend.listDevices() {
-            devices = local
+        let latestAccount = backend.accountSnapshot()
+        if AccountIdentity(latestAccount) != AccountIdentity(account) {
+            account = latestAccount
+            if !account.serverUrl.isEmpty && serverUrlDraft.isEmpty {
+                serverUrlDraft = account.serverUrl
+            }
+            if let user = account.username, usernameDraft.isEmpty {
+                usernameDraft = user
+            }
         }
-        account = backend.accountSnapshot()
+        _ = await reloadDeviceSnapshot()
     }
 
     public func refreshDevices() async {
@@ -185,17 +258,161 @@ public final class ConsoleStore {
         isRefreshing = true
         defer { isRefreshing = false }
 
+        let identity = AccountIdentity(account)
         if account.signedIn {
-            if let synced = try? await backend.syncAccountDevices() {
-                devices = synced
-                account = backend.accountSnapshot()
+            do {
+                _ = try await backend.syncAccountDevices()
+                guard AccountIdentity(account) == identity else { return }
+                _ = await reloadDeviceSnapshot(expectedIdentity: identity)
                 return
+            } catch {
+                if await handleSessionAuthFailureIfNeeded(error, expectedIdentity: identity) { return }
+                guard AccountIdentity(account) == identity else { return }
             }
         }
-        if let local = try? backend.listDevices() {
-            devices = local
+        _ = await reloadDeviceSnapshot(expectedIdentity: identity)
+    }
+
+    /// 异步设备快照刷新：等待后台聚合完成后，在当前主线程代次仍有效时一次性替换两个列表并校正「更多」选中项。
+    @discardableResult
+    func reloadDeviceSnapshot(
+        expectedIdentity: AccountIdentity? = nil,
+        clearOnFailure: Bool = false
+    ) async -> Bool {
+        guard let backend else {
+            if clearOnFailure {
+                moreDevices = moreDevices.filter(\.isLocal)
+                reconcileSelectedDeviceInfo()
+            }
+            return false
         }
-        account = backend.accountSnapshot()
+        let identity = expectedIdentity ?? AccountIdentity(account)
+        guard AccountIdentity(account) == identity else { return false }
+        deviceSnapshotGeneration &+= 1
+        let generation = deviceSnapshotGeneration
+        do {
+            let snapshot = try await backend.loadDeviceSnapshotAsync()
+            guard generation == deviceSnapshotGeneration,
+                  AccountIdentity(account) == identity else { return false }
+            devices = snapshot.devices
+            moreDevices = snapshot.moreDevices
+            reconcileSelectedDeviceInfo()
+            syncSettingsDeviceNameFromLocalProjection()
+            return true
+        } catch {
+            if await handleSessionAuthFailureIfNeeded(error, expectedIdentity: identity) { return false }
+            guard generation == deviceSnapshotGeneration,
+                  AccountIdentity(account) == identity else { return false }
+            if clearOnFailure {
+                moreDevices = moreDevices.filter(\.isLocal)
+                reconcileSelectedDeviceInfo()
+            }
+            syncSettingsDeviceNameFromLocalProjection()
+            return false
+        }
+    }
+
+    /// 仅在结构化账号认证错误且内核最新状态确实已登出时清理会话，PIN/密码错误不得触发。
+    @discardableResult
+    func handleSessionAuthFailureIfNeeded(_ error: any Error, expectedIdentity: AccountIdentity) async -> Bool {
+        guard let backend,
+              account.signedIn,
+              AccountIdentity(account) == expectedIdentity,
+              isSessionExpiredError(error) else { return false }
+        let latestAccount = backend.accountSnapshot()
+        guard !latestAccount.signedIn else { return false }
+        deviceSnapshotGeneration &+= 1
+        account = latestAccount
+        devices = devices.filter { $0.discoverySource != .accountSync }
+        moreDevices = moreDevices.filter(\.isLocal)
+        reconcileSelectedDeviceInfo()
+        let notice = "登录已过期，请重新登录"
+        accountError = notice
+        onToast?(notice, .warning)
+        return true
+    }
+
+    /// 只接受 UniFFI 的结构化账号认证错误；是否过期还必须由最新内核登录态再次确认。
+    private func isSessionExpiredError(_ error: any Error) -> Bool {
+        guard let mobileError = error as? MobileError else { return false }
+        if case .AuthFailed = mobileError { return true }
+        return false
+    }
+
+    /// 刷新「更多」只读设备投影；账号切换/登出时失败也剔除旧账号远端条目，避免残留他人设备。
+    public func refreshMoreDevices() {
+        refreshMoreDevices(clearOnFailure: false)
+    }
+
+    func refreshMoreDevices(clearOnFailure: Bool) {
+        guard let backend else {
+            if clearOnFailure {
+                moreDevices = []
+                reconcileSelectedDeviceInfo()
+            }
+            return
+        }
+        do {
+            moreDevices = try backend.listMoreDevices()
+        } catch {
+            if clearOnFailure {
+                moreDevices = moreDevices.filter(\.isLocal)
+            }
+        }
+        reconcileSelectedDeviceInfo()
+        syncSettingsDeviceNameFromLocalProjection()
+    }
+
+    /// 将本机只读投影中的权威名称同步到偏好快照，避免普通偏好保存携带陈旧设备名。
+    func syncSettingsDeviceNameFromLocalProjection() {
+        guard let authoritative = LiveRustTypeMappers.authoritativeLocalDeviceName(from: moreDevices),
+              settings.deviceName != authoritative else { return }
+        var next = settings
+        next.deviceName = authoritative
+        settings = next
+    }
+
+    /// 统一处理设备变更失败：401 走会话过期清理并保持统一提示，其他错误弹出可读原因。
+    @discardableResult
+    func handleMutationError(_ error: any Error, expectedIdentity: AccountIdentity) async -> Bool {
+        if await handleSessionAuthFailureIfNeeded(error, expectedIdentity: expectedIdentity) { return true }
+        onToast?(LiveRustTypeMappers.describeError(error), .error)
+        return false
+    }
+
+    /// 选中的只读条目被刷新删除或更新时同步关闭/替换，确保弹窗不展示过期或已登出的设备信息。
+    func reconcileSelectedDeviceInfo() {
+        guard let selected = selectedDeviceInfo else { return }
+        guard let updated = moreDevices.first(where: {
+            $0.endpointId == selected.endpointId && $0.kind == selected.kind && $0.isLocal == selected.isLocal
+        }) else {
+            selectedDeviceInfo = nil
+            return
+        }
+        if updated != selected {
+            selectedDeviceInfo = updated
+        }
+    }
+
+    /// 前台周期心跳与设备同步：静默处理后台瞬时网络抖动，但 401 会话失效应立即清理陈旧状态并提示重新登录。
+    public func refreshAccountHeartbeatAndDevices(silent: Bool = true) async {
+        guard let backend, account.signedIn, !isRefreshing, !isHeartbeatRefreshing else { return }
+        let identity = AccountIdentity(account)
+        isHeartbeatRefreshing = true
+        defer { isHeartbeatRefreshing = false }
+        do {
+            _ = try await backend.refreshAccountHeartbeatAndDevices()
+            guard account.signedIn, AccountIdentity(account) == identity else { return }
+            _ = await reloadDeviceSnapshot(expectedIdentity: identity, clearOnFailure: true)
+            let latestAccount = backend.accountSnapshot()
+            if AccountIdentity(latestAccount) == identity {
+                account = latestAccount
+            }
+        } catch {
+            if await handleSessionAuthFailureIfNeeded(error, expectedIdentity: identity) { return }
+            guard !silent, account.signedIn, AccountIdentity(account) == identity else { return }
+            accountError = LiveRustTypeMappers.describeError(error)
+        }
     }
 
     public func setLanDiscoveryEnabled(_ enabled: Bool) {
@@ -211,35 +428,90 @@ public final class ConsoleStore {
     }
 
     public func renameDevice(deviceId: String, newName: String) async -> Bool {
-        guard let backend else { return false }
+        guard backend != nil else { return false }
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             onToast?("电脑名称不能为空", .warning)
             return false
         }
+        let identity = AccountIdentity(account)
         do {
-            let updated = try await backend.renameDevice(deviceId: deviceId, newName: trimmed)
-            replaceDeviceInList(updated)
+            let updated = try await performRenameDevice(deviceId: deviceId, newName: trimmed)
             onToast?("已重命名为「\(updated.name)」", .success)
             return true
         } catch {
-            onToast?(LiveRustTypeMappers.describeError(error), .error)
+            _ = await handleMutationError(error, expectedIdentity: identity)
             return false
         }
     }
 
-    public func toggleFavorite(deviceId: String) async {
-        guard let backend, let target = device(byId: deviceId) else { return }
+    /// 抛出真实错误的设备重命名入口；认证失效仅在此入口处理一次，供表单保留草稿。
+    @discardableResult
+    public func renameDeviceThrowing(deviceId: String, newName: String) async throws -> DeviceItem {
+        let identity = AccountIdentity(account)
+        do {
+            return try await performRenameDevice(deviceId: deviceId, newName: newName)
+        } catch {
+            _ = await handleSessionAuthFailureIfNeeded(error, expectedIdentity: identity)
+            throw error
+        }
+    }
+
+    /// 重命名核心只负责校验、写回和更新列表，不捕获错误，避免嵌套入口重复发布 Toast。
+    private func performRenameDevice(deviceId: String, newName: String) async throws -> DeviceItem {
+        guard let backend else {
+            throw NSError(domain: "NnDeskIOSCore", code: 503, userInfo: [NSLocalizedDescriptionKey: "核心引擎尚未就绪"])
+        }
+        let normalized = try DeviceNameValidator.normalize(newName)
+        let updated = try await backend.renameDevice(deviceId: deviceId, newName: normalized)
+        replaceDeviceInList(updated)
+        return updated
+    }
+
+    /// 本机移动设备重命名：服务端优先写回并返回权威名称，成功后立即更新本机设置与只读投影显示。
+    @discardableResult
+    public func renameLocalDevice(newName: String) async throws -> String {
+        guard let backend else {
+            throw NSError(domain: "NnDeskIOSCore", code: 503, userInfo: [NSLocalizedDescriptionKey: "核心引擎尚未就绪"])
+        }
+        let normalized = try DeviceNameValidator.normalize(newName)
+        let identity = AccountIdentity(account)
+        do {
+            let canonical = try await backend.renameLocalDevice(newName: normalized)
+            deviceSnapshotGeneration &+= 1
+            var nextSettings = settings
+            nextSettings.deviceName = canonical
+            settings = nextSettings
+            moreDevices = moreDevices.map { item in
+                item.isLocal ? item.replacingName(canonical) : item
+            }
+            reconcileSelectedDeviceInfo()
+            syncSettingsDeviceNameFromLocalProjection()
+            return canonical
+        } catch {
+            _ = await handleSessionAuthFailureIfNeeded(error, expectedIdentity: identity)
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func toggleFavorite(deviceId: String) async -> Bool {
+        guard let backend, let target = device(byId: deviceId) else { return false }
+        let identity = AccountIdentity(account)
         do {
             let updated = try await backend.setDeviceFavorite(deviceId: deviceId, favorite: !target.favorite)
-            devices = (try? backend.listDevices()) ?? devices.map { $0.deviceId == deviceId ? updated : $0 }
+            // 仅在后端服务端优先写回成功后提交新状态；失败时绝不做乐观翻转。
+            replaceDeviceInList(updated)
+            return true
         } catch {
-            onToast?(LiveRustTypeMappers.describeError(error), .error)
+            _ = await handleMutationError(error, expectedIdentity: identity)
+            return false
         }
     }
 
     public func configureWol(deviceId: String, macAddress: String?, broadcastAddr: String?, port: Int?) async -> Bool {
         guard let backend else { return false }
+        let identity = AccountIdentity(account)
         do {
             let updated = try await backend.configureDeviceWol(
                 deviceId: deviceId,
@@ -251,34 +523,37 @@ public final class ConsoleStore {
             onToast?(updated.hasWol ? "已保存远程开机 MAC 配置" : "已清除远程开机配置", .success)
             return true
         } catch {
-            onToast?(LiveRustTypeMappers.describeError(error), .error)
+            _ = await handleMutationError(error, expectedIdentity: identity)
             return false
         }
     }
 
     public func wakeDevice(deviceId: String) async -> Bool {
         guard let backend else { return false }
+        let identity = AccountIdentity(account)
         do {
             try await backend.wakeDevice(deviceId: deviceId)
             onToast?("已发送 Wake-on-LAN 唤醒魔术包", .success)
             return true
         } catch {
-            onToast?(LiveRustTypeMappers.describeError(error), .error)
+            _ = await handleMutationError(error, expectedIdentity: identity)
             return false
         }
     }
 
     public func deleteDevice(deviceId: String) async -> Bool {
         guard let backend else { return false }
+        let identity = AccountIdentity(account)
         do {
             let removed = try await backend.deleteDevice(deviceId: deviceId)
             if removed {
+                deviceSnapshotGeneration &+= 1
                 devices.removeAll { $0.deviceId == deviceId }
                 onToast?("已从设备列表移除", .info)
             }
             return removed
         } catch {
-            onToast?(LiveRustTypeMappers.describeError(error), .error)
+            _ = await handleMutationError(error, expectedIdentity: identity)
             return false
         }
     }
@@ -427,8 +702,22 @@ public final class ConsoleStore {
     }
 
     func replaceDeviceInList(_ updated: DeviceItem) {
+        // 写成功后使此前在途读取失效，避免旧快照回滚刚提交的改名/收藏/WoL 结果。
+        deviceSnapshotGeneration &+= 1
         if let idx = devices.firstIndex(where: { $0.deviceId == updated.deviceId }) {
             devices[idx] = updated
+        }
+    }
+
+    struct AccountIdentity: Equatable {
+        let signedIn: Bool
+        let username: String?
+        let serverUrl: String
+
+        init(_ account: AccountSnapshot) {
+            self.signedIn = account.signedIn
+            self.username = account.username
+            self.serverUrl = account.serverUrl
         }
     }
 

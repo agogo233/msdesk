@@ -199,6 +199,8 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
     public var mockEndpointId: String
     public var mockCacheDir: String
     public var mockDevices: [DeviceItem]
+    public var mockMoreDevices: [DeviceInfoItemUI]
+    public var listMoreDevicesFailureError: String?
     public var mockRemoteApps: [RemoteAppItem]
     public var mockDiagnosis: LinkDiagnosisSnapshot = MockMobileBackend.defaultMockDiagnosis(isLocalOnly: true)
     public var mockRecentPeers: [RecentPeerItem] = []
@@ -206,7 +208,31 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
     public var mockSettings: AppPreferences = AppPreferences()
     public var probeHandler: (@Sendable (String) async throws -> ServerProbeSnapshot)?
     public var loginHandler: (@Sendable (String, String, String) async throws -> AccountSnapshot)?
-    public private(set) var registrationInviteCodes: [String?] = []
+    public var logoutHandler: (@Sendable () async throws -> AccountLogoutResult)?
+    public var mockLogoutResult = AccountLogoutResult(
+        remoteUnbindAttempted: true,
+        remoteUnbindSucceeded: true,
+        tokenLogoutAttempted: true,
+        tokenLogoutSucceeded: true
+    )
+    public var refreshHeartbeatHandler: (@Sendable () async throws -> [DeviceItem])?
+    public var loadDeviceSnapshotHandler: (@Sendable () async throws -> DeviceSnapshot)?
+    public var loadDeviceSnapshotFailureError: String?
+    public var renameLocalDeviceHandler: (@Sendable (String) async throws -> String)?
+    public var renameLocalDeviceFailureError: String?
+    public var refreshHeartbeatFailureError: String?
+    public var renameFailureError: String?
+    public var favoriteFailureError: String?
+    public var wolFailureError: String?
+    public var deleteFailureError: String?
+    public var wakeFailureError: String?
+    /// 可选的结构化故障注入；保留原有 String 错误属性，避免破坏现有 Mock 调用方。
+    public var failureHandler: (@Sendable (String) async throws -> Void)?
+    public internal(set) var refreshHeartbeatCallCount: Int = 0
+    public private(set) var listDevicesCallCount: Int = 0
+    public private(set) var loadDeviceSnapshotCallCount: Int = 0
+    public private(set) var renameLocalDeviceCallCount: Int = 0
+    public internal(set) var registrationInviteCodes: [String?] = []
     public private(set) var networkChangedCount: Int = 0
     public private(set) var lanDiscoveryEnabledFlag: Bool = false
     public private(set) var lastSessionClient: MockRemoteSessionClient?
@@ -236,6 +262,19 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
         try? FileManager.default.createDirectory(atPath: tempRoot, withIntermediateDirectories: true)
         self.mockCacheDir = tempRoot
         self.mockDevices = devices
+        self.mockMoreDevices = [
+            DeviceInfoItemUI(
+                endpointId: endpointId,
+                name: "nnDesk iOS",
+                kind: .localController,
+                platform: "ios",
+                online: true,
+                lastSeenUnixSecs: Int64(Date().timeIntervalSince1970),
+                relayUrl: nil,
+                directAddrs: [],
+                isLocal: true
+            ),
+        ]
         self.mockRemoteApps = [
             RemoteAppItem(name: "Visual Studio Code", executablePath: "C:\\Program Files\\Microsoft VS Code\\Code.exe", iconKey: "code"),
             RemoteAppItem(name: "PowerShell 7", executablePath: "C:\\Program Files\\PowerShell\\7\\pwsh.exe", iconKey: "terminal"),
@@ -246,7 +285,35 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
     public func cacheDirPath() -> String { mockCacheDir }
     public func notifyNetworkChanged() { lock.withLock { networkChangedCount += 1 } }
     public func setLanDiscoveryEnabled(_ enabled: Bool) { lock.withLock { lanDiscoveryEnabledFlag = enabled } }
-    public func listDevices() throws -> [DeviceItem] { lock.withLock { mockDevices } }
+    public func listDevices() throws -> [DeviceItem] {
+        lock.withLock {
+            listDevicesCallCount += 1
+            return mockDevices
+        }
+    }
+
+    public func listMoreDevices() throws -> [DeviceInfoItemUI] {
+        try lock.withLock {
+            if let failure = listMoreDevicesFailureError {
+                throw Self.mockError(failure)
+            }
+            return mockMoreDevices
+        }
+    }
+
+    public func loadDeviceSnapshotAsync() async throws -> DeviceSnapshot {
+        lock.withLock { loadDeviceSnapshotCallCount += 1 }
+        if let handler = lock.withLock({ loadDeviceSnapshotHandler }) {
+            return try await handler()
+        }
+        if let failure = lock.withLock({ loadDeviceSnapshotFailureError }) {
+            throw Self.mockError(failure)
+        }
+        return lock.withLock {
+            DeviceSnapshot(devices: mockDevices, moreDevices: mockMoreDevices)
+        }
+    }
+
     public func parseAssistInput(_ rawText: String) -> ParsedAssistTicket { AssistTicketParser.parse(rawText) }
     public func listRecentPeers() -> [RecentPeerItem] { lock.withLock { mockRecentPeers } }
 
@@ -286,7 +353,13 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
     }
 
     public func renameDevice(deviceId: String, newName: String) async throws -> DeviceItem {
-        try lock.withLock {
+        if let handler = lock.withLock({ failureHandler }) {
+            try await handler("renameDevice")
+        }
+        return try lock.withLock {
+            if let failure = renameFailureError {
+                throw Self.mockError(failure)
+            }
             guard let idx = mockDevices.firstIndex(where: { $0.deviceId == deviceId }) else {
                 throw NSError(domain: "MockBackend", code: 404)
             }
@@ -295,8 +368,42 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
         }
     }
 
+    public func renameLocalDevice(newName: String) async throws -> String {
+        lock.withLock { renameLocalDeviceCallCount += 1 }
+        if let handler = lock.withLock({ failureHandler }) {
+            try await handler("renameLocalDevice")
+        }
+        if let handler = lock.withLock({ renameLocalDeviceHandler }) {
+            return try await handler(newName)
+        }
+        return try lock.withLock {
+            if let failure = renameLocalDeviceFailureError {
+                throw Self.mockError(failure)
+            }
+            let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw Self.mockError("本机设备名称不能为空")
+            }
+            guard trimmed.unicodeScalars.count <= 64 else {
+                throw Self.mockError("本机设备名称不能超过 64 个字符")
+            }
+            let canonical = trimmed
+            mockSettings.deviceName = canonical
+            for idx in mockMoreDevices.indices where mockMoreDevices[idx].isLocal {
+                mockMoreDevices[idx] = mockMoreDevices[idx].replacingName(canonical)
+            }
+            return canonical
+        }
+    }
+
     public func setDeviceFavorite(deviceId: String, favorite: Bool) async throws -> DeviceItem {
-        try lock.withLock {
+        if let handler = lock.withLock({ failureHandler }) {
+            try await handler("setDeviceFavorite")
+        }
+        return try lock.withLock {
+            if let failure = favoriteFailureError {
+                throw Self.mockError(failure)
+            }
             guard let idx = mockDevices.firstIndex(where: { $0.deviceId == deviceId }) else {
                 throw NSError(domain: "MockBackend", code: 404)
             }
@@ -306,7 +413,16 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
     }
 
     public func configureDeviceWol(deviceId: String, macAddress: String?, broadcastAddr: String?, port: Int?) async throws -> DeviceItem {
-        try lock.withLock {
+        if let handler = lock.withLock({ failureHandler }) {
+            try await handler("configureDeviceWol")
+        }
+        return try lock.withLock {
+            if let failure = wolFailureError {
+                throw Self.mockError(failure)
+            }
+            if let port, !(1...65_535).contains(port) {
+                throw Self.mockError("WoL 端口须在 1...65535 之间")
+            }
             guard let idx = mockDevices.firstIndex(where: { $0.deviceId == deviceId }) else {
                 throw NSError(domain: "MockBackend", code: 404)
             }
@@ -318,54 +434,28 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
         }
     }
 
-    public func wakeDevice(deviceId: String) async throws {}
+    public func wakeDevice(deviceId: String) async throws {
+        if let handler = lock.withLock({ failureHandler }) {
+            try await handler("wakeDevice")
+        }
+        if let failure = lock.withLock({ wakeFailureError }) {
+            throw Self.mockError(failure)
+        }
+    }
 
     public func deleteDevice(deviceId: String) async throws -> Bool {
-        lock.withLock {
+        if let handler = lock.withLock({ failureHandler }) {
+            try await handler("deleteDevice")
+        }
+        return try lock.withLock {
+            if let failure = deleteFailureError {
+                throw Self.mockError(failure)
+            }
             let before = mockDevices.count
             mockDevices.removeAll { $0.deviceId == deviceId }
             return mockDevices.count != before
         }
     }
-
-    public func probeServer(serverUrl: String) async throws -> ServerProbeSnapshot {
-        let handler = lock.withLock { probeHandler }
-        if let handler {
-            return try await handler(serverUrl)
-        }
-        return ServerProbeSnapshot(latencyMs: 12, serverVersion: "0.1.0", registrationMode: "open", relayStatus: "active")
-    }
-
-    public func loginAccount(serverUrl: String, username: String, password: String) async throws -> AccountSnapshot {
-        let handler = lock.withLock { loginHandler }
-        if let handler {
-            return try await handler(serverUrl, username, password)
-        }
-        return lock.withLock {
-            mockAccount = AccountSnapshot(signedIn: true, username: username, serverUrl: serverUrl, syncSummary: "已同步", syncedHostCount: mockDevices.count)
-            return mockAccount
-        }
-    }
-
-    public func registerAccount(serverUrl: String, username: String, password: String, inviteCode: String?) async throws -> AccountSnapshot {
-        lock.withLock { registrationInviteCodes.append(inviteCode) }
-        return try await loginAccount(serverUrl: serverUrl, username: username, password: password)
-    }
-
-    public func logoutAccount() async throws {
-        lock.withLock { mockAccount = AccountSnapshot() }
-    }
-
-    public func syncAccountDevices() async throws -> [DeviceItem] { try listDevices() }
-    public func accountSnapshot() -> AccountSnapshot { lock.withLock { mockAccount } }
-    public func loadSettings() -> AppPreferences { lock.withLock { mockSettings } }
-
-    public func saveSettings(_ settings: AppPreferences) throws -> AppPreferences {
-        lock.withLock { mockSettings = settings }
-        return settings
-    }
-
-    public func exportDiagnosticLogs() -> String { "nnDesk iOS Diagnostic Report (Mock)" }
 
     public func connectSession(request: SessionConnectRequest, callbacks: RemoteSessionCallbacks) async throws -> any RemoteSessionClientProtocol {
         let delayMs = lock.withLock { connectSessionDelayMs }
@@ -442,5 +532,9 @@ public final class MockMobileBackend: MobileBackendProtocol, @unchecked Sendable
             lastPortForwardClient = c
         }
         return c
+    }
+
+    static func mockError(_ message: String) -> NSError {
+        NSError(domain: "MockBackend", code: 500, userInfo: [NSLocalizedDescriptionKey: message])
     }
 }

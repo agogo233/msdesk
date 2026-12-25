@@ -214,14 +214,28 @@ extension ConsoleStore {
 
     public func syncAccountDevices() async {
         guard let backend, account.signedIn else { return }
+        let identity = AccountIdentity(account)
         isAccountBusy = true
         accountError = nil
         defer { isAccountBusy = false }
         do {
-            devices = try await backend.syncAccountDevices()
-            account = backend.accountSnapshot()
-            onToast?("已同步 \(account.syncedHostCount) 台受控电脑", .success)
+            _ = try await backend.syncAccountDevices()
+            guard AccountIdentity(account) == identity else { return }
+            let refreshed = await reloadDeviceSnapshot(expectedIdentity: identity)
+            guard AccountIdentity(account) == identity else { return }
+            let latestAccount = backend.accountSnapshot()
+            if AccountIdentity(latestAccount) == identity {
+                account = latestAccount
+            }
+            if refreshed {
+                onToast?("服务端同步完成，已同步 \(account.syncedHostCount) 台受控电脑", .success)
+            } else {
+                let message = "服务端同步完成，但本地列表刷新失败，请稍后重试"
+                accountError = message
+                onToast?(message, .warning)
+            }
         } catch {
+            if await handleSessionAuthFailureIfNeeded(error, expectedIdentity: identity) { return }
             accountError = LiveRustTypeMappers.describeError(error)
         }
     }
@@ -231,11 +245,20 @@ extension ConsoleStore {
         isAccountBusy = true
         defer { isAccountBusy = false }
         do {
-            try await backend.logoutAccount()
+            let result = try await backend.logoutAccount()
             account = backend.accountSnapshot()
-            devices = (try? backend.listDevices()) ?? []
+            devices = devices.filter { $0.discoverySource != .accountSync }
+            moreDevices = moreDevices.filter(\.isLocal)
+            reconcileSelectedDeviceInfo()
+            _ = await reloadDeviceSnapshot()
             passwordDraft = ""
-            onToast?("已安全退出并解绑免密凭证", .info)
+            if let message = result.errorMessage {
+                accountError = message
+                onToast?(message, .warning)
+                return false
+            }
+            accountError = nil
+            onToast?(result.successMessage, .info)
             return true
         } catch {
             accountError = LiveRustTypeMappers.describeError(error)
@@ -246,11 +269,16 @@ extension ConsoleStore {
     public func updateSettings(_ mutate: (inout AppPreferences) -> Void) {
         var draft = settings
         mutate(&draft)
+        // 普通偏好保存不得写回陈旧设备名，始终沿用本机只读投影里的权威名称。
+        if let authoritative = LiveRustTypeMappers.authoritativeLocalDeviceName(from: moreDevices) {
+            draft.deviceName = authoritative
+        }
         if let backend, let saved = try? backend.saveSettings(draft) {
             settings = saved
         } else {
             settings = draft
         }
+        syncSettingsDeviceNameFromLocalProjection()
     }
 
     public func exportDiagnosticLogs() -> String {
@@ -356,7 +384,10 @@ extension ConsoleStore {
                 mode: registrationState.matches(url) ? registrationState.mode : policy,
                 generation: generation
             )
-            devices = (try? backend.listDevices()) ?? []
+            _ = await reloadDeviceSnapshot()
+            guard accountAuthGeneration == generation,
+                  registrationState.generation == generation,
+                  normalizedAccountUrl(serverUrlDraft) == url else { return false }
             passwordDraft = ""
             onToast?("登录成功，已同步 \(account.syncedHostCount) 台受控电脑", .success)
             return true

@@ -13,8 +13,8 @@ android {
         applicationId = "com.nndesk.mobile"
         minSdk = 28
         targetSdk = 35
-        versionCode = 24
-        versionName = "0.1.23"
+        versionCode = 25
+        versionName = "0.1.24"
         // 官方托管云默认服务端地址：CI 通过 NNDESK_DEFAULT_SERVER_URL 环境变量注入（未注入为空串）。
         // 先 trim 再判空，与 CI 侧 `tr -d '\r\n '` 的空白剔除语义保持一致。
         buildConfigField(

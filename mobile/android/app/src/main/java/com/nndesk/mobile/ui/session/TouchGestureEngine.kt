@@ -115,6 +115,7 @@ fun TouchGestureEngine(
                 coroutineScope {
                     var holdCheckJob: Job? = null
                     val twoFinger = TwoFingerGestureTracker()
+                    val singleScroll = SingleTouchScrollTracker()
                     var maxTouchCountInGesture = 0
 
                     var singleTouchActive = false
@@ -194,7 +195,8 @@ fun TouchGestureEngine(
                                             allowRemote &&
                                             maxTouchCountInGesture == 2 &&
                                             twoFinger.intent == TwoFingerIntent.Undecided &&
-                                            (nowMs - twoFinger.downTimeMs) <= TWO_FINGER_TAP_MAX_MS
+                                            (nowMs - twoFinger.downTimeMs) <= TWO_FINGER_TAP_MAX_MS &&
+                                            twoFinger.isEligibleForTwoFingerTap()
                                         ) {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                             val u = latestCursorU.value
@@ -205,6 +207,8 @@ fun TouchGestureEngine(
                                         }
                                         if (twoFinger.intent == TwoFingerIntent.WheelScroll) {
                                             launchMomentumIfEligible(nowMs)
+                                        } else {
+                                            refs.scrollVelocityTracker.reset()
                                         }
                                         if (twoFinger.intent == TwoFingerIntent.CanvasZoomPan) {
                                             val snapped = SessionViewportGeometry.snapNearIdentityTransform(
@@ -252,6 +256,9 @@ fun TouchGestureEngine(
                                                 )
                                             }
                                         }
+                                        if (!singleTouchScrolling) {
+                                            singleScroll.invalidateAnchorAndBuffers(refs)
+                                        }
                                     }
 
                                     singleTouchActive = false
@@ -274,18 +281,28 @@ fun TouchGestureEngine(
                                         refs.directTouchDragging = false
                                         ctrl.sendMouseButton(RemoteMouseButton.LEFT, false, dispId)
                                     }
+                                    if (singleTouchActive) {
+                                        singleScroll.invalidateAnchorAndBuffers(refs)
+                                    }
                                     singleTouchActive = false
                                     singleTouchPanningViewport = false
                                     singleTouchScrolling = false
                                     singleTouchLongPressDragArmed = false
 
-                                    val p0 = pressedChanges[0].position
-                                    val p1 = pressedChanges[1].position
-                                    twoFinger.onFrame(
-                                        x0 = p0.x,
-                                        y0 = p0.y,
-                                        x1 = p1.x,
-                                        y1 = p1.y,
+                                    val (firstPointer, secondPointer) = selectTwoFingerPair(
+                                        items = pressedChanges,
+                                        active = twoFinger.active,
+                                        pointerId0 = twoFinger.pointerId0,
+                                        pointerId1 = twoFinger.pointerId1,
+                                        idOf = { it.id.value },
+                                    )
+                                    twoFinger.onFrameWithIds(
+                                        id0 = firstPointer.id.value,
+                                        x0 = firstPointer.position.x,
+                                        y0 = firstPointer.position.y,
+                                        id1 = secondPointer.id.value,
+                                        x1 = secondPointer.position.x,
+                                        y1 = secondPointer.position.y,
                                         nowMs = nowMs,
                                         mode = mode,
                                         geo = geo,
@@ -373,6 +390,8 @@ fun TouchGestureEngine(
                                                 singleDownY = y
                                                 prevSingleX = x
                                                 prevSingleY = y
+                                                // TOUCH 与 SCROLL 共用按下入口时始终同步锚点，并在禁用远端时置失效等待恢复重锚
+                                                singleScroll.onDown(x, y, refs, allowRemote = allowRemote)
                                                 holdCheckJob?.cancel()
                                                 holdCheckJob = launch {
                                                     if (mode == SessionInteractionMode.SCROLL && latestLongPressDrag.value) {
@@ -405,12 +424,14 @@ fun TouchGestureEngine(
                                             val dist = hypot(x - singleDownX, y - singleDownY)
                                             val keyboardOccluding = geo.bottomOccludedPx > 0.5f &&
                                                 geo.videoRect.height > geo.visibleHeightPx + 0.5f
+                                            var justEnteredSingleScroll = false
                                             if (!refs.directTouchDragging && !singleTouchPanningViewport &&
                                                 !singleTouchScrolling && dist > 8f * density
                                             ) {
                                                 holdCheckJob?.cancel()
                                                 when {
                                                     singleTouchLongPressDragArmed && allowRemote -> {
+                                                        singleScroll.invalidateAnchorAndBuffers(refs)
                                                         singleTouchLongPressDragArmed = false
                                                         refs.directTouchDragging = true
                                                         geo.containerToNormalized(singleDownX, singleDownY, true)?.let { s ->
@@ -419,17 +440,24 @@ fun TouchGestureEngine(
                                                         }
                                                     }
                                                     mode == SessionInteractionMode.SCROLL && allowRemote -> {
+                                                        val hadValidAnchor = singleScroll.hasValidAnchor()
                                                         singleTouchScrolling = true
-                                                        refs.wheelAccumulator.reset()
-                                                        refs.scrollVelocityTracker.reset()
-                                                        geo.containerToUnit(singleDownX, singleDownY, true)?.let { (u, v) ->
-                                                            latestOnCursorMoved.value(u, v)
-                                                            val s = SessionNormalizedCoord.fromUnit(u, v)
-                                                            ctrl.sendMouseMove(dispId, s.x, s.y)
+                                                        justEnteredSingleScroll = true
+                                                        // 恢复首帧无有效锚点时跳过定位移动，避免既不发滚轮却先发出一笔无语义鼠标移动
+                                                        if (hadValidAnchor) {
+                                                            geo.containerToUnit(singleDownX, singleDownY, true)?.let { (u, v) ->
+                                                                latestOnCursorMoved.value(u, v)
+                                                                val s = SessionNormalizedCoord.fromUnit(u, v)
+                                                                ctrl.sendMouseMove(dispId, s.x, s.y)
+                                                            }
                                                         }
                                                     }
-                                                    keyboardOccluding -> singleTouchPanningViewport = true
+                                                    keyboardOccluding -> {
+                                                        singleScroll.invalidateAnchorAndBuffers(refs)
+                                                        singleTouchPanningViewport = true
+                                                    }
                                                     mode == SessionInteractionMode.TOUCH && allowRemote -> {
+                                                        singleScroll.invalidateAnchorAndBuffers(refs)
                                                         refs.directTouchDragging = true
                                                         geo.containerToNormalized(singleDownX, singleDownY, true)?.let { s ->
                                                             ctrl.sendMouseMove(dispId, s.x, s.y)
@@ -442,15 +470,31 @@ fun TouchGestureEngine(
                                             val dy = y - prevSingleY
                                             when {
                                                 singleTouchPanningViewport -> latestOnTransformChanged.value(geo.applyPinchAndPan(x, y, 1f, dx, dy))
-                                                singleTouchScrolling && allowRemote -> {
-                                                    refs.scrollVelocityTracker.addSample(nowMs, dx, dy, density)
-                                                    refs.wheelAccumulator.consumePanDelta(dx, dy, density)?.let { (wx, wy) ->
-                                                        ctrl.sendMouseWheel(wx, wy, highRes = true)
-                                                    }
-                                                }
+                                                singleTouchScrolling -> singleScroll.onScrollMove(
+                                                    x = x,
+                                                    y = y,
+                                                    nowMs = nowMs,
+                                                    density = density,
+                                                    justEntered = justEnteredSingleScroll,
+                                                    allowRemote = allowRemote,
+                                                    refs = refs,
+                                                    onWheelStep = { wx, wy -> ctrl.sendMouseWheel(wx, wy, highRes = true) },
+                                                )
                                                 refs.directTouchDragging && allowRemote -> geo.containerToNormalized(x, y, true)?.let {
                                                     ctrl.sendMouseMove(dispId, it.x, it.y)
                                                 }
+                                                mode == SessionInteractionMode.SCROLL -> singleScroll.onPreScrollMove(
+                                                    x = x,
+                                                    y = y,
+                                                    nowMs = nowMs,
+                                                    density = density,
+                                                    canCollectScroll = shouldCollectSingleTouchScrollPreMove(
+                                                        mode = mode,
+                                                        allowRemote = allowRemote,
+                                                        longPressDragArmed = singleTouchLongPressDragArmed,
+                                                    ),
+                                                    refs = refs,
+                                                )
                                             }
                                             prevSingleX = x; prevSingleY = y
                                         }

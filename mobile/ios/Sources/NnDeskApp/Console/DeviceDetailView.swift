@@ -21,15 +21,15 @@ public struct DeviceDetailView: View {
 
     @State private var showMoreSheet: Bool = false
     @State private var pendingSheetAfterMoreDismiss: PendingSheetAfterMoreDismiss?
-    @State private var showRenameAlert: Bool = false
+    @State private var showRenameSheet: Bool = false
     @State private var showWolSheet: Bool = false
     @State private var showDeleteConfirm: Bool = false
     @State private var pendingAuthAction: PendingAuthenticatedDeviceAction?
     @State private var credentialDraft: String = ""
-    @State private var renameDraft: String = ""
     @State private var wolMacDraft: String = ""
     @State private var wolBroadcastDraft: String = ""
     @State private var wolPortDraft: String = "9"
+    @State private var wolPortErrorMessage: String?
 
     public init(container: AppContainer, deviceId: String) {
         self.container = container
@@ -60,15 +60,15 @@ public struct DeviceDetailView: View {
     private func resetDeviceState() {
         pendingSheetAfterMoreDismiss = nil
         showMoreSheet = false
-        showRenameAlert = false
+        showRenameSheet = false
         showWolSheet = false
         showDeleteConfirm = false
         pendingAuthAction = nil
         credentialDraft = ""
-        renameDraft = ""
         wolMacDraft = ""
         wolBroadcastDraft = ""
         wolPortDraft = "9"
+        wolPortErrorMessage = nil
     }
 
     /// 全部远端操作复用同设备授权，离线仍能管理本地路径。
@@ -218,7 +218,8 @@ public struct DeviceDetailView: View {
             DeviceCredentialPromptSheet(
                 deviceName: device.name,
                 pendingAction: authAction,
-                legacyServerMode: consoleStore.account.isLegacyServerMode && device.discoverySource == .saved,
+                legacyServerMode: consoleStore.account.isLegacyServerMode &&
+                    (device.discoverySource == .saved || device.discoverySource == .accountSync),
                 credentialDraft: $credentialDraft,
                 onCancel: { pendingAuthAction = nil },
                 onConfirm: { enteredCredential in
@@ -235,11 +236,17 @@ public struct DeviceDetailView: View {
                 macDraft: $wolMacDraft,
                 broadcastDraft: $wolBroadcastDraft,
                 portDraft: $wolPortDraft,
+                portErrorMessage: $wolPortErrorMessage,
                 onCancel: { showWolSheet = false },
                 onSave: {
                     let macVal = wolMacDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                     let bcastVal = wolBroadcastDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let portVal = Int(wolPortDraft.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 9
+                    let validation = WolPortValidator.validate(draft: wolPortDraft)
+                    guard validation.isValid, let portVal = validation.port else {
+                        wolPortErrorMessage = validation.errorMessage ?? WolPortValidator.rangeError
+                        return
+                    }
+                    wolPortErrorMessage = nil
                     Task {
                         let ok = await consoleStore.configureWol(
                             deviceId: device.deviceId,
@@ -255,18 +262,20 @@ public struct DeviceDetailView: View {
             )
             .presentationDetents([.medium])
         }
-        .alert("重命名电脑", isPresented: $showRenameAlert) {
-            TextField("输入备注名称", text: $renameDraft)
-            Button("取消", role: .cancel) {}
-            Button("保存") {
-                let nextName = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !nextName.isEmpty else { return }
-                Task {
-                    _ = await consoleStore.renameDevice(deviceId: device.deviceId, newName: nextName)
-                }
+        .sheet(isPresented: $showRenameSheet) {
+            DeviceRenameSheet(
+                title: "重命名电脑",
+                subtitle: "为「\(device.name)」设置便于区分的备注名称。",
+                initialName: device.name,
+                confirmTitle: "保存"
+            ) { newName in
+                let updated = try await consoleStore.renameDeviceThrowing(
+                    deviceId: device.deviceId,
+                    newName: newName
+                )
+                return updated.name
             }
-        } message: {
-            Text("为「\(device.name)」设置便于区分的备注名称。")
+            .presentationDetents([.medium])
         }
         .alert("删除设备", isPresented: $showDeleteConfirm) {
             Button("取消", role: .cancel) {}
@@ -280,7 +289,11 @@ public struct DeviceDetailView: View {
                 }
             }
         } message: {
-            Text("确定将「\(device.name)」从设备列表中移除吗？移除后仍可通过账号同步或协助口令重新添加。")
+            if device.discoverySource == .accountSync {
+                Text("删除后将从当前账号的所有设备列表移除，如需恢复请在目标电脑上重新绑定。")
+            } else {
+                Text("仅从本机保存的设备列表移除，不会解绑服务端账号或目标电脑；之后仍可通过局域网发现或重新添加。")
+            }
         }
     }
 
@@ -341,8 +354,7 @@ public struct DeviceDetailView: View {
                 }
 
                 Button {
-                    renameDraft = device.name
-                    showRenameAlert = true
+                    showRenameSheet = true
                 } label: {
                     Label("重命名电脑", systemImage: "pencil")
                 }
@@ -414,7 +426,8 @@ public struct DeviceDetailView: View {
     private func prepareWolSheet(for device: DeviceItem) {
         wolMacDraft = device.wolMac ?? ""
         wolBroadcastDraft = device.wolBroadcast ?? ""
-        wolPortDraft = String(device.wolPort ?? 9)
+        wolPortDraft = String(device.wolPort ?? WolPortValidator.defaultPort)
+        wolPortErrorMessage = nil
         showWolSheet = true
     }
 

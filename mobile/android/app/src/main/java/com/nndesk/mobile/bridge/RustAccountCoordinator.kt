@@ -5,6 +5,7 @@ import com.nndesk.mobile.bridge.RustCoreMappers.readableError
 import com.nndesk.mobile.bridge.RustCoreMappers.toUiAccount
 import com.nndesk.mobile.core.MobileCoreRuntime
 import com.nndesk.mobile.core.MobileException
+import com.nndesk.mobile.core.MobileLogoutResult
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
@@ -25,10 +26,33 @@ internal class RustAccountCoordinator(
     private val state: MutableStateFlow<ConsoleUiState>,
     private val reloadSnapshot: (autoSelectFirstOnline: Boolean) -> Unit,
     private val emitBanner: (message: String, isError: Boolean) -> Unit,
+    /** 内核成功切换账号会话后、发布 UI 快照前调用，用于使进行中的旧快照失效。 */
+    private val onAccountSessionChanged: () -> Unit = {},
+    /** 登录切换或退出后立即重读「更多」只读列表，避免旧账号主控端残留。 */
+    private val refreshMoreDevices: () -> Unit = {},
+    /** 可等待的完整快照刷新；仅主动登出/401 补载显式抑制错误横幅，普通刷新保留可读错误。 */
+    private val reloadSnapshotAwaitable: suspend (isUserInitiated: Boolean, suppressErrorBanner: Boolean) -> Boolean = {
+            isUserInitiated, _ ->
+        reloadSnapshot(isUserInitiated)
+        true
+    },
 ) {
+
+    private val sessionExpiryHandler = AccountSessionExpiryHandler(
+        state = state,
+        readAccountSnapshot = {
+            runtime.accountSnapshot().toUiAccount(state.value.account)
+        },
+        onSessionInvalidated = onAccountSessionChanged,
+        reloadLocalDevices = { reloadSnapshotAwaitable(false, true) },
+    )
 
     /** 探测、登录、注册共用同一代次；任一新操作都使之前的异步结果失效。 */
     private val accountOpGeneration = AtomicLong(0L)
+    /** 登出所有权令牌；只有当前 owner 能释放，旧完成回调不能误释新请求。 */
+    private val logoutOwner = AtomicLong(0L)
+    /** 独立递增的请求令牌，避免被拒绝的重复点击递增账号代次。 */
+    private val logoutRequestSequence = AtomicLong(0L)
     @Volatile
     private var serverDraftUrl: String = ""
 
@@ -243,6 +267,7 @@ internal class RustAccountCoordinator(
         }
         scope.launch {
             val result = runCatching { runtime.loginAccount(cleanUrl, username.trim(), password) }
+            result.onSuccess { onAccountSessionChanged() }
             var applied = false
             state.update { current ->
                 if (accountOpGeneration.get() != generation ||
@@ -278,7 +303,8 @@ internal class RustAccountCoordinator(
             if (applied) {
                 result.onSuccess {
                     startPeriodicSync()
-                    reloadSnapshot(true)
+                    refreshMoreDevices()
+                    reloadSnapshotAwaitable(true, false)
                     emitBanner("登录成功，已同步 ${it.syncedHostCount} 台受控电脑", false)
                 }
             }
@@ -360,6 +386,7 @@ internal class RustAccountCoordinator(
             val result = runCatching {
                 runtime.registerAccount(cleanUrl, username.trim(), password, requestInvite)
             }
+            result.onSuccess { onAccountSessionChanged() }
             var applied = false
             state.update { current ->
                 if (accountOpGeneration.get() != generation ||
@@ -413,7 +440,8 @@ internal class RustAccountCoordinator(
             if (applied) {
                 result.onSuccess {
                     startPeriodicSync()
-                    reloadSnapshot(true)
+                    refreshMoreDevices()
+                    reloadSnapshotAwaitable(true, false)
                     emitBanner("注册并登录成功", false)
                 }
             }
@@ -423,29 +451,136 @@ internal class RustAccountCoordinator(
     /** 手动拉取最新同账号受控电脑列表。 */
     fun syncAccountDevices() {
         state.update { it.copy(account = it.account.copy(syncing = true, errorMessage = null)) }
+        val requestAccount = state.value.account
         scope.launch {
-            runCatching { runtime.syncAccountDevices() }
-                .onSuccess {
-                    reloadSnapshot(false)
-                    emitBanner("已同步最新电脑列表", false)
+            val result = runCatching { runtime.syncAccountDevices() }
+            if (result.isSuccess) {
+                val refreshed = reloadSnapshotAwaitable(false, false)
+                if (refreshed) {
+                    emitBanner("服务端同步完成，已刷新最新电脑列表", false)
+                } else {
+                    val message = "服务端同步完成，但本地列表刷新失败，请稍后重试"
+                    state.update {
+                        it.copy(
+                            account = it.account.copy(
+                                syncing = false,
+                                errorMessage = message,
+                            ),
+                        )
+                    }
+                    emitBanner(message, true)
                 }
-                .onFailure { err ->
+            } else {
+                val err = result.exceptionOrNull()
+                if (err != null && isSessionAuthFailure(err)) {
+                    val handled = sessionExpiryHandler.handleSyncFailure(err)
+                    if (handled) {
+                        emitBanner(SESSION_EXPIRED_NOTICE, true)
+                    } else {
+                        val current = state.value.account
+                        val sameOperation = current.loggedIn == requestAccount.loggedIn &&
+                            current.serverUrl == requestAccount.serverUrl &&
+                            current.username == requestAccount.username &&
+                            current.registration.generation == requestAccount.registration.generation
+                        // 旧 401 已被新登录取代时不回写旧错误或新账号的 syncing 状态。
+                        if (sameOperation) {
+                            state.update { it.copy(account = it.account.copy(syncing = false)) }
+                            emitBanner(readableError(err), true)
+                        }
+                    }
+                } else {
                     state.update { it.copy(account = it.account.copy(syncing = false)) }
-                    emitBanner(readableError(err), true)
+                    emitBanner(readableError(err ?: IllegalStateException("同步失败")), true)
                 }
+            }
         }
     }
 
-    /** 退出登录并从服务端解绑本手机免密信任凭证。 */
+    /** 退出登录，并按本地、远端解绑、令牌注销的真实结果分别提示，绝不假报远端已解绑。 */
     fun logoutAccount() {
-        scope.launch {
-            runCatching { runtime.logoutAccount() }
-                .onSuccess {
-                    stopPeriodicSync()
-                    reloadSnapshot(true)
-                    emitBanner("已退出登录并从服务端解绑本机免密信任", false)
-                }
-                .onFailure { emitBanner(readableError(it), true) }
+        val owner = logoutRequestSequence.incrementAndGet()
+        if (!logoutOwner.compareAndSet(0L, owner)) return
+        val generation = accountOpGeneration.incrementAndGet()
+        try {
+            scope.launch {
+                runCatching { runtime.logoutAccount() }
+                    .onSuccess { result ->
+                        if (accountOpGeneration.get() != generation) return@onSuccess
+                        // 退出成功后停止周期静默同步，避免以旧会话继续同步。
+                        stopPeriodicSync()
+                        // 持久化清理失败不代表内存会话仍有效；独立读取内核快照，失败时也安全按未确认处理。
+                        val latestAccount = runCatching { runtime.accountSnapshot() }.getOrNull()
+                        onAccountSessionChanged()
+                        if (result.localCleared || latestAccount?.signedIn != true) {
+                            state.update { current ->
+                                // 清理前再次核对操作代次，迟到的旧登出不得清掉已经切换的新账号。
+                                if (accountOpGeneration.get() == generation) {
+                                    current.clearAccountSessionProjection()
+                                } else {
+                                    current
+                                }
+                            }
+                        }
+                        refreshMoreDevices()
+                        runCatching { reloadSnapshotAwaitable(true, true) }
+                        if (accountOpGeneration.get() != generation) return@onSuccess
+                        val (message, isError) = logoutFeedback(result)
+                        var applied = false
+                        state.update { current ->
+                            applied = accountOpGeneration.get() == generation
+                            if (!applied) {
+                                current
+                            } else {
+                                current.copy(
+                                    account = current.account.copy(
+                                        errorMessage = if (isError) message else null,
+                                    ),
+                                )
+                            }
+                        }
+                        if (applied) emitBanner(message, isError)
+                    }
+                    .onFailure {
+                        if (accountOpGeneration.get() == generation) {
+                            emitBanner(readableError(it), true)
+                        }
+                    }
+            }.invokeOnCompletion {
+                // 只由当前 owner 释放；旧请求的迟到回调无法清空新请求的锁。
+                logoutOwner.compareAndSet(owner, 0L)
+            }
+        } catch (error: Throwable) {
+            // launch 本身失败时没有完成回调，按同一 owner 回滚，允许后续重试。
+            logoutOwner.compareAndSet(owner, 0L)
+            throw error
         }
+    }
+
+    /** 将三段结构化结果折叠为准确文案；任一远端步骤未确认都使用警告而非成功横幅。 */
+    private fun logoutFeedback(result: MobileLogoutResult): Pair<String, Boolean> {
+        val warnings = buildList {
+            if (!result.localCleared) add("本地凭据或缓存清理尚未确认")
+            if (result.remoteUnbindAttempted && !result.remoteUnbindSucceeded) {
+                add("远端免密信任撤销尚未确认")
+            }
+            if (result.tokenLogoutAttempted && !result.tokenLogoutSucceeded) {
+                add("远端令牌注销尚未确认")
+            }
+        }
+        if (warnings.isEmpty()) {
+            val message = if (result.remoteUnbindAttempted) {
+                "已退出登录，本机免密信任已从服务端解绑且令牌已注销"
+            } else {
+                "已退出登录"
+            }
+            return message to false
+        }
+        val details = listOfNotNull(
+            result.localError,
+            result.remoteUnbindError,
+            result.tokenLogoutError,
+        ).filter { it.isNotBlank() }.joinToString("；")
+        val suffix = if (details.isEmpty()) "" else "（$details）"
+        return "本机已退出，${warnings.joinToString("；")}$suffix" to true
     }
 }

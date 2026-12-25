@@ -32,6 +32,12 @@ public struct ConsoleRootView: View {
         return consoleStore.selectedTab == .devices || consoleStore.selectedTab == .remoteAssist
     }
 
+    /// 仅在前台且已登录时启动周期心跳同步；切换账号会改变 Key 并立即重新同步。
+    private var accountHeartbeatTaskKey: String? {
+        guard scenePhase == .active, consoleStore.account.signedIn else { return nil }
+        return "\(consoleStore.account.serverUrl)|\(consoleStore.account.username ?? "")"
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             consoleTopBar
@@ -86,14 +92,24 @@ public struct ConsoleRootView: View {
         .onChange(of: shouldEnableLanDiscovery) { _, enabled in
             consoleStore.setLanDiscoveryEnabled(enabled)
         }
-        // 开启局域网自动发现期间每 2.5 秒轻量同步一次本地发现列表，确保同网段新上线主机实时可见。
+        // 开启局域网自动发现期间每 2.5 秒异步拉取一次设备快照，确保同网段新上线主机实时可见且不阻塞主线程。
         .task(id: shouldEnableLanDiscovery) {
             guard shouldEnableLanDiscovery else { return }
-            consoleStore.refreshLocalDevicesOnly()
+            await consoleStore.refreshLocalDevicesOnly()
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(2500))
                 guard !Task.isCancelled else { break }
-                consoleStore.refreshLocalDevicesOnly()
+                await consoleStore.refreshLocalDevicesOnly()
+            }
+        }
+        // 前台活跃且已登录时每 30 秒周期刷新服务端心跳与设备列表；回到前台立即刷新一次，瞬时网络抖动静默重试。
+        .task(id: accountHeartbeatTaskKey) {
+            guard accountHeartbeatTaskKey != nil else { return }
+            await consoleStore.refreshAccountHeartbeatAndDevices(silent: true)
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard !Task.isCancelled, accountHeartbeatTaskKey != nil else { break }
+                await consoleStore.refreshAccountHeartbeatAndDevices(silent: true)
             }
         }
     }

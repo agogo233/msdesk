@@ -5,6 +5,7 @@
 
 pub mod bootstrap;
 pub mod control_rpc;
+mod device_mutations;
 pub mod diagnostics;
 pub mod diagnostics_local;
 pub mod helpers;
@@ -19,7 +20,10 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-use nndesk_application::{directory::DeviceDirectoryService, ports::storage::AppSettings};
+use nndesk_application::{
+    build_more_device_info_items, directory::DeviceDirectoryService, ports::storage::AppSettings,
+};
+use nndesk_domain::{DeviceInfoItem, DeviceInfoKind};
 use nndesk_infrastructure::{DataDirLayout, SqliteDeviceRepository, TomlSettingsStore};
 
 use crate::{
@@ -34,11 +38,12 @@ use crate::{
         port_forward_client::check_local_tcp_port_standalone,
     },
     types::{
-        MobileAccountSnapshot, MobileConnectRequest, MobileDeviceItem, MobileDeviceOs,
-        MobileLinkDiagnosis, MobileLocalPortCheck, MobileMasterKeyProvider,
-        MobileParsedAssistInput, MobilePortForwardListener, MobileRecentPeer, MobileRemoteAppItem,
-        MobileRuntimeConfig, MobileServerProbe, MobileSessionListener, MobileSettings,
-        MobileTerminalListener, MobileToolTarget, MobileTransferListener,
+        MobileAccountSnapshot, MobileConnectRequest, MobileDeviceInfoItem, MobileDeviceItem,
+        MobileDeviceOs, MobileDeviceSnapshotDto, MobileLinkDiagnosis, MobileLocalPortCheck,
+        MobileLogoutResult, MobileMasterKeyProvider, MobileParsedAssistInput,
+        MobilePortForwardListener, MobileRecentPeer, MobileRemoteAppItem, MobileRuntimeConfig,
+        MobileServerProbe, MobileSessionListener, MobileSettings, MobileTerminalListener,
+        MobileToolTarget, MobileTransferListener, default_mobile_device_name,
     },
 };
 
@@ -50,7 +55,7 @@ pub struct MobileCoreRuntime {
     pub(crate) cache_dir: PathBuf,
     pub(crate) client_os: String,
     pub(crate) settings_store: Arc<TomlSettingsStore>,
-    pub(crate) cached_settings: Mutex<AppSettings>,
+    pub(crate) cached_settings: Arc<Mutex<AppSettings>>,
     pub(crate) extra_prefs: Mutex<MobileExtraPrefs>,
     pub(crate) device_repo: Arc<SqliteDeviceRepository>,
     pub(crate) directory: Arc<DeviceDirectoryService>,
@@ -107,6 +112,48 @@ impl MobileCoreRuntime {
         self.tokio_rt.block_on(self.collect_merged_devices())
     }
 
+    /// 异步返回完整设备快照：在 Tokio Reactor 上等待 SQLite 与 LAN 发现，避免宿主线程 `block_on` 卡顿。
+    pub async fn load_device_snapshot_async(
+        self: Arc<Self>,
+    ) -> Result<MobileDeviceSnapshotDto, MobileError> {
+        let rt = Arc::clone(&self);
+        self.spawn_on_tokio(async move { rt.load_device_snapshot_inner().await })
+            .await
+    }
+
+    /// 返回“更多”页只读设备信息：本机固定居首，再列出云端主控与委托控制端。
+    pub fn list_more_devices(&self) -> Vec<MobileDeviceInfoItem> {
+        let local = self.transport_hub.local_peer_address();
+        let configured = self.current_device_name();
+        let local_name = if configured.trim().is_empty() {
+            default_mobile_device_name(&self.client_os).to_owned()
+        } else {
+            configured
+        };
+        let local_item = DeviceInfoItem {
+            endpoint_id: local.endpoint_id.clone(),
+            name: local_name,
+            kind: DeviceInfoKind::LocalController,
+            platform: self.client_os.clone(),
+            online: Some(true),
+            last_seen_at: Some(chrono::Utc::now()),
+            relay_url: local.relay_url.clone(),
+            direct_addrs: local.direct_addrs.clone(),
+            is_local: true,
+            service_mode_summary: None,
+        };
+        let (host_endpoints, controllers) = self.account.more_projection_snapshot();
+        build_more_device_info_items(
+            local_item,
+            std::slice::from_ref(&local.endpoint_id),
+            &host_endpoints,
+            &controllers,
+        )
+        .into_iter()
+        .map(MobileDeviceInfoItem::from)
+        .collect()
+    }
+
     /// 智能拆填单框或剪贴板中的 `nnd1:` 分享口令与 6 位临时 PIN。
     pub fn parse_assist_input(&self, raw_text: String) -> MobileParsedAssistInput {
         parse_assist_input_standalone(raw_text)
@@ -151,6 +198,16 @@ impl MobileCoreRuntime {
     ) -> Result<MobileDeviceItem, MobileError> {
         let rt = Arc::clone(&self);
         self.spawn_on_tokio(async move { rt.rename_device_inner(&device_id, new_name).await })
+            .await
+    }
+
+    /// 重命名本机移动设备：已登录时服务端优先 PATCH，成功后才更新本地设置；未登录时仅本地持久化。
+    pub async fn rename_local_device(
+        self: Arc<Self>,
+        new_name: String,
+    ) -> Result<String, MobileError> {
+        let rt = Arc::clone(&self);
+        self.spawn_on_tokio(async move { rt.account.rename_local_device(new_name).await })
             .await
     }
 
@@ -236,8 +293,8 @@ impl MobileCoreRuntime {
         .await
     }
 
-    /// 退出账号登录并立即从服务端吊销本机免密主控信任。
-    pub async fn logout_account(self: Arc<Self>) -> Result<(), MobileError> {
+    /// 退出账号登录，分别返回本地清理、服务端解绑与令牌注销结果，失败不会被静默忽略。
+    pub async fn logout_account(self: Arc<Self>) -> Result<MobileLogoutResult, MobileError> {
         let rt = Arc::clone(&self);
         self.spawn_on_tokio(async move { rt.logout_account_inner().await })
             .await
@@ -245,6 +302,15 @@ impl MobileCoreRuntime {
 
     /// 立即向自建服刷新本机主控状态并拉取最新受控电脑列表。
     pub async fn sync_account_devices(
+        self: Arc<Self>,
+    ) -> Result<Vec<MobileDeviceItem>, MobileError> {
+        let rt = Arc::clone(&self);
+        self.spawn_on_tokio(async move { rt.sync_account_devices_inner().await })
+            .await
+    }
+
+    /// 前台 30 秒周期同步与恢复钩子；语义上等同安全刷新账号心跳和设备列表。
+    pub async fn refresh_account_heartbeat_and_devices(
         self: Arc<Self>,
     ) -> Result<Vec<MobileDeviceItem>, MobileError> {
         let rt = Arc::clone(&self);
@@ -409,5 +475,311 @@ impl MobileCoreRuntime {
             async move { MobilePortForwardClient::open(rt, target, listener).await },
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use chrono::Utc;
+    use nndesk_application::ports::storage::DeviceRepository;
+    use nndesk_domain::{
+        AccountHostSnapshot, AccountScope, CloudControllerEntry, Device, DeviceOs,
+        EndpointIdentity, MacAddress, WakeOnLanConfig,
+    };
+
+    use super::MobileCoreRuntime;
+    use crate::{
+        account_manager::StoredMobileAccount,
+        error::MobileError,
+        types::{MobileDeviceInfoKind, MobileMasterKeyProvider, MobileRuntimeConfig},
+    };
+
+    #[derive(Default)]
+    struct MemoryKeyProvider {
+        slot: Mutex<Option<Vec<u8>>>,
+    }
+
+    impl MobileMasterKeyProvider for MemoryKeyProvider {
+        fn load_master_key(&self) -> Option<Vec<u8>> {
+            self.slot.lock().unwrap().clone()
+        }
+
+        fn store_master_key(&self, key: Vec<u8>) {
+            *self.slot.lock().unwrap() = Some(key);
+        }
+
+        fn delete_master_key(&self) {
+            *self.slot.lock().unwrap() = None;
+        }
+    }
+
+    fn runtime() -> Arc<MobileCoreRuntime> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = MobileCoreRuntime::create(
+            MobileRuntimeConfig {
+                files_dir: format!("{}", dir.path().join("files").display()),
+                cache_dir: format!("{}", dir.path().join("cache").display()),
+                device_name: "Pixel Test".to_owned(),
+                client_os: Some("android".to_owned()),
+            },
+            Arc::new(MemoryKeyProvider::default()),
+        )
+        .expect("runtime");
+        let _ = dir.keep();
+        rt
+    }
+
+    #[test]
+    fn more_devices_puts_local_phone_first_without_remote_hosts() {
+        let rt = runtime();
+        let items = rt.list_more_devices();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_local);
+        assert_eq!(items[0].kind, MobileDeviceInfoKind::LocalController);
+        assert_eq!(items[0].platform, "android");
+        assert_eq!(items[0].endpoint_id, rt.local_endpoint_id());
+        assert_eq!(items[0].online, Some(true));
+    }
+
+    #[test]
+    fn load_device_snapshot_async_matches_sync_devices_and_more_projection() {
+        let rt = runtime();
+        let snapshot = rt
+            .tokio_rt
+            .block_on(Arc::clone(&rt).load_device_snapshot_async())
+            .expect("async snapshot");
+        assert_eq!(snapshot.devices, rt.list_devices().expect("sync devices"));
+        assert_eq!(snapshot.more_devices, rt.list_more_devices());
+        assert_eq!(snapshot.more_devices.len(), 1);
+        assert!(snapshot.more_devices[0].is_local);
+    }
+
+    #[test]
+    fn configure_device_wol_rejects_out_of_range_port_and_defaults_omitted_to_9() {
+        let rt = runtime();
+        let ep = EndpointIdentity::parse("2".repeat(32)).unwrap();
+        let dev = Device::new("WoL Host", ep, DeviceOs::Windows, Utc::now()).unwrap();
+        rt.tokio_rt
+            .block_on(rt.device_repo.save_device(&dev))
+            .expect("save device");
+        let id = dev.id.to_string();
+        let mac = || Some("aa:bb:cc:dd:ee:ff".to_owned());
+        for bad in [0, 65536, -1] {
+            let err = rt
+                .tokio_rt
+                .block_on(rt.configure_device_wol_inner(&id, mac(), None, Some(bad)))
+                .expect_err("invalid WoL port must be rejected");
+            assert!(
+                matches!(err, MobileError::InvalidArgument { .. }),
+                "expected InvalidArgument for port {bad}, got {err:?}"
+            );
+        }
+        let default_port = rt
+            .tokio_rt
+            .block_on(rt.configure_device_wol_inner(&id, mac(), None, None))
+            .expect("omitted port should default to 9");
+        assert_eq!(default_port.wol_port, Some(9));
+        let max_port = rt
+            .tokio_rt
+            .block_on(rt.configure_device_wol_inner(&id, mac(), None, Some(65535)))
+            .expect("max port should be accepted");
+        assert_eq!(max_port.wol_port, Some(65535));
+    }
+
+    #[test]
+    fn mutation_resolution_prefers_account_device_snapshot_over_shared_local_row() {
+        let rt = runtime();
+        let ep = EndpointIdentity::parse("2".repeat(32)).unwrap();
+        let local = Device::new("Local Name", ep.clone(), DeviceOs::Windows, Utc::now()).unwrap();
+        rt.tokio_rt
+            .block_on(rt.device_repo.save_device(&local))
+            .expect("save local device");
+        let scope = AccountScope::new("https://a.example", "u-a");
+        let wol = WakeOnLanConfig::new(MacAddress::parse("aa:bb:cc:dd:ee:ff").unwrap());
+        let host = AccountHostSnapshot {
+            endpoint_id: ep.clone(),
+            name: "Account Name".to_owned(),
+            os: DeviceOs::Windows,
+            favorite: true,
+            wol: Some(wol),
+            relay_url: None,
+            direct_addrs: Vec::new(),
+            online: true,
+            last_seen_at: Some(Utc::now()),
+        };
+        rt.tokio_rt
+            .block_on(
+                rt.device_repo
+                    .upsert_single_account_host(&scope, &host, Utc::now()),
+            )
+            .expect("upsert account host");
+        {
+            let mut guard = rt.account.state.lock().unwrap();
+            guard.session = Some(StoredMobileAccount {
+                server_url: "https://a.example".to_owned(),
+                user_id: Some("u-a".to_owned()),
+                username: "kong".to_owned(),
+                token: "token-a".to_owned(),
+                relay_url: None,
+                relay_quic_port: None,
+                relay_stun_ports: None,
+                relay_quic_cert_pem: None,
+                legacy_server_mode: false,
+                synced_host_count: 1,
+                last_synced_unix_secs: None,
+                trusted_host_endpoints: vec![ep.as_str().to_owned()],
+            });
+        }
+
+        let context = rt.tokio_rt.block_on(rt.account.capture_operation_context());
+        let (resolved, resolved_scope) = rt
+            .tokio_rt
+            .block_on(rt.resolve_device_for_mutation(local.id, &context))
+            .expect("resolve scoped device");
+        assert_eq!(resolved_scope.as_ref(), Some(&scope));
+        assert_eq!(resolved.name, "Account Name");
+        assert!(resolved.favorite);
+        assert_eq!(resolved.wol.as_ref().map(|wol| wol.port), Some(9));
+
+        let stored_local = rt
+            .tokio_rt
+            .block_on(rt.device_repo.get_device(local.id))
+            .expect("load local")
+            .expect("local row preserved");
+        assert_eq!(stored_local.name, "Local Name");
+        assert!(!stored_local.favorite);
+        assert!(stored_local.wol.is_none());
+    }
+
+    #[test]
+    fn more_devices_folds_delegated_desktop_and_keeps_unpaired_controllers() {
+        let rt = runtime();
+        let host_b = EndpointIdentity::parse("b".repeat(32)).unwrap();
+        let delegated = CloudControllerEntry {
+            endpoint_id: EndpointIdentity::parse("d".repeat(32)).unwrap(),
+            name: "Linked Desktop".to_owned(),
+            platform: "windows".to_owned(),
+            client_kind: Some("desktop".to_owned()),
+            host_endpoint_id: Some(host_b.clone()),
+            online: true,
+            last_seen_at: Some(Utc::now()),
+            relay_url: None,
+            direct_addrs: Vec::new(),
+        };
+        let browser = CloudControllerEntry {
+            endpoint_id: EndpointIdentity::parse("e".repeat(32)).unwrap(),
+            name: "Browser Tab".to_owned(),
+            platform: "web".to_owned(),
+            client_kind: Some("web".to_owned()),
+            host_endpoint_id: None,
+            online: true,
+            last_seen_at: Some(Utc::now()),
+            relay_url: None,
+            direct_addrs: Vec::new(),
+        };
+        {
+            let mut guard = rt.account.state.lock().unwrap();
+            guard.cloud_host_endpoints = vec![host_b];
+            guard.cloud_controllers = vec![delegated, browser.clone()];
+        }
+        let items = rt.list_more_devices();
+        assert!(items[0].is_local);
+        assert!(!items.iter().any(|item| item.name == "Linked Desktop"));
+        assert!(items.iter().any(|item| {
+            item.endpoint_id == browser.endpoint_id.as_str()
+                && item.kind == MobileDeviceInfoKind::BrowserController
+        }));
+        let _ = browser;
+    }
+
+    fn signed_in_session() -> StoredMobileAccount {
+        StoredMobileAccount {
+            server_url: "https://a.example".to_string(),
+            user_id: Some("u-a".to_string()),
+            username: "kong".to_string(),
+            token: "token-a".to_string(),
+            relay_url: None,
+            relay_quic_port: None,
+            relay_stun_ports: None,
+            relay_quic_cert_pem: None,
+            legacy_server_mode: false,
+            synced_host_count: 1,
+            last_synced_unix_secs: None,
+            trusted_host_endpoints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn signed_in_mutations_never_fall_back_to_global_local_row() {
+        let rt = runtime();
+        let ep = EndpointIdentity::parse("3".repeat(32)).unwrap();
+        let local = Device::new("Local Only", ep, DeviceOs::Windows, Utc::now()).unwrap();
+        rt.tokio_rt
+            .block_on(rt.device_repo.save_device(&local))
+            .expect("save local row");
+        {
+            let mut guard = rt.account.state.lock().unwrap();
+            guard.session = Some(signed_in_session());
+        }
+        let id = local.id.to_string();
+        let mac = Some("aa:bb:cc:dd:ee:ff".to_string());
+
+        let rename = rt
+            .tokio_rt
+            .block_on(rt.rename_device_inner(&id, "Hacked".to_string()));
+        assert!(matches!(rename, Err(MobileError::NotFound { .. })));
+        let favorite = rt
+            .tokio_rt
+            .block_on(rt.set_device_favorite_inner(&id, true));
+        assert!(matches!(favorite, Err(MobileError::NotFound { .. })));
+        let wol = rt
+            .tokio_rt
+            .block_on(rt.configure_device_wol_inner(&id, mac, None, None));
+        assert!(matches!(wol, Err(MobileError::NotFound { .. })));
+        let wake = rt.tokio_rt.block_on(rt.wake_device_inner(&id));
+        assert!(matches!(wake, Err(MobileError::NotFound { .. })));
+        let delete = rt.tokio_rt.block_on(rt.delete_device_inner(&id));
+        assert!(matches!(delete, Err(MobileError::NotFound { .. })));
+
+        let preserved = rt
+            .tokio_rt
+            .block_on(rt.device_repo.get_device(local.id))
+            .expect("read local row")
+            .expect("local row must remain untouched");
+        assert_eq!(preserved.name, "Local Only");
+        assert!(!preserved.favorite);
+        assert!(preserved.wol.is_none());
+    }
+
+    #[test]
+    fn signed_out_mutations_ignore_unlinked_account_only_rows() {
+        let rt = runtime();
+        let ep = EndpointIdentity::parse("4".repeat(32)).unwrap();
+        let account_only = Device::new("Account Only", ep, DeviceOs::Windows, Utc::now()).unwrap();
+        rt.tokio_rt
+            .block_on(rt.device_repo.save_device(&account_only))
+            .expect("save row");
+        rt.tokio_rt
+            .block_on(rt.device_repo.set_device_provenance(
+                account_only.id,
+                nndesk_domain::LocalDeviceProvenance::AccountOnly,
+            ))
+            .expect("mark account-only");
+
+        let id = account_only.id.to_string();
+        let rename = rt
+            .tokio_rt
+            .block_on(rt.rename_device_inner(&id, "Hacked".to_string()));
+        assert!(matches!(rename, Err(MobileError::NotFound { .. })));
+        let delete = rt.tokio_rt.block_on(rt.delete_device_inner(&id));
+        assert!(matches!(delete, Err(MobileError::NotFound { .. })));
+        let preserved = rt
+            .tokio_rt
+            .block_on(rt.device_repo.get_device(account_only.id))
+            .expect("read row")
+            .expect("row remains");
+        assert_eq!(preserved.name, "Account Only");
     }
 }
