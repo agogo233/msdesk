@@ -812,7 +812,19 @@ impl VramLoopState {
                     reply,
                     deadline,
                     cancelled,
+                    expected_recovery_generation,
                 } => {
+                    if expected_recovery_generation.is_some_and(|expected| {
+                        self.counters.runtime_recovery_generation() != expected
+                    }) {
+                        let _ = reply.try_send((
+                            command_id,
+                            Err(AppError::Conflict(
+                                "运行期显示恢复已推进，跳过过期的自动纠偏切屏".to_owned(),
+                            )),
+                        ));
+                        continue;
+                    }
                     self.missing_display_retries = 0;
                     self.missing_display_retry_since = None;
                     let previous_display_id = self.active_display_id.load(Ordering::Acquire);

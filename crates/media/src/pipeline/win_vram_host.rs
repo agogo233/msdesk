@@ -775,8 +775,8 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                 let gdi_display_id = gdi.selected_display_id();
                 let pending = state.pending_display_switch.take();
                 if pending.is_none() {
-                    ctx.active_display_id
-                        .store(gdi_display_id, Ordering::Release);
+                    // 必须在 Release 发布新 active_display_id 之前记录恢复事件与代次，
+                    // 确保观测到新显示 ID 的 ABR 线程必定同步看到新 recovery_generation 与事件。
                     if gdi_display_id != display_id
                         && let Some(name) = target_device_name
                             .as_deref()
@@ -789,6 +789,8 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                             name,
                         );
                     }
+                    ctx.active_display_id
+                        .store(gdi_display_id, Ordering::Release);
                 }
                 let initial_display_id = pending
                     .as_ref()

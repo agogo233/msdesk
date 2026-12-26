@@ -946,7 +946,22 @@ impl HostMediaRunner {
     /// 等待首个真实采集帧确认切屏、复位旧光标状态，并返回该帧的实际显示器 ID（最长 2000ms）。
     /// 保留旧 `switch_display` 给迁移期调用方，新调用方不应再依赖共享确认原子。
     pub fn switch_display_confirmed(&self, display_id: u16) -> Result<u16, AppError> {
-        self.switch_display_confirmed_with_timeout(display_id, DISPLAY_SWITCH_CONFIRM_TIMEOUT)
+        self.switch_display_confirmed_inner(display_id, DISPLAY_SWITCH_CONFIRM_TIMEOUT, None)
+    }
+
+    /// 携带运行期显示恢复代次围栏的确认切屏入口（专供自动 ABR 纠偏切屏使用）。
+    /// 若媒体线程执行时 `runtime_recovery_generation()` 已推进至其他代次，则立即返回
+    /// `AppError::Conflict` 且绝不触发底层 `select_display`。
+    pub fn switch_display_confirmed_if_recovery_gen(
+        &self,
+        display_id: u16,
+        expected_recovery_generation: u64,
+    ) -> Result<u16, AppError> {
+        self.switch_display_confirmed_inner(
+            display_id,
+            DISPLAY_SWITCH_CONFIRM_TIMEOUT,
+            Some(expected_recovery_generation),
+        )
     }
 
     /// 在调用方指定期限内确认切屏；超时或提前返回会取消媒体侧等待并回滚到上次确认显示器。
@@ -955,6 +970,16 @@ impl HostMediaRunner {
         &self,
         display_id: u16,
         timeout: Duration,
+    ) -> Result<u16, AppError> {
+        self.switch_display_confirmed_inner(display_id, timeout, None)
+    }
+
+    /// 统一发送 `SwitchDisplayConfirmed` 并按独立命令 ID 等待结果，可选携带恢复代次围栏。
+    fn switch_display_confirmed_inner(
+        &self,
+        display_id: u16,
+        timeout: Duration,
+        expected_recovery_generation: Option<u64>,
     ) -> Result<u16, AppError> {
         let command_id = self.next_command_id.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = bounded(1);
@@ -969,6 +994,7 @@ impl HostMediaRunner {
                     reply: reply_tx,
                     deadline,
                     cancelled,
+                    expected_recovery_generation,
                 },
                 deadline.saturating_duration_since(Instant::now()),
             )
@@ -983,6 +1009,17 @@ impl HostMediaRunner {
     /// 返回当前管线最近真实采集帧的 `(display_id, width, height)`，供宿主机检测显示分辨率静默漂移。
     pub fn captured_display_dimensions(&self) -> Option<(u16, u32, u32)> {
         self.counters.captured_dimensions()
+    }
+
+    /// 读取当前运行期显示恢复代次，供自动 ABR 纠偏在投递切屏命令前构造代次围栏。
+    pub fn runtime_recovery_generation(&self) -> u64 {
+        self.counters.runtime_recovery_generation()
+    }
+
+    /// 仅当待消费恢复事件代次匹配时清空事件槽位，避免误丢弃并发新到达的下一代恢复事件。
+    pub fn clear_runtime_display_recovery_if_generation(&self, expected_generation: u64) -> bool {
+        self.counters
+            .clear_runtime_display_recovery_if_generation(expected_generation)
     }
 
     /// 无副作用查看待消费的运行期按设备名恢复重编号事件，供 ABR 快速路径判断是否需要获取操作锁。
@@ -1005,12 +1042,12 @@ impl HostMediaRunner {
         previous_display_id: u16,
         recovered_display_id: u16,
         device_name: impl Into<String>,
-    ) {
+    ) -> u64 {
         self.counters.record_runtime_display_recovery(
             previous_display_id,
             recovered_display_id,
             device_name,
-        );
+        )
     }
 
     /// 返回当前管线统计快照。
@@ -2170,9 +2207,8 @@ impl HostLoopState {
         ) {
             Ok(capturer) => {
                 let matched_id = capturer.selected_display_id();
-                self.active_display_id = matched_id;
-                self.shared_active_display_id
-                    .store(matched_id, Ordering::Release);
+                // 必须在 Release 发布新 active_display_id 之前记录恢复事件与代次，
+                // 避免读端看到新显示 ID 时漏看恢复事件或持有旧 recovery_generation。
                 if matched_id != previous_display_id
                     && let Some(name) = current_device_name
                         .as_deref()
@@ -2185,6 +2221,9 @@ impl HostLoopState {
                         name,
                     );
                 }
+                self.active_display_id = matched_id;
+                self.shared_active_display_id
+                    .store(matched_id, Ordering::Release);
                 self.capturer = Box::new(capturer);
                 *self
                     .capture_backend_label
@@ -2329,7 +2368,19 @@ impl HostLoopState {
                     reply,
                     deadline,
                     cancelled,
+                    expected_recovery_generation,
                 } => {
+                    if expected_recovery_generation.is_some_and(|expected| {
+                        self.counters.runtime_recovery_generation() != expected
+                    }) {
+                        let _ = reply.try_send((
+                            command_id,
+                            Err(AppError::Conflict(
+                                "运行期显示恢复已推进，跳过过期的自动纠偏切屏".to_owned(),
+                            )),
+                        ));
+                        continue;
+                    }
                     #[cfg(windows)]
                     {
                         self.missing_display_retries = 0;

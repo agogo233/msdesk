@@ -70,6 +70,7 @@ pub struct RuntimeDisplayRecoveryEvent {
     pub recovered_display_id: u16,
     pub device_name: String,
     pub runner_instance_id: u64,
+    pub recovery_generation: u64,
 }
 
 /// 被控端可选编码背压探针钩子：当下游网络发送队列拥塞时返回 `true`，提示采集环暂缓冗余 P 帧编码。
@@ -195,6 +196,9 @@ pub enum HostPipelineCommand {
         deadline: Instant,
         /// 调用方超时或放弃等待时置位，唤醒媒体线程回滚到上次确认显示器。
         cancelled: Arc<AtomicBool>,
+        /// 自动 ABR 纠偏切屏携带的期望恢复代次；为 `Some(gen)` 且与运行器当前代次不一致时
+        /// 立即返回 `AppError::Conflict` 且不触发底层 `select_display`。
+        expected_recovery_generation: Option<u64>,
     },
     /// 在采集线程内应用光标形态，仅当前命令的回复通道接收真实结果或结构化错误。
     SetCursorCaptureMode {

@@ -708,7 +708,19 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                     reply,
                     deadline,
                     cancelled,
+                    expected_recovery_generation,
                 } => {
+                    if expected_recovery_generation.is_some_and(|expected| {
+                        ctx.counters.runtime_recovery_generation() != expected
+                    }) {
+                        let _ = reply.try_send((
+                            command_id,
+                            Err(AppError::Conflict(
+                                "运行期显示恢复已推进，跳过过期的自动纠偏切屏".to_owned(),
+                            )),
+                        ));
+                        continue;
+                    }
                     let previous_display_id = st.active_display_id;
                     let result = st.prepare_confirmed_display_switch(&mut ctx, display_id);
                     let pending = PendingDisplaySwitch {

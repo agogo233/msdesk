@@ -881,7 +881,7 @@ pub(super) fn effective_primary_display_id(
         )
 }
 
-/// 运行期按设备名透明恢复产生合法重编号后，在 ABR 发纠偏切屏前完成编排器、光标路由与观看端协商对账的参数包。
+/// 运行期按设备名透明恢复产生合法重编号后，在 ABR 发纠偏切屏前完成拓扑、注入器、编排器、光标路由与观看端协商对账的参数包。
 pub(crate) struct RuntimeDisplayRecoveryReconcileArgs<'a> {
     pub(crate) runner_op_lock: &'a tokio::sync::Mutex<()>,
     pub(crate) orchestrator: &'a HostSessionOrchestrator,
@@ -890,14 +890,33 @@ pub(crate) struct RuntimeDisplayRecoveryReconcileArgs<'a> {
     pub(crate) streams: &'a super::SubordinateDisplayMap,
     pub(crate) webrtc_slot: &'a WebRtcSessionSlot,
     pub(crate) peer: &'a Arc<IrohPeerTransport>,
+    pub(crate) sync_state: &'a mut SessionTopologySyncState,
+    pub(crate) injector: &'a Arc<Mutex<Box<dyn InputInjector>>>,
+    pub(crate) allow_live_enumerate: bool,
+    pub(crate) cancel: &'a CancellationToken,
+    pub(crate) pending_recovery_negotiation: &'a mut Option<(u64, u16)>,
 }
 
-/// 在 `sync_runner_switch_state` 之前消费待对账的运行期按设备名恢复重编号事件。
+/// 在短锁内按匹配代次清空待对账恢复事件，防止误删并发新到达的下一代恢复事件。
+fn clear_recovery_event_if_generation(
+    media_runner: &Mutex<Option<HostMediaRunner>>,
+    expected_generation: u64,
+) {
+    let guard = media_runner.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(runner) = guard.as_ref() {
+        runner.clear_runtime_display_recovery_if_generation(expected_generation);
+    }
+}
+
+/// 在 `sync_runner_switch_state` 之前消费待对账的运行期按设备名恢复重编号事件，
+/// 并在发送失败时于后续 ABR tick 自动重试 `NegotiateStream`。
 ///
 /// 设计约束：
-/// - 快速路径仅短锁 peek，无事件时不争用 `runner_op_lock`；
-/// - 持锁后再次核对 `runner_instance_id`、`live_active_display_id` 与编排器旧 ID，
-///   任何运行器替换或更新显式切屏都会使过期事件直接丢弃而不覆写新目标；
+/// - 快速路径仅短锁 peek，无事件且无待重试协商时不争用 `runner_op_lock`；
+/// - 持锁后始终以 peek 方式核对 `runner_instance_id`、`live_active_display_id` 与编排器旧 ID，
+///   仅在按匹配代次提交或判定过期后才清除事件槽位；
+/// - 必须在 `confirm_active_display_if_matches` 前刷新并提交匹配设备身份的最新拓扑，
+///   确保重新计算出的 `NegotiateStream` 与注入器映射使用新拓扑而非旧尺寸/旧坐标；
 /// - 不持有任何 `std::sync::MutexGuard` 跨越 `.await`。
 pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
     args: RuntimeDisplayRecoveryReconcileArgs<'_>,
@@ -912,7 +931,7 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
         .as_ref()
         .and_then(HostMediaRunner::peek_runtime_display_recovery)
         .is_some();
-    if !has_event {
+    if !has_event && args.pending_recovery_negotiation.is_none() {
         return false;
     }
     let _runner_guard = args.runner_op_lock.lock().await;
@@ -920,24 +939,62 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
         let guard = args.media_runner.lock().unwrap_or_else(|p| p.into_inner());
         let event = guard
             .as_ref()
-            .and_then(HostMediaRunner::take_runtime_display_recovery);
+            .and_then(HostMediaRunner::peek_runtime_display_recovery);
         let runner_info = guard.as_ref().map(|runner| {
             (
                 runner.instance_id(),
                 runner.active_display_id(),
                 runner.capture_backend_label().unwrap_or(""),
+                runner.runtime_recovery_generation(),
             )
         });
         (event, runner_info)
     };
-    let (Some(event), Some((runner_instance_id, live_active_display_id, backend_label))) =
-        (event, runner_info)
+    let Some(event) = event else {
+        if let Some((pending_gen, pending_display_id)) = *args.pending_recovery_negotiation {
+            let live_gen = runner_info.map(|info| info.3);
+            if live_gen != Some(pending_gen) {
+                *args.pending_recovery_negotiation = None;
+                return false;
+            }
+            let Some(neg) = args
+                .orchestrator
+                .session_negotiated_if_active_display(args.session_id, pending_display_id)
+            else {
+                *args.pending_recovery_negotiation = None;
+                return false;
+            };
+            let msg = ControlMessage::NegotiateStream(neg);
+            match args
+                .webrtc_slot
+                .send_control_prefer_p2p(args.peer, &msg)
+                .await
+            {
+                Ok(()) => {
+                    *args.pending_recovery_negotiation = None;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %args.session_id,
+                        display_id = pending_display_id,
+                        recovery_generation = pending_gen,
+                        error = %err,
+                        "桌面被控端重试发送运行期显示恢复协商失败，保留待重试状态"
+                    );
+                }
+            }
+        }
+        return false;
+    };
+    let Some((runner_instance_id, live_active_display_id, backend_label, _live_recovery_gen)) =
+        runner_info
     else {
         return false;
     };
     if runner_instance_id != event.runner_instance_id
         || live_active_display_id != event.recovered_display_id
     {
+        clear_recovery_event_if_generation(args.media_runner, event.recovery_generation);
         debug!(
             session_id = %args.session_id,
             event_instance_id = event.runner_instance_id,
@@ -945,21 +1002,126 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
             event_recovered_id = event.recovered_display_id,
             live_active_display_id,
             device_name = %event.device_name,
+            recovery_generation = event.recovery_generation,
             "桌面被控端跳过过期的运行期显示恢复重编号事件"
         );
         return false;
+    }
+    if args.orchestrator.active_display_id(args.session_id) != Some(event.previous_display_id) {
+        clear_recovery_event_if_generation(args.media_runner, event.recovery_generation);
+        debug!(
+            session_id = %args.session_id,
+            previous_display_id = event.previous_display_id,
+            recovered_display_id = event.recovered_display_id,
+            device_name = %event.device_name,
+            recovery_generation = event.recovery_generation,
+            "桌面被控端运行期显示恢复重编号事件已被更新显式切屏取代，保留当前目标"
+        );
+        return false;
+    }
+    // 在 confirm_active_display_if_matches 之前刷新并核对拓扑，确保新协商与注入器使用新拓扑。
+    let (base_gen, _) = args.orchestrator.displays_with_generation();
+    let refreshed = if let Some(enumerate) = args.orchestrator.display_enumerator() {
+        tokio::task::spawn_blocking(move || enumerate())
+            .await
+            .unwrap_or_default()
+    } else if args.allow_live_enumerate {
+        tokio::task::spawn_blocking(|| CaptureFactory::enumerate_displays().unwrap_or_default())
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let descriptors = SessionTopologySyncState::probe_descriptors(&refreshed);
+    if !descriptors.is_empty() && !args.cancel.is_cancelled() {
+        let expected_name = event.device_name.trim();
+        let topology_matches = descriptors.iter().any(|d| {
+            d.id == event.recovered_display_id && d.name.trim().eq_ignore_ascii_case(expected_name)
+        });
+        if topology_matches {
+            let _ = args.sync_state.commit_probe(
+                args.orchestrator,
+                args.session_id,
+                base_gen,
+                descriptors,
+            );
+            if let Some(pending) = args
+                .sync_state
+                .pending_delivery(args.orchestrator, args.session_id)
+            {
+                let cur_gen = pending.generation;
+                let pending_displays = pending.displays;
+                if pending.sync_injector {
+                    let mut applied_injector = false;
+                    {
+                        let mut injector = args.injector.lock().unwrap_or_else(|p| p.into_inner());
+                        if !args.cancel.is_cancelled()
+                            && args
+                                .orchestrator
+                                .session_has_topology(args.session_id, cur_gen)
+                        {
+                            let infos = descriptors_to_display_infos(&pending_displays);
+                            if pending.reset_injector_topology {
+                                injector.reset_display_topology(infos);
+                            } else {
+                                injector.update_displays(infos);
+                            }
+                            applied_injector = true;
+                        }
+                    }
+                    if applied_injector
+                        && !args.cancel.is_cancelled()
+                        && args
+                            .orchestrator
+                            .session_has_topology(args.session_id, cur_gen)
+                    {
+                        args.sync_state.mark_injector_synced(cur_gen);
+                    }
+                }
+                if !args.cancel.is_cancelled()
+                    && args
+                        .orchestrator
+                        .session_has_topology(args.session_id, cur_gen)
+                {
+                    let topo_msg = ControlMessage::DisplayTopology(pending_displays);
+                    match args
+                        .webrtc_slot
+                        .send_control_prefer_p2p(args.peer, &topo_msg)
+                        .await
+                    {
+                        Ok(()) => args.sync_state.mark_delivered(cur_gen),
+                        Err(err) => tracing::warn!(
+                            session_id = %args.session_id,
+                            generation = cur_gen,
+                            error = %err,
+                            "桌面被控端发送运行期显示恢复刷新拓扑失败，交由后续 ABR tick 重试"
+                        ),
+                    }
+                }
+            }
+        } else {
+            tracing::warn!(
+                session_id = %args.session_id,
+                recovered_display_id = event.recovered_display_id,
+                device_name = %event.device_name,
+                recovery_generation = event.recovery_generation,
+                "桌面被控端运行期显示恢复探测到的最新拓扑与目标设备名不匹配，跳过覆盖拓扑但继续对账活跃显示 ID"
+            );
+        }
     }
     let Some(latest_neg) = args.orchestrator.confirm_active_display_if_matches(
         args.session_id,
         event.previous_display_id,
         event.recovered_display_id,
     ) else {
+        clear_recovery_event_if_generation(args.media_runner, event.recovery_generation);
         debug!(
             session_id = %args.session_id,
             previous_display_id = event.previous_display_id,
             recovered_display_id = event.recovered_display_id,
             device_name = %event.device_name,
-            "桌面被控端运行期显示恢复重编号事件已被更新显式切屏取代，保留当前目标"
+            recovery_generation = event.recovery_generation,
+            "桌面被控端运行期显示恢复在拓扑刷新期间已被更新显式切屏取代，保留当前目标"
         );
         return false;
     };
@@ -983,10 +1145,12 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
             .orchestrator
             .session_negotiated_if_active_display(args.session_id, event.recovered_display_id)
         else {
+            clear_recovery_event_if_generation(args.media_runner, event.recovery_generation);
             debug!(
                 session_id = %args.session_id,
                 recovered_display_id = event.recovered_display_id,
                 device_name = %event.device_name,
+                recovery_generation = event.recovery_generation,
                 "桌面被控端运行期显示恢复在退订副屏期间已被更新切屏取代，跳过光标暂存与过期协商发送"
             );
             return false;
@@ -1000,19 +1164,40 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
             event.runner_instance_id,
             backend_label,
         );
+    clear_recovery_event_if_generation(args.media_runner, event.recovery_generation);
     let msg = ControlMessage::NegotiateStream(current_neg);
-    let _ = args
+    match args
         .webrtc_slot
         .send_control_prefer_p2p(args.peer, &msg)
-        .await;
-    tracing::warn!(
-        session_id = %args.session_id,
-        previous_display_id = event.previous_display_id,
-        recovered_display_id = event.recovered_display_id,
-        device_name = %event.device_name,
-        cursor_reconciled,
-        "桌面被控端运行期按设备名透明恢复产生合法重编号，已对账编排器、光标路由与观看端协商，避免误切回旧数字 ID"
-    );
+        .await
+    {
+        Ok(()) => {
+            *args.pending_recovery_negotiation = None;
+            tracing::warn!(
+                session_id = %args.session_id,
+                previous_display_id = event.previous_display_id,
+                recovered_display_id = event.recovered_display_id,
+                device_name = %event.device_name,
+                recovery_generation = event.recovery_generation,
+                cursor_reconciled,
+                "桌面被控端运行期按设备名透明恢复产生合法重编号，已对账拓扑、编排器、光标路由与观看端协商，避免误切回旧数字 ID"
+            );
+        }
+        Err(err) => {
+            *args.pending_recovery_negotiation =
+                Some((event.recovery_generation, event.recovered_display_id));
+            tracing::warn!(
+                session_id = %args.session_id,
+                previous_display_id = event.previous_display_id,
+                recovered_display_id = event.recovered_display_id,
+                device_name = %event.device_name,
+                recovery_generation = event.recovery_generation,
+                cursor_reconciled,
+                error = %err,
+                "桌面被控端运行期显示恢复发送 NegotiateStream 失败，已登记待重试协商"
+            );
+        }
+    }
     true
 }
 
@@ -1027,12 +1212,13 @@ pub(crate) struct AbrSwitchConfirmArgs<'a> {
     pub(crate) peer: &'a Arc<IrohPeerTransport>,
 }
 
-/// 在持有 `runner_op_lock` 下复核目标有效性后执行桌面被控端 ABR 确认切屏。
+/// 在持有 `runner_op_lock` 下复核目标有效性及运行期显示恢复代次围栏后执行桌面被控端 ABR 确认切屏。
 pub(crate) async fn run_locked_abr_display_switch_confirm(
     args: AbrSwitchConfirmArgs<'_>,
     target_display: u16,
     pending_display_switch: &mut Option<u16>,
     display_switch_retries: &mut u8,
+    observed_recovery_generation: u64,
 ) {
     let _runner_guard = args.runner_op_lock.lock().await;
     if args
@@ -1051,12 +1237,32 @@ pub(crate) async fn run_locked_abr_display_switch_confirm(
         );
         return;
     }
-    let current_runner_display = args
-        .media_runner
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_ref()
-        .map(HostMediaRunner::active_display_id);
+    let (current_runner_display, live_recovery_gen, has_pending_recovery) = {
+        let guard = args.media_runner.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            Some(runner) => (
+                Some(runner.active_display_id()),
+                Some(runner.runtime_recovery_generation()),
+                runner.peek_runtime_display_recovery().is_some(),
+            ),
+            None => (None, None, false),
+        }
+    };
+    if has_pending_recovery || live_recovery_gen != Some(observed_recovery_generation) {
+        if *pending_display_switch == Some(target_display) {
+            *pending_display_switch = None;
+            *display_switch_retries = 0;
+        }
+        debug!(
+            session_id = %args.session_id,
+            display_id = target_display,
+            observed_recovery_generation,
+            live_recovery_gen = ?live_recovery_gen,
+            has_pending_recovery,
+            "桌面被控端 ABR 切屏检测到运行期显示恢复事件或代次推进，跳过过期自动纠偏切屏"
+        );
+        return;
+    }
     if current_runner_display == Some(target_display)
         && !args
             .streams
@@ -1083,7 +1289,11 @@ pub(crate) async fn run_locked_abr_display_switch_confirm(
     *display_switch_retries = display_switch_retries.saturating_add(1);
     match args
         .streams
-        .confirm_primary_display_switch(target_display, "")
+        .confirm_primary_display_switch_with_recovery_fence(
+            target_display,
+            "",
+            Some(observed_recovery_generation),
+        )
         .await
     {
         Ok(actual_display_id) => {
@@ -1172,6 +1382,7 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
         let mut display_switch_retries = 0u8;
         let mut last_runner_instance_id: Option<u64> = None;
         let mut request_primary_idr_next_tick = false;
+        let mut pending_recovery_negotiation: Option<(u64, u16)> = None;
         loop {
             tokio::select! {
                 _ = cancel_abr.cancelled() => break,
@@ -1187,6 +1398,11 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                             streams: &streams,
                             webrtc_slot: &webrtc_slot,
                             peer: &peer_abr,
+                            sync_state: &mut sync_state,
+                            injector: &injector,
+                            allow_live_enumerate: true,
+                            cancel: &cancel_abr,
+                            pending_recovery_negotiation: &mut pending_recovery_negotiation,
                         },
                         &mut last_active_display,
                         &mut pending_display_switch,
@@ -1204,62 +1420,71 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                     let mut switch_to_confirm = None;
                     let mut confirmed_display_to_publish = None;
                     let mut rollback_target = None;
+                    let mut observed_recovery_generation = 0u64;
                     let (is_deferred_recovery, captured_dims, effective_primary_id) = {
                         let runner_guard = runner_abr.lock().unwrap_or_else(|p| p.into_inner());
-                        let current_runner = runner_guard
-                            .as_ref()
-                            .map(|runner| (runner.instance_id(), runner.active_display_id()));
-                        sync_runner_switch_state(
-                            &mut last_runner_instance_id,
-                            &mut pending_display_switch,
-                            &mut display_switch_retries,
-                            current_runner,
-                            current_active,
-                        );
-                        let cursor_route_diverged = current_active.is_some_and(|target| {
-                            streams.primary_cursor_route_needs_recovery(target)
-                        });
-                        if cursor_route_diverged
-                            && display_switch_retries < MAX_DISPLAY_SWITCH_RETRIES
-                            && pending_display_switch.is_none()
-                            && let Some(target) = current_active
-                        {
-                            pending_display_switch = Some(target);
-                        }
-                        if let Some(target_display) = pending_display_switch
-                            && let Some(runner) = runner_guard.as_ref()
-                        {
-                            let action = if cursor_route_diverged
-                                && display_switch_retries < MAX_DISPLAY_SWITCH_RETRIES
-                            {
-                                // 真实采集已到目标但光标仍绑定旧屏时必须重新确认并建立新待办，
-                                // 不能按 display_switch_action 的 Confirmed 分支只请求 IDR 后清待办。
-                                DisplaySwitchAction::Send
-                            } else {
-                                display_switch_action(
-                                    runner.active_display_id(),
-                                    target_display,
-                                    display_switch_retries,
+                        let (current_runner, has_pending_runtime_recovery) =
+                            runner_guard.as_ref().map_or((None, false), |runner| {
+                                observed_recovery_generation =
+                                    runner.runtime_recovery_generation();
+                                (
+                                    Some((runner.instance_id(), runner.active_display_id())),
+                                    runner.peek_runtime_display_recovery().is_some(),
                                 )
-                            };
-                            match action {
-                                DisplaySwitchAction::Confirmed => {
-                                    runner.request_idr();
-                                    confirmed_display_to_publish = Some(target_display);
-                                }
-                                DisplaySwitchAction::Exhausted => {
-                                    rollback_target =
-                                        Some((target_display, runner.active_display_id()));
-                                }
-                                DisplaySwitchAction::Send => {
-                                    switch_to_confirm = Some(target_display);
-                                }
-                            }
-                            settle_display_switch(
-                                action,
+                            });
+                        if !has_pending_runtime_recovery {
+                            sync_runner_switch_state(
+                                &mut last_runner_instance_id,
                                 &mut pending_display_switch,
                                 &mut display_switch_retries,
+                                current_runner,
+                                current_active,
                             );
+                            let cursor_route_diverged = current_active.is_some_and(|target| {
+                                streams.primary_cursor_route_needs_recovery(target)
+                            });
+                            if cursor_route_diverged
+                                && display_switch_retries < MAX_DISPLAY_SWITCH_RETRIES
+                                && pending_display_switch.is_none()
+                                && let Some(target) = current_active
+                            {
+                                pending_display_switch = Some(target);
+                            }
+                            if let Some(target_display) = pending_display_switch
+                                && let Some(runner) = runner_guard.as_ref()
+                            {
+                                let action = if cursor_route_diverged
+                                    && display_switch_retries < MAX_DISPLAY_SWITCH_RETRIES
+                                {
+                                    // 真实采集已到目标但光标仍绑定旧屏时必须重新确认并建立新待办，
+                                    // 不能按 display_switch_action 的 Confirmed 分支只请求 IDR 后清待办。
+                                    DisplaySwitchAction::Send
+                                } else {
+                                    display_switch_action(
+                                        runner.active_display_id(),
+                                        target_display,
+                                        display_switch_retries,
+                                    )
+                                };
+                                match action {
+                                    DisplaySwitchAction::Confirmed => {
+                                        runner.request_idr();
+                                        confirmed_display_to_publish = Some(target_display);
+                                    }
+                                    DisplaySwitchAction::Exhausted => {
+                                        rollback_target =
+                                            Some((target_display, runner.active_display_id()));
+                                    }
+                                    DisplaySwitchAction::Send => {
+                                        switch_to_confirm = Some(target_display);
+                                    }
+                                }
+                                settle_display_switch(
+                                    action,
+                                    &mut pending_display_switch,
+                                    &mut display_switch_retries,
+                                );
+                            }
                         }
                         if request_primary_idr_next_tick {
                             if let Some(runner) = runner_guard.as_ref() {
@@ -1354,6 +1579,7 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                             target_display,
                             &mut pending_display_switch,
                             &mut display_switch_retries,
+                            observed_recovery_generation,
                         )
                         .await;
                     }

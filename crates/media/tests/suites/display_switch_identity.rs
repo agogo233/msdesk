@@ -904,19 +904,29 @@ fn runtime_gdi_recovery_preserves_named_device_and_refuses_id_fallback() {
     assert_eq!(unnamed.id, 0);
 }
 
-/// B8 回归：`SharedHostCounters` / `HostMediaRunner` 记录运行期按设备名透明恢复事件时
-/// 必须绑定所属 `runner.instance_id()`、忽略 `0 -> 0` 和空白设备名，并在 `take_runtime_display_recovery()` 后清空。
+/// B8 / B8.1 回归：`SharedHostCounters` / `HostMediaRunner` 记录运行期按设备名透明恢复事件时
+/// 必须绑定所属 `runner.instance_id()`、单调递增 `recovery_generation`、忽略 `0 -> 0` 和空白设备名，
+/// 且 `clear_runtime_display_recovery_if_generation` 仅清空匹配代次；
+/// `switch_display_confirmed_if_recovery_gen` 在代次已推进时必须立即返回 `Conflict` 且零次调用 `select_display`。
 #[test]
 fn runtime_display_recovery_event_records_matching_instance_and_ignores_invalid() {
     use crate::pipeline::RuntimeDisplayRecoveryEvent;
 
     let counters = SharedHostCounters::new(1);
     counters.set_runner_instance_id(42);
-    counters.record_runtime_display_recovery(0, 0, r"\\.\DISPLAY1");
+    assert_eq!(counters.runtime_recovery_generation(), 0);
+    assert_eq!(
+        counters.record_runtime_display_recovery(0, 0, r"\\.\DISPLAY1"),
+        0
+    );
     assert_eq!(counters.peek_runtime_display_recovery(), None);
-    counters.record_runtime_display_recovery(0, 1, "   ");
+    assert_eq!(counters.runtime_recovery_generation(), 0);
+    assert_eq!(counters.record_runtime_display_recovery(0, 1, "   "), 0);
     assert_eq!(counters.peek_runtime_display_recovery(), None);
-    counters.record_runtime_display_recovery(0, 1, r"  \\.\DISPLAY1  ");
+    assert_eq!(counters.runtime_recovery_generation(), 0);
+    let gen1 = counters.record_runtime_display_recovery(0, 1, r"  \\.\DISPLAY1  ");
+    assert_eq!(gen1, 1);
+    assert_eq!(counters.runtime_recovery_generation(), 1);
     assert_eq!(
         counters.peek_runtime_display_recovery(),
         Some(RuntimeDisplayRecoveryEvent {
@@ -924,37 +934,50 @@ fn runtime_display_recovery_event_records_matching_instance_and_ignores_invalid(
             recovered_display_id: 1,
             device_name: r"\\.\DISPLAY1".to_owned(),
             runner_instance_id: 42,
+            recovery_generation: 1,
         })
     );
+    assert!(!counters.clear_runtime_display_recovery_if_generation(99));
+    assert!(counters.peek_runtime_display_recovery().is_some());
+    assert!(counters.clear_runtime_display_recovery_if_generation(1));
+    assert_eq!(counters.peek_runtime_display_recovery(), None);
+    assert!(!counters.clear_runtime_display_recovery_if_generation(1));
+    let gen2 = counters.record_runtime_display_recovery(1, 2, r"\\.\DISPLAY2");
+    assert_eq!(gen2, 2);
+    assert_eq!(counters.runtime_recovery_generation(), 2);
     assert_eq!(
         counters.take_runtime_display_recovery(),
         Some(RuntimeDisplayRecoveryEvent {
-            previous_display_id: 0,
-            recovered_display_id: 1,
-            device_name: r"\\.\DISPLAY1".to_owned(),
+            previous_display_id: 1,
+            recovered_display_id: 2,
+            device_name: r"\\.\DISPLAY2".to_owned(),
             runner_instance_id: 42,
+            recovery_generation: 2,
         })
     );
     assert_eq!(counters.take_runtime_display_recovery(), None);
 
+    let recorded_selects = Arc::new(Mutex::new(Vec::<u16>::new()));
+    let selects_for_cap = Arc::clone(&recorded_selects);
     let runner = super::HostMediaRunner::spawn_with_capturer_builder(
-        || {
-            Ok(Box::new(RecordingCapturer::new(
-                "DXGI",
-                Arc::new(Mutex::new(Vec::new())),
-            )))
-        },
+        move || Ok(Box::new(RecordingCapturer::new("DXGI", selects_for_cap))),
         Box::new(NoopEncoder),
         crate::pipeline::HostMediaConfig::default(),
         None,
     )
     .expect("spawn runner for recovery event test");
     let expected_instance_id = runner.instance_id();
-    runner.record_runtime_display_recovery(0, 0, r"\\.\DISPLAY1");
-    runner.record_runtime_display_recovery(0, 1, "");
+    assert_eq!(runner.runtime_recovery_generation(), 0);
+    assert_eq!(
+        runner.record_runtime_display_recovery(0, 0, r"\\.\DISPLAY1"),
+        0
+    );
+    assert_eq!(runner.record_runtime_display_recovery(0, 1, ""), 0);
     assert_eq!(runner.peek_runtime_display_recovery(), None);
 
-    runner.record_runtime_display_recovery(0, 1, r"\\.\DISPLAY1");
+    let rgen = runner.record_runtime_display_recovery(0, 1, r"\\.\DISPLAY1");
+    assert_eq!(rgen, 1);
+    assert_eq!(runner.runtime_recovery_generation(), 1);
     assert_eq!(
         runner.peek_runtime_display_recovery(),
         Some(RuntimeDisplayRecoveryEvent {
@@ -962,17 +985,26 @@ fn runtime_display_recovery_event_records_matching_instance_and_ignores_invalid(
             recovered_display_id: 1,
             device_name: r"\\.\DISPLAY1".to_owned(),
             runner_instance_id: expected_instance_id,
+            recovery_generation: 1,
         })
     );
-    assert_eq!(
-        runner.take_runtime_display_recovery(),
-        Some(RuntimeDisplayRecoveryEvent {
-            previous_display_id: 0,
-            recovered_display_id: 1,
-            device_name: r"\\.\DISPLAY1".to_owned(),
-            runner_instance_id: expected_instance_id,
-        })
+    // B8.1: 过期恢复代次围栏必须在进入 select_display 前直接返回 Conflict。
+    let fenced_err = runner
+        .switch_display_confirmed_if_recovery_gen(0, 0)
+        .expect_err("stale recovery generation must fail with Conflict");
+    assert!(
+        matches!(fenced_err, AppError::Conflict(_)),
+        "expected AppError::Conflict, got {fenced_err:?}"
     );
+    assert!(
+        recorded_selects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty(),
+        "stale fenced ABR switch must not invoke select_display"
+    );
+    assert!(!runner.clear_runtime_display_recovery_if_generation(0));
+    assert!(runner.clear_runtime_display_recovery_if_generation(1));
     assert_eq!(runner.peek_runtime_display_recovery(), None);
     let mut runner = runner;
     runner

@@ -281,6 +281,9 @@ pub(crate) struct SharedHostCounters {
     pub(crate) captured_dims_packed: AtomicU64,
     /// 所属 `HostMediaRunner` 实例 ID，跨 VRAM→CPU GDI 交接保持不变，用于校验恢复事件归属。
     pub(crate) runner_instance_id: AtomicU64,
+    /// 单调递增的运行期显示恢复代次；与 `runtime_display_recovery` 锁内递增并配对 `Release/Acquire`，
+    /// 供自动 ABR 纠偏切屏在媒体线程入口围栏旧代次命令。
+    pub(crate) recovery_generation: AtomicU64,
     /// 最近一次尚未被宿主 ABR 对账消费的运行期按设备名透明恢复重编号事件。
     pub(crate) runtime_display_recovery:
         Mutex<Option<crate::pipeline::RuntimeDisplayRecoveryEvent>>,
@@ -302,6 +305,7 @@ impl SharedHostCounters {
             consecutive_access_lost_polls: AtomicU64::new(0),
             captured_dims_packed: AtomicU64::new(0),
             runner_instance_id: AtomicU64::new(0),
+            recovery_generation: AtomicU64::new(0),
             runtime_display_recovery: Mutex::new(None),
         }
     }
@@ -317,27 +321,55 @@ impl SharedHostCounters {
         self.runner_instance_id.load(Ordering::Acquire)
     }
 
-    /// 记录一次按设备名透明恢复后的合法重编号事件；忽略空白设备名或 ID 未变化的无效调用。
+    /// 记录一次按设备名透明恢复后的合法重编号事件；忽略空白设备名或 ID 未变化的无效调用（返回 `0`）。
+    ///
+    /// 锁序约束：必须在发布新 `active_display_id`（`Ordering::Release`）之前调用，
+    /// 确保任一观察到新显示 ID 的读端同时可见递增后的 `recovery_generation` 与待对账事件。
     pub fn record_runtime_display_recovery(
         &self,
         previous_display_id: u16,
         recovered_display_id: u16,
         device_name: impl Into<String>,
-    ) {
+    ) -> u64 {
         let trimmed = device_name.into().trim().to_owned();
         if trimmed.is_empty() || previous_display_id == recovered_display_id {
-            return;
+            return 0;
         }
-        let event = crate::pipeline::RuntimeDisplayRecoveryEvent {
+        let mut guard = self
+            .runtime_display_recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let recovery_generation = self.recovery_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        *guard = Some(crate::pipeline::RuntimeDisplayRecoveryEvent {
             previous_display_id,
             recovered_display_id,
             device_name: trimmed,
             runner_instance_id: self.runner_instance_id.load(Ordering::Acquire),
-        };
-        *self
+            recovery_generation,
+        });
+        recovery_generation
+    }
+
+    /// 读取当前单调递增的运行期显示恢复代次（`0` 表示尚未发生合法重编号恢复）。
+    pub fn runtime_recovery_generation(&self) -> u64 {
+        self.recovery_generation.load(Ordering::Acquire)
+    }
+
+    /// 仅当待消费恢复事件的代次与 `expected_generation` 完全一致时清空该槽位，
+    /// 防止对账期间新到达的下一代恢复事件被误删。
+    pub fn clear_runtime_display_recovery_if_generation(&self, expected_generation: u64) -> bool {
+        let mut guard = self
             .runtime_display_recovery
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(event);
+            .unwrap_or_else(|p| p.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|event| event.recovery_generation == expected_generation)
+        {
+            *guard = None;
+            return true;
+        }
+        false
     }
 
     /// 无副作用查看待消费的运行期显示恢复重编号事件，供 ABR 快速路径在免锁条件下判断是否需要取锁对账。

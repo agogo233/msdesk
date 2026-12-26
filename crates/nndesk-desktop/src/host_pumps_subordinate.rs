@@ -722,10 +722,13 @@ impl SubordinateDisplayMap {
     }
 
     /// 在阻塞线程确认真实显示身份，随后暂存新绑定并取消旧泵；首个目标帧负责原子安装。
+    /// `expected_recovery_generation` 为 `Some(gen)` 时用于自动 ABR 纠偏切屏围栏，
+    /// 代次变化会在底层 `select_display` 执行前直接返回 `AppError::Conflict`。
     fn confirm_primary_display_switch_blocking(
         &self,
         display_id: u16,
         backend_label: &str,
+        expected_recovery_generation: Option<u64>,
     ) -> Result<u16, AppError> {
         let guard = self.primary.lock().unwrap_or_else(|p| p.into_inner());
         let runner = guard
@@ -739,7 +742,12 @@ impl SubordinateDisplayMap {
             .cursor
             .runner_generation(previous_display)
             .ok_or_else(|| AppError::InvalidState("主屏 runner generation 尚未就绪".to_owned()))?;
-        let actual = runner.switch_display_confirmed(display_id)?;
+        let actual = match expected_recovery_generation {
+            Some(expected_gen) => {
+                runner.switch_display_confirmed_if_recovery_gen(display_id, expected_gen)?
+            }
+            None => runner.switch_display_confirmed(display_id)?,
+        };
         if !self.cursor.prepare_primary_display_switch(
             actual,
             backend_label,
@@ -760,16 +768,32 @@ impl SubordinateDisplayMap {
         Ok(actual)
     }
 
-    /// 显式与拓扑驱动切屏共用同一确认、取消旧泵和绑定暂存事务。
+    /// 显式与拓扑驱动切屏共用同一确认、取消旧泵和绑定暂存事务（不带恢复代次围栏）。
     pub(crate) async fn confirm_primary_display_switch(
         &self,
         display_id: u16,
         backend_label: &str,
     ) -> Result<u16, AppError> {
+        self.confirm_primary_display_switch_with_recovery_fence(display_id, backend_label, None)
+            .await
+    }
+
+    /// 带可选运行期显示恢复代次围栏的确认切屏入口；自动 ABR 纠偏传入 `Some(observed_gen)`，
+    /// 防止并发恢复重编号后误将旧数字 ID 下发到底层采集器。
+    pub(crate) async fn confirm_primary_display_switch_with_recovery_fence(
+        &self,
+        display_id: u16,
+        backend_label: &str,
+        expected_recovery_generation: Option<u64>,
+    ) -> Result<u16, AppError> {
         let map = self.clone();
         let backend_label = backend_label.to_owned();
         tokio::task::spawn_blocking(move || {
-            map.confirm_primary_display_switch_blocking(display_id, &backend_label)
+            map.confirm_primary_display_switch_blocking(
+                display_id,
+                &backend_label,
+                expected_recovery_generation,
+            )
         })
         .await
         .map_err(|err| AppError::Internal(format!("确认切屏任务失败：{err}")))?
