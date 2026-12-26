@@ -471,3 +471,139 @@ fn resolve_selected_gdi_geometry_matches_strictly_by_device_name() {
     );
     assert_eq!(resolve_selected_gdi_geometry("", None, &[]), None);
 }
+
+/// B7 回归：合成主屏在真实拓扑为空时必须持续通过 `synthetic_primary` 刷新几何；
+/// 非合成主屏面对同样空拓扑或他屏复用数字 ID 时必须继续返回 `None`。
+#[cfg(windows)]
+#[test]
+fn resolve_gdi_refresh_geometry_preserves_synthetic_primary_only() {
+    use nndesk_media::capture::win_gdi::resolve_gdi_refresh_geometry;
+
+    let first_synthetic = DisplayInfo {
+        id: 0,
+        name: "显示屏 1".to_owned(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        is_primary: true,
+        ..DisplayInfo::default()
+    };
+    let resized_synthetic = DisplayInfo {
+        width: 2560,
+        height: 1440,
+        ..first_synthetic.clone()
+    };
+
+    // 1. 合成主屏在空真实拓扑下连续刷新均可成功，并采用最新的 GetSystemMetrics 尺寸
+    assert_eq!(
+        resolve_gdi_refresh_geometry("显示屏 1", true, None, &[], || Some(first_synthetic)),
+        Some((Some(0), 0, 0, 1920, 1080))
+    );
+    assert_eq!(
+        resolve_gdi_refresh_geometry("显示屏 1", true, None, &[], || Some(resized_synthetic)),
+        Some((Some(0), 0, 0, 2560, 1440))
+    );
+
+    // 2. 非合成主屏面对同样空输入绝不得调用 synthetic_primary 兜底
+    let mut synthetic_called = false;
+    assert_eq!(
+        resolve_gdi_refresh_geometry("显示屏 1", false, None, &[], || {
+            synthetic_called = true;
+            Some(DisplayInfo::default())
+        }),
+        None
+    );
+    assert!(
+        !synthetic_called,
+        "非合成主屏刷新严禁回落 synthetic_primary"
+    );
+
+    // 3. 非合成主屏遇到显示器 C 复用数字 ID(0) 时严禁采纳 C 的坐标与尺寸
+    let monitor_c_reusing_id_zero = DisplayInfo {
+        id: 0,
+        name: r"\\.\DISPLAY3".to_owned(),
+        x: 3840,
+        y: 0,
+        width: 2560,
+        height: 1440,
+        ..DisplayInfo::default()
+    };
+    assert_eq!(
+        resolve_gdi_refresh_geometry(
+            "显示屏 1",
+            false,
+            None,
+            std::slice::from_ref(&monitor_c_reusing_id_zero),
+            || panic!("非合成主屏严禁触发合成兜底"),
+        ),
+        None
+    );
+}
+
+/// B3.2 回归：`select_dxgi_binding_index_for_device` 仅按去空白且 ASCII 大小写不敏感设备名匹配，
+/// 拒绝空设备名与原设备 A 失联后新屏 C 继承数字 ID `0`，允许合法重编号 `0 -> 2`。
+#[cfg(windows)]
+#[test]
+fn select_dxgi_binding_index_for_device_enforces_strict_identity() {
+    use nndesk_media::capture::win_dxgi::select_dxgi_binding_index_for_device;
+
+    let monitor_c_inheriting_id_zero = DisplayInfo {
+        id: 0,
+        name: r"\\.\DISPLAY3".to_owned(),
+        is_primary: true,
+        ..DisplayInfo::default()
+    };
+    let monitor_a_renumbered = DisplayInfo {
+        id: 2,
+        name: r"\\.\DISPLAY1".to_owned(),
+        is_primary: false,
+        ..DisplayInfo::default()
+    };
+
+    // 1. A 失联而 C 继承了 ID 0：必须返回 None，严禁误选 C
+    assert_eq!(
+        select_dxgi_binding_index_for_device(
+            std::slice::from_ref(&monitor_c_inheriting_id_zero),
+            |d| d.name.as_str(),
+            |d| d.id,
+            0,
+            r"\\.\DISPLAY1",
+        ),
+        None
+    );
+
+    // 2. A 合法重编号至 ID 2：按大小写不敏感与去空白匹配精确选中 A（索引 1）
+    assert_eq!(
+        select_dxgi_binding_index_for_device(
+            &[monitor_c_inheriting_id_zero.clone(), monitor_a_renumbered],
+            |d| d.name.as_str(),
+            |d| d.id,
+            0,
+            r"  \\.\display1  ",
+        ),
+        Some(1)
+    );
+
+    // 3. 空或空白设备名一律返回 None，绝不退化为按数字 ID 或主屏匹配
+    assert_eq!(
+        select_dxgi_binding_index_for_device(
+            std::slice::from_ref(&monitor_c_inheriting_id_zero),
+            |d| d.name.as_str(),
+            |d| d.id,
+            0,
+            "",
+        ),
+        None
+    );
+    assert_eq!(
+        select_dxgi_binding_index_for_device(
+            &[monitor_c_inheriting_id_zero],
+            |d| d.name.as_str(),
+            |d| d.id,
+            0,
+            "   ",
+        ),
+        None
+    );
+}

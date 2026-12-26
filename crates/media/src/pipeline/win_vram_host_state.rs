@@ -124,25 +124,25 @@ pub(crate) enum VramRollbackOutcome {
     },
 }
 
-/// 执行 VRAM 切屏回滚的状态转移决策：仅在 `restore_result` 为 `Ok(())` 时发布 `previous_display_id`
-/// 并保持采集运行；任何恢复错误都置位挂起标志且绝不覆写 `active_display_id` 或声称“已恢复显示器”。
+/// 执行 VRAM 切屏回滚的状态转移决策：仅在 `restore_result` 为 `Ok(actual_restored_id)` 时发布真实恢复 ID
+/// 并保持采集运行；任何恢复或身份校验错误都置位挂起标志且绝不覆写 `active_display_id` 或声称“已恢复显示器”。
 pub(crate) fn apply_vram_rollback_outcome(
-    restore_result: Result<(), AppError>,
+    restore_result: Result<u16, AppError>,
     previous_display_id: u16,
     active_display_id: &AtomicU16,
     capture_suspended_after_rollback_failure: &mut bool,
     notify_caller: bool,
 ) -> (VramRollbackOutcome, Option<AppError>) {
     match restore_result {
-        Ok(()) => {
+        Ok(actual_restored_id) => {
             *capture_suspended_after_rollback_failure = false;
-            active_display_id.store(previous_display_id, Ordering::Release);
+            active_display_id.store(actual_restored_id, Ordering::Release);
             let err = notify_caller.then(|| {
-                AppError::Timeout(format!("确认切屏超时，已恢复显示器 #{previous_display_id}"))
+                AppError::Timeout(format!("确认切屏超时，已恢复显示器 #{actual_restored_id}"))
             });
             (
                 VramRollbackOutcome::Restored {
-                    display_id: previous_display_id,
+                    display_id: actual_restored_id,
                 },
                 err,
             )
@@ -245,10 +245,45 @@ impl VramLoopState {
         }
     }
 
-    /// 超时或回复失败时恢复上次真实确认的显示器及共享路由 ID；恢复失败时挂起采集且绝不覆写共享 ID。
+    /// 按原设备名身份恢复先前显示器并校验实际绑定设备名一致，返回重编号后的真实 `display_id`。
+    ///
+    /// 约束：存在非空 `previous_device_name` 时强制调用 `select_display_for_device` 并在成功后复核
+    /// `active_display_device_name()`，拒绝「返回 Ok 但实际落在他屏」的静默串屏。
+    fn restore_previous_display(
+        &mut self,
+        previous_display_id: u16,
+        previous_device_name: Option<&str>,
+    ) -> Result<u16, AppError> {
+        let expected = previous_device_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if let Some(name) = expected {
+            self.capturer
+                .select_display_for_device(previous_display_id, name)?;
+        } else {
+            self.capturer.select_display(previous_display_id)?;
+        }
+        if let (Some(expected_name), Some(actual_name)) = (
+            expected,
+            self.capturer
+                .active_display_device_name()
+                .map(str::trim)
+                .filter(|name| !name.is_empty()),
+        ) && !expected_name.eq_ignore_ascii_case(actual_name)
+        {
+            return Err(AppError::InvalidState(format!(
+                "回滚后实际显示器身份不匹配：期望 {expected_name}，实际 {actual_name}"
+            )));
+        }
+        Ok(self.capturer.selected_display_info().id)
+    }
+
+    /// 超时或回复失败时按设备名身份恢复上次真实确认的显示器及共享路由 ID；
+    /// 恢复或身份校验失败时挂起采集且绝不覆写共享 ID。
     fn rollback_display_switch(&mut self, pending: PendingDisplaySwitch, notify_caller: bool) {
         let previous_display_id = pending.previous_display_id;
-        let restore_result = self.capturer.select_display(previous_display_id);
+        let restore_result = self
+            .restore_previous_display(previous_display_id, pending.previous_device_name.as_deref());
         let (outcome, reply_err) = apply_vram_rollback_outcome(
             restore_result,
             previous_display_id,
@@ -715,6 +750,10 @@ impl VramLoopState {
                     self.missing_display_retries = 0;
                     self.missing_display_retry_since = None;
                     let previous_display_id = self.active_display_id.load(Ordering::Acquire);
+                    let previous_device_name = self
+                        .capturer
+                        .active_display_device_name()
+                        .map(str::to_owned);
                     let target_device_name =
                         crate::capture::win_dxgi_enum::resolve_canonical_device_name_for_id(
                             display_id,
@@ -742,7 +781,27 @@ impl VramLoopState {
                             self.capturer.backend_label(),
                             &err,
                         ) {
-                            let _ = self.capturer.select_display(previous_display_id);
+                            match self.restore_previous_display(
+                                previous_display_id,
+                                previous_device_name.as_deref(),
+                            ) {
+                                Ok(actual_id) => {
+                                    self.active_display_id.store(actual_id, Ordering::Release);
+                                }
+                                Err(restore_err) => {
+                                    self.capture_suspended_after_rollback_failure = true;
+                                    self.counters.record_capture_access_lost();
+                                    self.reset_display_switch_state();
+                                    warn!(
+                                        display_id = previous_display_id,
+                                        target_display_id = display_id,
+                                        switch_error = %err,
+                                        restore_error = %restore_err,
+                                        "VRAM 切屏失败且恢复原显示器失败，挂起采集等待后续显式切屏"
+                                    );
+                                    continue;
+                                }
+                            }
                         }
                         warn!("VRAM 采集切换显示器 #{display_id} 失败：{err}");
                     }
@@ -765,7 +824,7 @@ impl VramLoopState {
                         crate::capture::win_dxgi_enum::resolve_canonical_device_name_for_id(
                             display_id,
                         );
-                    let result = self.prepare_confirmed_display_switch(display_id);
+                    let mut result = self.prepare_confirmed_display_switch(display_id);
                     if let Err(ref err) = result
                         && let Some((gdi, pool)) = self.try_exact_target_gdi_for_switch(
                             display_id,
@@ -803,7 +862,30 @@ impl VramLoopState {
                             err,
                         )
                     {
-                        let _ = self.capturer.select_display(previous_display_id);
+                        let switch_err_msg = err.to_string();
+                        match self.restore_previous_display(
+                            previous_display_id,
+                            previous_device_name.as_deref(),
+                        ) {
+                            Ok(actual_id) => {
+                                self.active_display_id.store(actual_id, Ordering::Release);
+                            }
+                            Err(restore_err) => {
+                                self.capture_suspended_after_rollback_failure = true;
+                                self.counters.record_capture_access_lost();
+                                self.reset_display_switch_state();
+                                warn!(
+                                    display_id = previous_display_id,
+                                    target_display_id = display_id,
+                                    switch_error = %switch_err_msg,
+                                    restore_error = %restore_err,
+                                    "VRAM 确认切屏失败且恢复原显示器失败，挂起采集等待后续显式切屏"
+                                );
+                                result = Err(AppError::InvalidState(format!(
+                                    "确认切屏至 #{display_id} 失败（{switch_err_msg}），且无法恢复原显示器 #{previous_display_id}：{restore_err}"
+                                )));
+                            }
+                        }
                     }
                     let pending = PendingDisplaySwitch {
                         command_id,

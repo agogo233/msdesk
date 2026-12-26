@@ -392,6 +392,11 @@ pub trait ScreenCapturer: Send {
         None
     }
 
+    /// 返回当前采集器实际选中的显示器 ID；未重写的适配器返回 `None`，由调用方沿用既有跟踪值。
+    fn selected_display_id(&self) -> Option<u16> {
+        None
+    }
+
     /// 返回采集器实际光标形态；旧适配器默认保守为无可靠元数据的 `Excluded`。
     fn cursor_capture_mode(&self) -> CursorCaptureMode {
         CursorCaptureMode::Excluded

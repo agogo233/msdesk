@@ -1273,13 +1273,13 @@ impl HostLoopState {
     }
 
     /// 恢复切屏暂存的原采集器；若暂存前原采集器可能已切向目标屏，必须显式重选 `previous_display_id`
-    /// （Windows GDI 同时传递原 `DeviceName`），并将重选错误向上传播以触发安全挂起。
+    /// （传递原 `DeviceName`），并在返回前校验实际设备身份并返回真实的恢复显示器 ID。
     #[cfg(windows)]
     fn restore_pending_switch_rollback_capturer(
         &mut self,
         saved: PendingSwitchRollbackCapturer,
         previous_display_id: u16,
-    ) -> Result<(), AppError> {
+    ) -> Result<u16, AppError> {
         self.capturer = saved.capturer;
         *self
             .capture_backend_label
@@ -1291,7 +1291,40 @@ impl HostLoopState {
                 saved.previous_device_name.as_deref(),
             )?;
         }
-        Ok(())
+        self.validate_and_resolve_restored_display(
+            previous_display_id,
+            saved.previous_device_name.as_deref(),
+        )
+    }
+
+    /// 校验回滚后采集器实际绑定的设备名是否与预期原设备一致，并返回采集器真实的选中显示器 ID。
+    ///
+    /// 约束：双方设备名均非空时按 ASCII 大小写不敏感强校验，拦截「重选返回 Ok 但落到他屏 C」的静默串屏；
+    /// 同一设备合法重编号时以 `selected_display_id()` 作为权威恢复 ID。
+    fn validate_and_resolve_restored_display(
+        &self,
+        previous_display_id: u16,
+        #[cfg(windows)] previous_device_name: Option<&str>,
+    ) -> Result<u16, AppError> {
+        #[cfg(windows)]
+        if let (Some(expected), Some(actual)) = (
+            previous_device_name
+                .map(str::trim)
+                .filter(|name| !name.is_empty()),
+            self.capturer
+                .active_display_device_name()
+                .map(str::trim)
+                .filter(|name| !name.is_empty()),
+        ) && !expected.eq_ignore_ascii_case(actual)
+        {
+            return Err(AppError::InvalidState(format!(
+                "回滚后实际显示器身份不匹配：期望 {expected}，实际 {actual}"
+            )));
+        }
+        Ok(self
+            .capturer
+            .selected_display_id()
+            .unwrap_or(previous_display_id))
     }
 
     /// 切屏回滚恢复原显示器失败时置位挂起标志、记录失活计数并复位切屏瞬态，返回包含失败上下文的错误。
@@ -1316,17 +1349,15 @@ impl HostLoopState {
         ))
     }
 
-    /// 针对 GDI 后端且存在有效目标设备名时强制按 `(display_id, device_name)` 精确切屏，
-    /// 避免仅凭数字 ID 在重编号或空拓扑时误选中他屏或合成主屏。
+    /// Windows 上只要存在有效目标设备名即强制按 `(display_id, device_name)` 精确切屏，
+    /// 覆盖 DXGI 与 GDI 后端，避免仅凭数字 ID 在重编号或目标失联时误选中他屏或合成主屏。
     fn select_display_for_switch(
         &mut self,
         display_id: u16,
         #[cfg(windows)] target_device_name: Option<&str>,
     ) -> Result<(), AppError> {
         #[cfg(windows)]
-        if self.capturer.backend_label() == Some("GDI")
-            && let Some(name) = target_device_name.filter(|n| !n.trim().is_empty())
-        {
+        if let Some(name) = target_device_name.filter(|n| !n.trim().is_empty()) {
             return self.capturer.select_display_for_device(display_id, name);
         }
         self.capturer.select_display(display_id)
@@ -1337,6 +1368,11 @@ impl HostLoopState {
     fn confirm_display_switch(&mut self, display_id: u16) -> Result<u16, AppError> {
         #[cfg(windows)]
         let previous_display_id = self.active_display_id;
+        #[cfg(windows)]
+        let previous_device_name = self
+            .capturer
+            .active_display_device_name()
+            .map(str::to_owned);
         #[cfg(windows)]
         let target_device_name =
             crate::capture::win_dxgi_enum::resolve_canonical_device_name_for_id(display_id);
@@ -1361,18 +1397,49 @@ impl HostLoopState {
                     Ok(cap) => cap,
                     Err(switch_err) => {
                         if let Some(saved) = pending_rollback {
-                            if let Err(restore_err) = self.restore_pending_switch_rollback_capturer(
+                            match self.restore_pending_switch_rollback_capturer(
                                 saved,
                                 previous_display_id,
                             ) {
-                                return Err(self.suspend_after_rollback_restore_failure(
-                                    previous_display_id,
-                                    &format!("切屏至 #{display_id} 失败（{switch_err}）"),
-                                    &restore_err,
-                                ));
+                                Ok(actual_id) => {
+                                    self.active_display_id = actual_id;
+                                    self.shared_active_display_id
+                                        .store(actual_id, Ordering::Release);
+                                }
+                                Err(restore_err) => {
+                                    return Err(self.suspend_after_rollback_restore_failure(
+                                        previous_display_id,
+                                        &format!("切屏至 #{display_id} 失败（{switch_err}）"),
+                                        &restore_err,
+                                    ));
+                                }
                             }
                         } else if reselect_previous {
-                            let _ = self.capturer.select_display(previous_display_id);
+                            let restored = self
+                                .select_display_for_switch(
+                                    previous_display_id,
+                                    previous_device_name.as_deref(),
+                                )
+                                .and_then(|()| {
+                                    self.validate_and_resolve_restored_display(
+                                        previous_display_id,
+                                        previous_device_name.as_deref(),
+                                    )
+                                });
+                            match restored {
+                                Ok(actual_id) => {
+                                    self.active_display_id = actual_id;
+                                    self.shared_active_display_id
+                                        .store(actual_id, Ordering::Release);
+                                }
+                                Err(restore_err) => {
+                                    return Err(self.suspend_after_rollback_restore_failure(
+                                        previous_display_id,
+                                        &format!("切屏至 #{display_id} 失败（{switch_err}）"),
+                                        &restore_err,
+                                    ));
+                                }
+                            }
                         }
                         return Err(switch_err);
                     }
@@ -1399,15 +1466,22 @@ impl HostLoopState {
             Ok(true) => {}
             Ok(false) => {
                 #[cfg(windows)]
-                if let Some(saved) = pending_rollback
-                    && let Err(restore_err) =
-                        self.restore_pending_switch_rollback_capturer(saved, previous_display_id)
-                {
-                    return Err(self.suspend_after_rollback_restore_failure(
-                        previous_display_id,
-                        &format!("采集器未确认显示器 #{display_id}"),
-                        &restore_err,
-                    ));
+                if let Some(saved) = pending_rollback {
+                    match self.restore_pending_switch_rollback_capturer(saved, previous_display_id)
+                    {
+                        Ok(actual_id) => {
+                            self.active_display_id = actual_id;
+                            self.shared_active_display_id
+                                .store(actual_id, Ordering::Release);
+                        }
+                        Err(restore_err) => {
+                            return Err(self.suspend_after_rollback_restore_failure(
+                                previous_display_id,
+                                &format!("采集器未确认显示器 #{display_id}"),
+                                &restore_err,
+                            ));
+                        }
+                    }
                 }
                 return Err(AppError::InvalidState(format!(
                     "采集器未确认显示器 #{display_id}，保留原实际采集 ID"
@@ -1415,15 +1489,22 @@ impl HostLoopState {
             }
             Err(err) => {
                 #[cfg(windows)]
-                if let Some(saved) = pending_rollback
-                    && let Err(restore_err) =
-                        self.restore_pending_switch_rollback_capturer(saved, previous_display_id)
-                {
-                    return Err(self.suspend_after_rollback_restore_failure(
-                        previous_display_id,
-                        &format!("校验显示器 #{display_id} 失败（{err}）"),
-                        &restore_err,
-                    ));
+                if let Some(saved) = pending_rollback {
+                    match self.restore_pending_switch_rollback_capturer(saved, previous_display_id)
+                    {
+                        Ok(actual_id) => {
+                            self.active_display_id = actual_id;
+                            self.shared_active_display_id
+                                .store(actual_id, Ordering::Release);
+                        }
+                        Err(restore_err) => {
+                            return Err(self.suspend_after_rollback_restore_failure(
+                                previous_display_id,
+                                &format!("校验显示器 #{display_id} 失败（{err}）"),
+                                &restore_err,
+                            ));
+                        }
+                    }
                 }
                 return Err(err);
             }
@@ -1459,6 +1540,11 @@ impl HostLoopState {
     ) -> Result<u16, AppError> {
         #[cfg(windows)]
         let previous_display_id = self.active_display_id;
+        #[cfg(windows)]
+        let previous_device_name = self
+            .capturer
+            .active_display_device_name()
+            .map(str::to_owned);
         if let Err(err) = self.select_display_for_switch(
             display_id,
             #[cfg(windows)]
@@ -1478,7 +1564,31 @@ impl HostLoopState {
                     Ok(cap) => cap,
                     Err(switch_err) => {
                         if reselect_previous {
-                            let _ = self.capturer.select_display(previous_display_id);
+                            let restored = self
+                                .select_display_for_switch(
+                                    previous_display_id,
+                                    previous_device_name.as_deref(),
+                                )
+                                .and_then(|()| {
+                                    self.validate_and_resolve_restored_display(
+                                        previous_display_id,
+                                        previous_device_name.as_deref(),
+                                    )
+                                });
+                            match restored {
+                                Ok(actual_id) => {
+                                    self.active_display_id = actual_id;
+                                    self.shared_active_display_id
+                                        .store(actual_id, Ordering::Release);
+                                }
+                                Err(restore_err) => {
+                                    return Err(self.suspend_after_rollback_restore_failure(
+                                        previous_display_id,
+                                        &format!("确认切屏至 #{display_id} 失败（{switch_err}）"),
+                                        &restore_err,
+                                    ));
+                                }
+                            }
                         }
                         return Err(switch_err);
                     }
@@ -1487,17 +1597,13 @@ impl HostLoopState {
                     .capture_backend_label
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                let prev_device_name = self
-                    .capturer
-                    .active_display_device_name()
-                    .map(str::to_owned);
                 let prev_cap = std::mem::replace(&mut self.capturer, gdi);
                 if self.pending_switch_rollback_capturer.is_none() {
                     self.pending_switch_rollback_capturer = Some(PendingSwitchRollbackCapturer {
                         capturer: prev_cap,
                         backend_label: prev_label,
                         needs_reselect_previous: reselect_previous,
-                        previous_device_name: prev_device_name,
+                        previous_device_name,
                     });
                 }
                 self.capture_suspended_after_rollback_failure = false;
@@ -1512,22 +1618,13 @@ impl HostLoopState {
         Ok(display_id)
     }
 
-    /// 放弃未确认切换并恢复上次真实确认的显示器；仅在真正恢复成功时才发布原 ID 与“已恢复显示器”文案。
+    /// 放弃未确认切换并恢复上次真实确认的显示器；仅在真正恢复成功时才发布实际恢复 ID 与“已恢复显示器”文案。
     fn rollback_display_switch(&mut self, pending: PendingDisplaySwitch, notify_caller: bool) {
         self.rollback_display_switch_inner(pending, notify_caller, None);
     }
 
-    /// 回滚未确认切屏并将可选显式错误回传至该命令自己的回复通道。
-    fn rollback_display_switch_with_error(
-        &mut self,
-        pending: PendingDisplaySwitch,
-        reply_error: Option<AppError>,
-    ) {
-        self.rollback_display_switch_inner(pending, false, reply_error);
-    }
-
-    /// 执行未确认切屏的 fail-safe 回滚：仅在原采集器恢复成功时提交 `previous_display_id` 并报告已恢复；
-    /// 恢复失败时绝不覆写 `active_display_id` / `shared_active_display_id`，置位挂起标志等待后续显式切屏。
+    /// 执行未确认切屏的 fail-safe 回滚：仅在原采集器恢复且身份校验通过时提交实际恢复 ID 并报告已恢复；
+    /// 恢复或校验失败时绝不覆写 `active_display_id` / `shared_active_display_id`，置位挂起标志等待后续显式切屏。
     fn rollback_display_switch_inner(
         &mut self,
         pending: PendingDisplaySwitch,
@@ -1543,21 +1640,29 @@ impl HostLoopState {
                 previous_display_id,
                 pending.previous_device_name.as_deref(),
             )
+            .and_then(|()| {
+                self.validate_and_resolve_restored_display(
+                    previous_display_id,
+                    pending.previous_device_name.as_deref(),
+                )
+            })
         };
         #[cfg(not(windows))]
-        let restore_result = self.select_display_for_switch(previous_display_id);
+        let restore_result = self
+            .select_display_for_switch(previous_display_id)
+            .and_then(|()| self.validate_and_resolve_restored_display(previous_display_id));
 
         match restore_result {
-            Ok(()) => {
+            Ok(actual_restored_id) => {
                 self.capture_suspended_after_rollback_failure = false;
-                self.active_display_id = previous_display_id;
+                self.active_display_id = actual_restored_id;
                 self.shared_active_display_id
-                    .store(previous_display_id, Ordering::Release);
+                    .store(actual_restored_id, Ordering::Release);
                 self.reset_display_switch_state();
                 let reply_error = override_error.or_else(|| {
                     notify_timeout.then(|| {
                         AppError::Timeout(format!(
-                            "确认切屏超时，已恢复显示器 #{previous_display_id}"
+                            "确认切屏超时，已恢复显示器 #{actual_restored_id}"
                         ))
                     })
                 });
@@ -1976,7 +2081,7 @@ impl HostLoopState {
                         target_error = %target_err,
                         "切屏等待首帧期间目标 GDI 恢复失败，先回滚未决切屏再尝试恢复原显示器"
                     );
-                    self.rollback_display_switch_with_error(pending, Some(target_err));
+                    self.rollback_display_switch_inner(pending, false, Some(target_err));
                     // 回滚恢复失败已置位安全挂起标志：严禁继续按旧数字 ID 重建 GDI 或致命退出线程，等待后续显式切屏。
                     if self.capture_suspended_after_rollback_failure
                         || self.capturer.backend_label() == Some("GDI")

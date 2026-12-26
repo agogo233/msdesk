@@ -41,6 +41,9 @@ struct RecordingCapturer {
     selected_devices: Arc<Mutex<Vec<(u16, String)>>>,
     fail_select_id: Option<u16>,
     active_device_name: Option<String>,
+    selected_id: Option<u16>,
+    override_active_device_after_select: Option<String>,
+    override_selected_id_after_select: Option<u16>,
     capture_calls: Arc<AtomicU64>,
 }
 
@@ -52,6 +55,9 @@ impl RecordingCapturer {
             selected_devices: Arc::new(Mutex::new(Vec::new())),
             fail_select_id: None,
             active_device_name: None,
+            selected_id: None,
+            override_active_device_after_select: None,
+            override_selected_id_after_select: None,
             capture_calls: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -85,6 +91,12 @@ impl ScreenCapturer for RecordingCapturer {
                 "模拟显示器 #{display_id} 不可用"
             )));
         }
+        if let Some(name) = &self.override_active_device_after_select {
+            self.active_device_name = Some(name.clone());
+        }
+        if let Some(id) = self.override_selected_id_after_select {
+            self.selected_id = Some(id);
+        }
         Ok(())
     }
 
@@ -102,11 +114,25 @@ impl ScreenCapturer for RecordingCapturer {
                 "模拟设备显示器 #{display_id} ({device_name}) 不可用"
             )));
         }
+        if let Some(name) = &self.override_active_device_after_select {
+            self.active_device_name = Some(name.clone());
+        } else {
+            self.active_device_name = Some(device_name.to_owned());
+        }
+        if let Some(id) = self.override_selected_id_after_select {
+            self.selected_id = Some(id);
+        } else {
+            self.selected_id = Some(display_id);
+        }
         Ok(())
     }
 
     fn active_display_device_name(&self) -> Option<&str> {
         self.active_device_name.as_deref()
+    }
+
+    fn selected_display_id(&self) -> Option<u16> {
+        self.selected_id
     }
 
     fn capture_next(&mut self, _timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
@@ -262,15 +288,18 @@ fn confirmed_display_frame_requires_matching_windows_device_name() {
 }
 
 /// B3.2 回归：`recover_capture_failure_to_gdi` 在原 DXGI 已切到 B 后才切到 GDI，
-/// 回滚时除恢复原采集器对象与标签外，必须显式调用 `select_display(previous_display_id)`。
+/// 回滚时除恢复原采集器对象与标签外，必须显式调用 `select_display_for_device(previous_display_id, previous_device_name)`。
 #[test]
 fn rollback_reselects_previous_display_when_saved_capturer_requires_it() {
     let dxgi_selections = Arc::new(Mutex::new(Vec::new()));
+    let dxgi_selected_devices = Arc::new(Mutex::new(Vec::new()));
     let gdi_selections = Arc::new(Mutex::new(Vec::new()));
     let label_slot = Arc::new(Mutex::new(Some("GDI")));
     let shared_active = Arc::new(AtomicU16::new(0));
+    let mut dxgi = RecordingCapturer::new("DXGI", Arc::clone(&dxgi_selections));
+    dxgi.selected_devices = Arc::clone(&dxgi_selected_devices);
     let saved = PendingSwitchRollbackCapturer {
-        capturer: Box::new(RecordingCapturer::new("DXGI", Arc::clone(&dxgi_selections))),
+        capturer: Box::new(dxgi),
         backend_label: Some("DXGI"),
         needs_reselect_previous: true,
         previous_device_name: Some(r"\\.\DISPLAY1".to_owned()),
@@ -291,9 +320,17 @@ fn rollback_reselects_previous_display_when_saved_capturer_requires_it() {
         Some("DXGI")
     );
     assert_eq!(
-        *dxgi_selections.lock().unwrap_or_else(|p| p.into_inner()),
-        vec![0],
-        "needs_reselect_previous=true 时回滚必须显式在原采集器上重选 previous_display_id=0"
+        *dxgi_selected_devices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()),
+        vec![(0, r"\\.\DISPLAY1".to_owned())],
+        "needs_reselect_previous=true 且存在 previous_device_name 时 DXGI 回滚必须调用 select_display_for_device"
+    );
+    assert!(
+        dxgi_selections
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
     );
     assert!(
         gdi_selections
@@ -514,24 +551,24 @@ fn confirm_display_switch_propagates_rollback_restore_failure() {
     assert_eq!(state.active_display_id, 1);
 }
 
-/// B3.2 回归：验证 VRAM 回滚状态转移助手 `apply_vram_rollback_outcome` 在成功与失败时的不变量。
+/// B3.2 回归：验证 VRAM 回滚状态转移助手 `apply_vram_rollback_outcome` 在合法重编号成功与失败时的不变量。
 #[test]
 fn vram_rollback_outcome_suspends_on_restore_failure() {
     use crate::pipeline::win_vram_host::{VramRollbackOutcome, apply_vram_rollback_outcome};
 
-    // 1. 恢复成功：提交 previous_display_id 并保持非挂起
+    // 1. 恢复成功且设备合法重编号至 ID 2：提交真实 ID 2 并以 #2 文案回报超时
     let active_ok = AtomicU16::new(1);
     let mut suspended_ok = true;
     let (outcome_ok, err_ok) =
-        apply_vram_rollback_outcome(Ok(()), 0, &active_ok, &mut suspended_ok, true);
-    assert_eq!(outcome_ok, VramRollbackOutcome::Restored { display_id: 0 });
-    assert_eq!(active_ok.load(std::sync::atomic::Ordering::Acquire), 0);
+        apply_vram_rollback_outcome(Ok(2), 0, &active_ok, &mut suspended_ok, true);
+    assert_eq!(outcome_ok, VramRollbackOutcome::Restored { display_id: 2 });
+    assert_eq!(active_ok.load(std::sync::atomic::Ordering::Acquire), 2);
     assert!(!suspended_ok);
     assert!(
         err_ok
             .expect("timeout err")
             .to_string()
-            .contains("已恢复显示器 #0")
+            .contains("已恢复显示器 #2")
     );
 
     // 2. 恢复失败：不覆写 active_display_id、置位挂起、且错误不得声称已恢复显示器
@@ -598,4 +635,193 @@ fn rollback_uses_previous_device_name_for_gdi_capturer() {
             .unwrap_or_else(|p| p.into_inner())
             .is_empty()
     );
+}
+
+/// B3.2 回归：重选返回 `Ok(())` 但采集器实际绑定设备名为 C（`\\.\DISPLAY3` != `\\.\DISPLAY1`）时，
+/// 必须被回滚身份校验拦截、置位挂起标志且绝不覆写 `active_display_id` / `shared_active_display_id`。
+#[test]
+fn rollback_rejects_ok_reselect_with_mismatched_device_identity() {
+    let mut dxgi = RecordingCapturer::new("DXGI", Arc::new(Mutex::new(Vec::new())));
+    dxgi.override_active_device_after_select = Some(r"\\.\DISPLAY3".to_owned());
+    dxgi.override_selected_id_after_select = Some(0);
+    let shared_active = Arc::new(AtomicU16::new(1));
+    let saved = PendingSwitchRollbackCapturer {
+        capturer: Box::new(dxgi),
+        backend_label: Some("DXGI"),
+        needs_reselect_previous: true,
+        previous_device_name: Some(r"\\.\DISPLAY1".to_owned()),
+    };
+    let mut state = make_loop_state(
+        Box::new(RecordingCapturer::new(
+            "GDI",
+            Arc::new(Mutex::new(Vec::new())),
+        )),
+        Arc::new(Mutex::new(Some("GDI"))),
+        Arc::clone(&shared_active),
+        1,
+        saved,
+    );
+
+    let (pending, reply_rx) = make_pending(1, 0, Some(r"\\.\DISPLAY2"));
+    state.rollback_display_switch(pending, true);
+
+    assert!(state.capture_suspended_after_rollback_failure);
+    assert_eq!(state.active_display_id, 1);
+    assert_eq!(shared_active.load(std::sync::atomic::Ordering::Acquire), 1);
+    let err = reply_rx
+        .try_recv()
+        .expect("mismatch reply")
+        .1
+        .expect_err("must fail on identity mismatch");
+    let msg = err.to_string();
+    assert!(msg.contains("身份不匹配"), "错误应说明身份不匹配：{msg}");
+    assert!(!msg.contains("已恢复显示器"));
+}
+
+/// B3.2 回归：原设备 A（`\\.\DISPLAY1`）合法重编号 `0 -> 2` 时，
+/// 回滚必须提交真实恢复 ID `2` 到局部与共享状态，并在超时消息中报告 `"已恢复显示器 #2"`。
+#[test]
+fn rollback_commits_actual_renumbered_display_id_and_formats_message() {
+    let mut dxgi = RecordingCapturer::new("DXGI", Arc::new(Mutex::new(Vec::new())));
+    dxgi.override_active_device_after_select = Some(r"\\.\DISPLAY1".to_owned());
+    dxgi.override_selected_id_after_select = Some(2);
+    let shared_active = Arc::new(AtomicU16::new(1));
+    let saved = PendingSwitchRollbackCapturer {
+        capturer: Box::new(dxgi),
+        backend_label: Some("DXGI"),
+        needs_reselect_previous: true,
+        previous_device_name: Some(r"\\.\DISPLAY1".to_owned()),
+    };
+    let mut state = make_loop_state(
+        Box::new(RecordingCapturer::new(
+            "GDI",
+            Arc::new(Mutex::new(Vec::new())),
+        )),
+        Arc::new(Mutex::new(Some("GDI"))),
+        Arc::clone(&shared_active),
+        1,
+        saved,
+    );
+
+    let (pending, reply_rx) = make_pending(1, 0, Some(r"\\.\DISPLAY2"));
+    state.rollback_display_switch(pending, true);
+
+    assert!(!state.capture_suspended_after_rollback_failure);
+    assert_eq!(state.active_display_id, 2);
+    assert_eq!(shared_active.load(std::sync::atomic::Ordering::Acquire), 2);
+    let err = reply_rx
+        .try_recv()
+        .expect("timeout reply")
+        .1
+        .expect_err("timeout error");
+    assert!(
+        err.to_string().contains("已恢复显示器 #2"),
+        "超时回复必须包含真实恢复 ID #2：{err}"
+    );
+}
+
+/// B3.2 回归：`confirm_display_switch` 与 `prepare_confirmed_display_switch` 在切向目标 B
+/// 遭遇可触发重选的 DXGI 失败后，若重选原屏 A 返回 `AppError::NotFound`，必须置位挂起标志并返回真实恢复失败错误。
+#[test]
+fn immediate_switch_error_with_failed_previous_reselect_suspends_and_returns_truthful_error() {
+    // 自定义采集器：目标 99 抛非 NotFound/非 GdiOnly 的 DXGI 错误，随后重选原屏 0 抛 NotFound
+    struct FailTargetThenPrevious {
+        active_name: Option<String>,
+        selected_id: u16,
+    }
+    impl ScreenCapturer for FailTargetThenPrevious {
+        fn displays(&self) -> Result<Vec<DisplayInfo>, AppError> {
+            Ok(vec![DisplayInfo {
+                id: 0,
+                name: r"\\.\DISPLAY1".to_owned(),
+                is_primary: true,
+                ..DisplayInfo::default()
+            }])
+        }
+        fn select_display(&mut self, display_id: u16) -> Result<(), AppError> {
+            if display_id == 0 {
+                return Err(AppError::NotFound("原显示器 A 已拔出".to_owned()));
+            }
+            Err(AppError::Media("DXGI E_FAIL".to_owned()))
+        }
+        fn select_display_for_device(
+            &mut self,
+            display_id: u16,
+            _device_name: &str,
+        ) -> Result<(), AppError> {
+            self.select_display(display_id)
+        }
+        fn active_display_device_name(&self) -> Option<&str> {
+            self.active_name.as_deref()
+        }
+        fn selected_display_id(&self) -> Option<u16> {
+            Some(self.selected_id)
+        }
+        fn capture_next(&mut self, _timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
+            Ok(CaptureOutcome::Unchanged)
+        }
+        fn backend_label(&self) -> Option<&'static str> {
+            Some("DXGI")
+        }
+    }
+
+    // 1. confirm_display_switch 路径
+    let dummy_saved = PendingSwitchRollbackCapturer {
+        capturer: Box::new(RecordingCapturer::new(
+            "DXGI",
+            Arc::new(Mutex::new(Vec::new())),
+        )),
+        backend_label: Some("DXGI"),
+        needs_reselect_previous: false,
+        previous_device_name: None,
+    };
+    let shared1 = Arc::new(AtomicU16::new(0));
+    let mut state1 = make_loop_state(
+        Box::new(FailTargetThenPrevious {
+            active_name: Some(r"\\.\DISPLAY1".to_owned()),
+            selected_id: 0,
+        }),
+        Arc::new(Mutex::new(Some("DXGI"))),
+        Arc::clone(&shared1),
+        0,
+        dummy_saved,
+    );
+    state1.pending_switch_rollback_capturer = None;
+    let err1 = state1
+        .confirm_display_switch(99)
+        .expect_err("confirm_display_switch must return restore failure");
+    assert!(state1.capture_suspended_after_rollback_failure);
+    let msg1 = err1.to_string();
+    assert!(msg1.contains("无法恢复原显示器 #0"), "{msg1}");
+    assert!(!msg1.contains("已恢复显示器"), "{msg1}");
+
+    // 2. prepare_confirmed_display_switch 路径
+    let dummy_saved2 = PendingSwitchRollbackCapturer {
+        capturer: Box::new(RecordingCapturer::new(
+            "DXGI",
+            Arc::new(Mutex::new(Vec::new())),
+        )),
+        backend_label: Some("DXGI"),
+        needs_reselect_previous: false,
+        previous_device_name: None,
+    };
+    let shared2 = Arc::new(AtomicU16::new(0));
+    let mut state2 = make_loop_state(
+        Box::new(FailTargetThenPrevious {
+            active_name: Some(r"\\.\DISPLAY1".to_owned()),
+            selected_id: 0,
+        }),
+        Arc::new(Mutex::new(Some("DXGI"))),
+        Arc::clone(&shared2),
+        0,
+        dummy_saved2,
+    );
+    state2.pending_switch_rollback_capturer = None;
+    let err2 = state2
+        .prepare_confirmed_display_switch(99, None)
+        .expect_err("prepare_confirmed_display_switch must return restore failure");
+    assert!(state2.capture_suspended_after_rollback_failure);
+    let msg2 = err2.to_string();
+    assert!(msg2.contains("无法恢复原显示器 #0"), "{msg2}");
+    assert!(!msg2.contains("已恢复显示器"), "{msg2}");
 }

@@ -4088,10 +4088,26 @@ async fn delayed_rollback_negotiate_is_overridden_by_ordered_confirmed_switch_ne
     drop(host_ep);
 }
 
-/// 模拟物理重编号的采集器：记录每次 `select_display`，并将帧的真实 `display_id` 映射为指定值。
+/// 模拟物理重编号的采集器：记录每次切屏调用，并仅在命中 `renumber_on_select` 目标后才切换到目标重编号帧 ID。
 struct RenumberingCapturer {
     selected: Arc<Mutex<Vec<u16>>>,
     actual_frame_display_id: Arc<Mutex<u16>>,
+    renumber_on_select: Option<(u16, u16)>,
+    active_device_name: Option<String>,
+    device_name_after_switch: Option<String>,
+}
+
+impl RenumberingCapturer {
+    /// 构造默认不触发重编号切换、持续输出 `actual_frame_display_id` 的采集器。
+    fn new(selected: Arc<Mutex<Vec<u16>>>, actual_frame_display_id: Arc<Mutex<u16>>) -> Self {
+        Self {
+            selected,
+            actual_frame_display_id,
+            renumber_on_select: None,
+            active_device_name: None,
+            device_name_after_switch: None,
+        }
+    }
 }
 
 impl ScreenCapturer for RenumberingCapturer {
@@ -4123,13 +4139,44 @@ impl ScreenCapturer for RenumberingCapturer {
         ])
     }
 
-    /// 记录被调用的切屏目标。
+    /// 记录被调用的切屏目标，并在匹配 `renumber_on_select` 时翻转为重编号后的实际输出帧 ID 与设备名。
     fn select_display(&mut self, display_id: u16) -> Result<(), AppError> {
         self.selected
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(display_id);
+        if let Some((expected, renumbered)) = self.renumber_on_select
+            && display_id == expected
+        {
+            *self
+                .actual_frame_display_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = renumbered;
+            self.active_device_name = self.device_name_after_switch.clone();
+        }
         Ok(())
+    }
+
+    /// 设备名精确切屏入口与 `select_display` 复用同一重编号切换语义。
+    fn select_display_for_device(
+        &mut self,
+        display_id: u16,
+        _device_name: &str,
+    ) -> Result<(), AppError> {
+        self.select_display(display_id)
+    }
+
+    fn active_display_device_name(&self) -> Option<&str> {
+        self.active_device_name.as_deref()
+    }
+
+    fn selected_display_id(&self) -> Option<u16> {
+        Some(
+            *self
+                .actual_frame_display_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        )
     }
 
     /// 持续输出带有权威 `actual_frame_display_id` 的真实帧。
@@ -4246,8 +4293,8 @@ async fn setup_b2_session_fixture() -> (
     )
 }
 
-/// B2 回归：请求切屏到 `requested=1` 但采集端物理重编号返回 `actual=0` 时，
-/// 编排器、运行器、光标路由暂存目标与发出的 `NegotiateStream` 必须全部收敛到 `0`。
+/// B2 回归：主屏从独立初始 ID `3` 出发，请求切屏到 `requested=1` 后仅在 `select_display(1)` 被调用后
+/// 才发射重编号帧 `actual=0`；编排器、运行器、光标路由与发出的 `NegotiateStream` 必须经确认路径全部收敛到 `0`。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn b2_confirm_switch_converges_to_renumbered_actual_display_id() {
     use nndesk_application::ControlMessage;
@@ -4256,13 +4303,27 @@ async fn b2_confirm_switch_converges_to_renumbered_actual_display_id() {
         setup_b2_session_fixture().await;
     let (webrtc_slot, _ctrl_rx, _dgram_rx) = crate::host_ext_handlers::WebRtcSessionSlot::new();
 
+    #[cfg(windows)]
+    let device_name_after_switch = nndesk_media::CaptureFactory::enumerate_displays()
+        .ok()
+        .and_then(|displays| {
+            displays
+                .into_iter()
+                .find(|d| d.id == 1)
+                .map(|d| d.name)
+                .filter(|name| !name.trim().is_empty())
+        });
+    #[cfg(not(windows))]
+    let device_name_after_switch: Option<String> = None;
+
     let selected = Arc::new(Mutex::new(Vec::new()));
-    let actual_frame_display_id = Arc::new(Mutex::new(0u16));
+    let actual_frame_display_id = Arc::new(Mutex::new(3u16));
+    let mut capturer =
+        RenumberingCapturer::new(Arc::clone(&selected), Arc::clone(&actual_frame_display_id));
+    capturer.renumber_on_select = Some((1, 0));
+    capturer.device_name_after_switch = device_name_after_switch;
     let runner = spawn_boxed_runner(
-        Box::new(RenumberingCapturer {
-            selected: Arc::clone(&selected),
-            actual_frame_display_id: Arc::clone(&actual_frame_display_id),
-        }),
+        Box::new(capturer),
         Wave5Encoder {
             codec: VideoCodecKind::H264,
             hardware: false,
@@ -4270,7 +4331,7 @@ async fn b2_confirm_switch_converges_to_renumbered_actual_display_id() {
             keyframe_requests: Arc::new(AtomicUsize::new(0)),
             configurations: Arc::new(Mutex::new(Vec::new())),
         },
-        1,
+        3,
     );
     let primary_runner = Arc::new(Mutex::new(Some(runner)));
     let streams = SubordinateDisplayMap::new(
@@ -4278,7 +4339,7 @@ async fn b2_confirm_switch_converges_to_renumbered_actual_display_id() {
         Arc::new(Mutex::new(test_config(1500))),
     );
     streams.configure_primary_cursor(super::PrimaryCursorConfig {
-        display_id: 2,
+        display_id: 3,
         binding_generation: 1,
         requested_mode: nndesk_domain::CursorMode::DesktopLocal,
         backend_label: "Stub",
@@ -4289,11 +4350,46 @@ async fn b2_confirm_switch_converges_to_renumbered_actual_display_id() {
     {
         let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
         streams
-            .attach_primary_runner(guard.as_ref().expect("primary runner"), 2)
+            .attach_primary_runner(guard.as_ref().expect("primary runner"), 3)
             .expect("attach primary runner");
     }
 
-    // 模拟观看端请求切屏至 B(1)，底层重编号后实际出帧为 0。
+    // 同步等待首帧（display_id=3）真实穿过采集与编码管线，避免仅读到 initial_display_id 初始值就提前切屏。
+    let encoded_rx = primary_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .expect("primary runner")
+        .encoded_receiver()
+        .clone();
+    let sync_deadline = Instant::now() + Duration::from_secs(2);
+    let initial_frame = loop {
+        match encoded_rx.try_recv() {
+            Ok(frame) => break frame,
+            Err(err) if err.is_empty() => {
+                assert!(
+                    Instant::now() < sync_deadline,
+                    "未在期限内消费到初始帧 display_id=3"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            Err(_) => {
+                panic!("等待初始帧期间编码输出通道已关闭");
+            }
+        }
+    };
+    assert_eq!(initial_frame.header.display_id, 3);
+    assert_eq!(
+        primary_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .expect("primary runner")
+            .active_display_id(),
+        3
+    );
+
+    // 模拟观看端请求切屏至 B(1)，底层在 select_display(1) 后重编号出帧为 0。
     let mut injector = NoopInputInjector;
     orchestrator
         .handle_control_message(
@@ -4321,9 +4417,20 @@ async fn b2_confirm_switch_converges_to_renumbered_actual_display_id() {
     .await;
 
     assert_eq!(
+        *selected.lock().unwrap_or_else(|p| p.into_inner()),
+        vec![1],
+        "必须经由 select_display/select_display_for_device(1) 触发重编号确认路径"
+    );
+    assert_eq!(
         orchestrator.active_display_id(sid),
         Some(0),
         "编排器必须提交物理重编号后的 actual_display_id=0"
+    );
+    assert!(
+        orchestrator
+            .session_negotiated_if_active_display(sid, 0)
+            .is_some(),
+        "编排器确认路径必须处于已提交的 display_id=0"
     );
     let runner_actual = primary_runner
         .lock()
@@ -4331,10 +4438,13 @@ async fn b2_confirm_switch_converges_to_renumbered_actual_display_id() {
         .as_ref()
         .expect("primary runner")
         .active_display_id();
-    assert_eq!(runner_actual, 0);
+    assert_eq!(
+        runner_actual, 0,
+        "确认路径必须使运行器从 3 切换收敛到重编号后的 0"
+    );
     assert!(
-        streams.cursor.primary_cursor_route_needs_recovery(0)
-            || streams.cursor.primary_display_id() == Some(0)
+        !streams.cursor.primary_cursor_route_needs_recovery(0),
+        "确认路径完成后主屏光标路由不得处于需要恢复的状态"
     );
     // 接收首帧确认后的 NegotiateStream 必须携带 display_id=0。
     match tokio::time::timeout(Duration::from_secs(2), peers.viewer.recv_control())
@@ -4391,10 +4501,10 @@ async fn b2_superseded_queued_switch_skips_physical_confirm_under_runner_op_lock
 
     let selected = Arc::new(Mutex::new(Vec::new()));
     let runner = spawn_boxed_runner(
-        Box::new(RenumberingCapturer {
-            selected: Arc::clone(&selected),
-            actual_frame_display_id: Arc::new(Mutex::new(0u16)),
-        }),
+        Box::new(RenumberingCapturer::new(
+            Arc::clone(&selected),
+            Arc::new(Mutex::new(0u16)),
+        )),
         Wave5Encoder {
             codec: VideoCodecKind::H264,
             hardware: false,
@@ -4529,6 +4639,197 @@ async fn b2_superseded_queued_switch_skips_physical_confirm_under_runner_op_lock
         "被 A(0) 回滚取代的 ABR 切屏 B(1) 不得触发物理切屏"
     );
     assert_eq!(orchestrator.active_display_id(sid), Some(0));
+
+    let maybe_runner = primary_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(runner) = maybe_runner {
+        stop_runner(runner).await;
+    }
+    peers.close().await;
+    let _ = orchestrator
+        .disconnect_session(
+            sid,
+            "done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await;
+    drop(viewer_ep);
+    drop(host_ep);
+}
+
+/// B2 回归：显式切屏 B(1) 通过前检并进入 `unsubscribe_display(1).await` 阻塞等待副屏回收期间，
+/// 若编排器被更新目标 C(2) 取代，退订完成后二次复核必须拦截并跳过对 B(1) 的物理切屏。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b2_superseded_during_subordinate_teardown_skips_physical_switch() {
+    use nndesk_application::ControlMessage;
+
+    let (orchestrator, sid, host_ep, viewer_ep, peers, _viewer, _viewer_gen, _init_neg) =
+        setup_b2_session_fixture().await;
+    let (webrtc_slot, _ctrl_rx, _dgram_rx) = crate::host_ext_handlers::WebRtcSessionSlot::new();
+
+    let selected = Arc::new(Mutex::new(Vec::new()));
+    let primary = spawn_boxed_runner(
+        Box::new(RenumberingCapturer::new(
+            Arc::clone(&selected),
+            Arc::new(Mutex::new(0u16)),
+        )),
+        Wave5Encoder {
+            codec: VideoCodecKind::H264,
+            hardware: false,
+            keyframe_pending: false,
+            keyframe_requests: Arc::new(AtomicUsize::new(0)),
+            configurations: Arc::new(Mutex::new(Vec::new())),
+        },
+        0,
+    );
+    let primary_runner = Arc::new(Mutex::new(Some(primary)));
+    let streams = SubordinateDisplayMap::new(
+        Arc::clone(&primary_runner),
+        Arc::new(Mutex::new(test_config(1500))),
+    );
+    streams.configure_primary_cursor(super::PrimaryCursorConfig {
+        display_id: 0,
+        binding_generation: 1,
+        requested_mode: nndesk_domain::CursorMode::DesktopLocal,
+        backend_label: "Stub",
+        view_only: false,
+        peer_supported: true,
+        privacy_active: false,
+    });
+    {
+        let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
+        streams
+            .attach_primary_runner(guard.as_ref().expect("primary runner"), 0)
+            .expect("attach primary runner");
+    }
+
+    // 挂载阻塞式副屏 B(1)，确保退订停机精确卡在 `unsubscribe_display(1).await` 内部。
+    let sub_entered = Arc::new(AtomicBool::new(false));
+    let sub_release = Arc::new(AtomicBool::new(false));
+    let _release_guard = ReleaseCaptureOnDrop(Arc::clone(&sub_release));
+    let sub_dropped = Arc::new(AtomicBool::new(false));
+    let sub_runner = spawn_boxed_runner(
+        Box::new(BlockingCapturer {
+            entered: Arc::clone(&sub_entered),
+            release: Arc::clone(&sub_release),
+            sent_frame: false,
+            dropped: Arc::clone(&sub_dropped),
+        }),
+        Wave5Encoder {
+            codec: VideoCodecKind::H264,
+            hardware: false,
+            keyframe_pending: false,
+            keyframe_requests: Arc::new(AtomicUsize::new(0)),
+            configurations: Arc::new(Mutex::new(Vec::new())),
+        },
+        1,
+    );
+    {
+        let mut entries = streams.inner.lock().unwrap_or_else(|p| p.into_inner());
+        entries.insert(1, test_entry(sub_runner, 1, CancellationToken::new()));
+    }
+
+    // 等待阻塞副屏采集线程进入 capture_next，确保后续停机确实受 barrier 控制。
+    let entered_deadline = Instant::now() + Duration::from_secs(2);
+    while !sub_entered.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < entered_deadline,
+            "阻塞副屏未进入 capture_next"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    // 先切换逻辑目标到 B(1)，让显式切屏任务顺利通过 runner_op_lock 前检并进入 unsubscribe_display(1)。
+    let mut injector = NoopInputInjector;
+    orchestrator
+        .handle_control_message(
+            sid,
+            &ControlMessage::SwitchDisplay { display_id: 1 },
+            &mut injector,
+        )
+        .expect("switch to B(1)");
+
+    let runner_op_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let lock_task = Arc::clone(&runner_op_lock);
+    let orch_task = Arc::clone(&orchestrator);
+    let streams_task = streams.clone();
+    let runner_task = Arc::clone(&primary_runner);
+    let slot_task = webrtc_slot.clone();
+    let peer_task = Arc::clone(&peers.host);
+    let switch_task = tokio::spawn(async move {
+        crate::session_control::run_locked_explicit_display_switch(
+            crate::session_control::ExplicitSwitchArgs {
+                runner_op_lock: &lock_task,
+                orchestrator: &orch_task,
+                session_id: sid,
+                subordinate_runners: &streams_task,
+                media_runner: &runner_task,
+                capture_backend: "Stub",
+                webrtc_slot: &slot_task,
+                peer: &peer_task,
+            },
+            1,
+        )
+        .await;
+    });
+
+    // 等到副屏 1 已从映射表摘除（证明已通过前检并正在 unsubscribe_display(1).await 的 stop_entry 中阻塞）。
+    let teardown_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let still_present = streams
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&1);
+        if !still_present {
+            break;
+        }
+        assert!(
+            Instant::now() < teardown_deadline,
+            "显式切屏任务未进入 unsubscribe_display(1) 退订阶段"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    // 确认任务仍在等待副屏回收 barrier，随后将逻辑目标改写为 C(2) 并放行退订。
+    assert!(
+        !switch_task.is_finished(),
+        "释放 barrier 前显式切屏任务必须阻塞在 unsubscribe_display(1).await"
+    );
+    orchestrator
+        .handle_control_message(
+            sid,
+            &ControlMessage::SwitchDisplay { display_id: 2 },
+            &mut injector,
+        )
+        .expect("supersede B(1) with C(2) during teardown");
+    sub_release.store(true, Ordering::Release);
+
+    switch_task.await.expect("switch task finished");
+    assert!(
+        selected
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty(),
+        "退订副屏期间被 C(2) 取代后不得触发 B(1) 的物理切屏"
+    );
+    assert_eq!(
+        primary_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .expect("primary runner")
+            .active_display_id(),
+        0,
+        "主采集器 active_display_id 必须保持原值 0"
+    );
+    assert_eq!(
+        orchestrator.active_display_id(sid),
+        Some(2),
+        "编排器必须保持最新目标 C(2)"
+    );
 
     let maybe_runner = primary_runner
         .lock()

@@ -244,6 +244,19 @@ pub(super) fn dispatch_authorized_side_effects(
                     .subordinate_runners
                     .unsubscribe_display(display_id)
                     .await;
+                // 退订副屏的异步关闭窗口内可能已被更新切屏目标取代或会话结束，必须二次复核后再发起物理切屏。
+                if c_switch
+                    .orchestrator
+                    .session_negotiated_if_active_display(c_switch.session_id, display_id)
+                    .is_none()
+                {
+                    tracing::debug!(
+                        session_id = %c_switch.session_id,
+                        display_id,
+                        "桌面被控端显式切屏退订副屏后已被更新目标取代或会话已结束，跳过物理切屏"
+                    );
+                    return;
+                }
                 match c_switch
                     .subordinate_runners
                     .confirm_primary_display_switch(display_id, c_switch.capture_backend)

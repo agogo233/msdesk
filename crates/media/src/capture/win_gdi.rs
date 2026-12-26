@@ -467,6 +467,8 @@ pub struct WinGdiScreenCapturer {
     last_geometry_check_at: Instant,
     /// 当前绑定设备名在最近一次拓扑刷新中缺失；置位期间跳过 `BitBlt` 并返回 `AccessLost`，绝不回落按 ID 绑他屏。
     selected_device_missing: bool,
+    /// 当前是否由 `display_id = None` 且真实拓扑为空的极端受限会话合成主屏兜底。
+    is_synthetic_primary: bool,
 }
 
 // SAFETY: `WinGdiScreenCapturer` 仅由单一专用采集 OS 线程独占持有，不在多线程间共享 GDI 句柄。
@@ -549,6 +551,21 @@ pub fn resolve_selected_gdi_geometry(
     }
 }
 
+/// 解析 GDI 周期性几何刷新目标：合成主屏继续通过 `GetSystemMetrics` 刷新尺寸而不受真实拓扑为空影响，
+/// 真实显示器与显式切屏则严格委托 `resolve_selected_gdi_geometry` 执行按设备名强匹配。
+pub fn resolve_gdi_refresh_geometry(
+    selected_name: &str,
+    is_synthetic_primary: bool,
+    queried: Option<(i32, i32, u32, u32)>,
+    real_displays: &[DisplayInfo],
+    synthetic_primary: impl FnOnce() -> Option<DisplayInfo>,
+) -> Option<(Option<u16>, i32, i32, u32, u32)> {
+    if is_synthetic_primary {
+        return synthetic_primary().map(|d| (Some(d.id), d.x, d.y, d.width, d.height));
+    }
+    resolve_selected_gdi_geometry(selected_name, queried, real_displays)
+}
+
 impl WinGdiScreenCapturer {
     /// 创建并绑定指定显示器（`None` 表示主显示器）的 GDI 降级屏幕采集器。
     ///
@@ -557,6 +574,7 @@ impl WinGdiScreenCapturer {
     pub fn new(display_id: Option<u16>, pool: FrameBufferPool) -> Result<Self, AppError> {
         let _ = sync_current_thread_to_input_desktop();
         let real_displays = enumerate_real_windows_displays().unwrap_or_default();
+        let is_synthetic_primary = display_id.is_none() && real_displays.is_empty();
         let selected_display = select_gdi_display_for_request(
             real_displays,
             display_id,
@@ -566,6 +584,7 @@ impl WinGdiScreenCapturer {
             display_id = selected_display.id,
             width = selected_display.width,
             height = selected_display.height,
+            is_synthetic_primary,
             "已初始化 Windows GDI 降级屏幕采集器"
         );
         Ok(Self {
@@ -575,6 +594,7 @@ impl WinGdiScreenCapturer {
             last_raw_frame: Vec::new(),
             last_geometry_check_at: Instant::now(),
             selected_device_missing: false,
+            is_synthetic_primary,
         })
     }
 
@@ -610,6 +630,7 @@ impl WinGdiScreenCapturer {
             last_raw_frame: Vec::new(),
             last_geometry_check_at: Instant::now(),
             selected_device_missing: false,
+            is_synthetic_primary: false,
         })
     }
 
@@ -628,11 +649,21 @@ impl WinGdiScreenCapturer {
             return true;
         }
         self.last_geometry_check_at = Instant::now();
-        let queried = query_gdi_device_geometry(&self.selected_display.name);
-        let real_displays = enumerate_real_windows_displays().unwrap_or_default();
-        let Some((maybe_id, x, y, width, height)) =
-            resolve_selected_gdi_geometry(&self.selected_display.name, queried, &real_displays)
-        else {
+        let (queried, real_displays) = if self.is_synthetic_primary {
+            (None, Vec::new())
+        } else {
+            (
+                query_gdi_device_geometry(&self.selected_display.name),
+                enumerate_real_windows_displays().unwrap_or_default(),
+            )
+        };
+        let Some((maybe_id, x, y, width, height)) = resolve_gdi_refresh_geometry(
+            &self.selected_display.name,
+            self.is_synthetic_primary,
+            queried,
+            &real_displays,
+            synthetic_primary_gdi_fallback,
+        ) else {
             self.selected_device_missing = true;
             self.surface = None;
             self.last_raw_frame.clear();
@@ -715,6 +746,7 @@ impl ScreenCapturer for WinGdiScreenCapturer {
         self.last_raw_frame.clear();
         self.last_geometry_check_at = Instant::now();
         self.selected_device_missing = false;
+        self.is_synthetic_primary = false;
         Ok(())
     }
 
@@ -731,6 +763,7 @@ impl ScreenCapturer for WinGdiScreenCapturer {
         self.last_raw_frame.clear();
         self.last_geometry_check_at = Instant::now();
         self.selected_device_missing = false;
+        self.is_synthetic_primary = false;
         Ok(())
     }
 
@@ -830,6 +863,11 @@ impl ScreenCapturer for WinGdiScreenCapturer {
     /// 返回当前 GDI 采集器绑定的真实 Windows `DeviceName`，供切屏确认校验目标身份。
     fn active_display_device_name(&self) -> Option<&str> {
         Some(self.selected_display.name.as_str())
+    }
+
+    /// 返回当前 GDI 采集器实际选中的显示器 ID，供回滚提交重编号后的真实 ID。
+    fn selected_display_id(&self) -> Option<u16> {
+        Some(self.selected_display.id)
     }
 
     /// GDI 不提供可靠的独立光标形状与热点，始终诚实报告 `Excluded`。

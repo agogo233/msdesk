@@ -225,6 +225,33 @@ pub fn select_dxgi_output_index(
     )
 }
 
+/// 纯函数：严格按去空白且 ASCII 大小写不敏感的 `device_name` 在绑定列表中定位 DXGI 目标索引。
+///
+/// 约束：优先精确匹配 `(display_id, device_name)`，其次匹配发生合法重编号的同设备名；
+/// 空设备名或目标设备消失时一律返回 `None`，严禁退化为按数字 ID 或主屏匹配他屏。
+pub fn select_dxgi_binding_index_for_device<T>(
+    items: &[T],
+    name_of: impl Fn(&T) -> &str,
+    id_of: impl Fn(&T) -> u16,
+    display_id: u16,
+    device_name: &str,
+) -> Option<usize> {
+    let trimmed = device_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    items
+        .iter()
+        .position(|item| {
+            id_of(item) == display_id && name_of(item).trim().eq_ignore_ascii_case(trimmed)
+        })
+        .or_else(|| {
+            items
+                .iter()
+                .position(|item| name_of(item).trim().eq_ignore_ascii_case(trimmed))
+        })
+}
+
 /// 读取 duplication 权威旋转并诊断 output 不一致；未知枚举必须让上层降级而不能静默误转。
 fn query_display_rotation(
     duplication: &IDXGIOutputDuplication,
@@ -447,7 +474,7 @@ impl DxgiScreenCapturer {
             has_presented_initial_frame: false,
             last_wake_at,
         };
-        capturer.init_duplication_for_detailed(target_id, false)?;
+        capturer.init_duplication_for_detailed(target_id, false, None)?;
         Ok(capturer)
     }
 
@@ -679,19 +706,43 @@ impl DxgiScreenCapturer {
 
     /// 按目标 `display_id` 重新创建或复用共享 D3D11 设备与 `IDXGIOutputDuplication`（优先 `DuplicateOutput1`）。
     fn init_duplication_for(&mut self, display_id: u16) -> Result<(), AppError> {
-        self.init_duplication_for_detailed(display_id, false)
+        self.init_duplication_for_detailed(display_id, false, None)
+            .map_err(|err| err.error)
+    }
+
+    /// 按显式 `(display_id, device_name)` 精确切换 DXGI 输出；目标缺失或设备名为空时保留原复制会话不破坏。
+    pub fn select_display_for_device(
+        &mut self,
+        display_id: u16,
+        device_name: &str,
+    ) -> Result<(), AppError> {
+        self.init_duplication_for_detailed(display_id, true, Some(device_name))
             .map_err(|err| err.error)
     }
 
     /// 同步当前采集线程至最新活动输入桌面并重建 `IDXGIOutputDuplication`，保留底层可恢复错误判定。
     ///
     /// 事务约束：必须先解析目标是否具备有效 DXGI 绑定，再清理旧身份与释放旧复制句柄，
-    /// 防止切换到 `GdiOnly` 或不存在的 `display_id` 时破坏原先仍在正常采集的会话。
+    /// 防止切换到 `GdiOnly`、缺失设备名或不存在的 `display_id` 时破坏原先仍在正常采集的会话。
     fn init_duplication_for_detailed(
         &mut self,
         display_id: u16,
         explicit_switch: bool,
+        target_device_name: Option<&str>,
     ) -> Result<(), DuplicationInitError> {
+        let explicit_device_name = if let Some(raw_name) = target_device_name {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                return Err(DuplicationInitError {
+                    error: AppError::NotFound(format!("DXGI 显示器 #{display_id} 缺少有效设备名")),
+                    hresult: None,
+                    recoverable: false,
+                });
+            }
+            Some(trimmed)
+        } else {
+            None
+        };
         let stored_device_name = (!explicit_switch && self.output_device_name[0] != 0)
             .then(|| utf16_null_terminated(&self.output_device_name));
         let active_desktop = sync_current_thread_to_input_desktop();
@@ -707,23 +758,42 @@ impl DxgiScreenCapturer {
                 recoverable: true,
             });
         }
-        let binding_index = select_output_index_by_identity(
-            &bindings,
-            |binding| binding.info.name.as_str(),
-            |binding| binding.info.id,
-            |binding| binding.info.is_primary,
-            stored_device_name.as_deref(),
-            Some(display_id),
-        )
-        .ok_or_else(|| DuplicationInitError {
-            error: classify_missing_dxgi_binding(
-                &canonical,
+        let binding_index = if let Some(device_name) = explicit_device_name {
+            select_dxgi_binding_index_for_device(
+                &bindings,
+                |binding| binding.info.name.as_str(),
+                |binding| binding.info.id,
+                display_id,
+                device_name,
+            )
+            .ok_or_else(|| DuplicationInitError {
+                error: classify_missing_dxgi_binding(
+                    &canonical,
+                    Some(device_name),
+                    Some(display_id),
+                ),
+                hresult: None,
+                recoverable: false,
+            })?
+        } else {
+            select_output_index_by_identity(
+                &bindings,
+                |binding| binding.info.name.as_str(),
+                |binding| binding.info.id,
+                |binding| binding.info.is_primary,
                 stored_device_name.as_deref(),
                 Some(display_id),
-            ),
-            hresult: None,
-            recoverable: false,
-        })?;
+            )
+            .ok_or_else(|| DuplicationInitError {
+                error: classify_missing_dxgi_binding(
+                    &canonical,
+                    stored_device_name.as_deref(),
+                    Some(display_id),
+                ),
+                hresult: None,
+                recoverable: false,
+            })?
+        };
         let binding = &bindings[binding_index];
         if explicit_switch {
             self.clear_output_identity();
@@ -831,7 +901,8 @@ impl DxgiScreenCapturer {
         ) -> Result<T, AppError>,
     {
         if self.duplication.is_none()
-            && let Err(err) = self.init_duplication_for_detailed(self.selected_display_id, false)
+            && let Err(err) =
+                self.init_duplication_for_detailed(self.selected_display_id, false, None)
         {
             // 只有瞬态桌面访问/切换错误才退避重试；其余任何初始化错误都必须向上抛出，
             // 避免 `E_INVALIDARG` 等致命失败被伪装成 `AccessLost` 无限空转。
@@ -888,7 +959,7 @@ impl DxgiScreenCapturer {
                     self.last_wake_at = Some(now);
                 }
                 if let Err(init_err) =
-                    self.init_duplication_for_detailed(self.selected_display_id, false)
+                    self.init_duplication_for_detailed(self.selected_display_id, false, None)
                 {
                     let transient_init = init_err
                         .hresult
@@ -1201,8 +1272,16 @@ impl ScreenCapturer for DxgiScreenCapturer {
     }
 
     fn select_display(&mut self, display_id: u16) -> Result<(), AppError> {
-        self.init_duplication_for_detailed(display_id, true)
+        self.init_duplication_for_detailed(display_id, true, None)
             .map_err(|err| err.error)
+    }
+
+    fn select_display_for_device(
+        &mut self,
+        display_id: u16,
+        device_name: &str,
+    ) -> Result<(), AppError> {
+        DxgiScreenCapturer::select_display_for_device(self, display_id, device_name)
     }
 
     /// 返回 upright 宽高、脏区和 BGRA 字节；仅 GPU 旋转不可用时额外执行池化 CPU 旋转。
@@ -1263,6 +1342,11 @@ impl ScreenCapturer for DxgiScreenCapturer {
     /// 返回当前 DXGI 采集器绑定的真实 Windows GDI 设备名，供切屏确认防 ID 重编号误判。
     fn active_display_device_name(&self) -> Option<&str> {
         Some(self.selected_display_info().name.as_str())
+    }
+
+    /// 返回当前 DXGI 采集器实际选中的显示器 ID，供回滚提交重编号后的真实 ID。
+    fn selected_display_id(&self) -> Option<u16> {
+        Some(self.selected_display_id)
     }
 
     /// 返回 DXGI 实际光标元数据形态。
