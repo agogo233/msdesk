@@ -285,3 +285,107 @@ fn win_gdi_capturer_smoke_enumerates_and_captures_safely() {
         CaptureOutcome::Unchanged | CaptureOutcome::AccessLost => {}
     }
 }
+
+/// Issue #65 B3 回归：验证显式 `Some(0)` 在真实显示器集合为空时严禁回落 `GetSystemMetrics` 合成主屏，
+/// 且 `new_for_device` / `select_gdi_display_for_device` 拒绝空设备名、缺失设备名与被他屏占据的重编号槽位。
+#[cfg(windows)]
+#[test]
+fn win_gdi_explicit_id_rejects_synthetic_primary_and_new_for_device_enforces_identity() {
+    use nndesk_media::{
+        FrameBufferPool, WinGdiScreenCapturer,
+        capture::win_gdi::{select_gdi_display_for_device, select_gdi_display_for_request},
+    };
+
+    let synthetic = DisplayInfo {
+        id: 0,
+        name: "显示屏 1".to_owned(),
+        width: 1920,
+        height: 1080,
+        is_primary: true,
+        ..DisplayInfo::default()
+    };
+
+    // 1. 显式 Some(0) 在真实列表为空时必须拒绝合成主屏
+    let mut synthetic_called = false;
+    let explicit_res = select_gdi_display_for_request(Vec::new(), Some(0), || {
+        synthetic_called = true;
+        Some(synthetic.clone())
+    });
+    assert!(matches!(explicit_res, Err(AppError::NotFound(_))));
+    assert!(
+        !synthetic_called,
+        "显式 Some(0) 严禁触发 synthetic_primary_gdi_fallback"
+    );
+
+    // 2. 默认 None 在真实列表为空时仍保留合成主屏兜底
+    let mut synthetic_called = false;
+    let default_res = select_gdi_display_for_request(Vec::new(), None, || {
+        synthetic_called = true;
+        Some(synthetic.clone())
+    });
+    assert_eq!(default_res.expect("default none uses synthetic").id, 0);
+    assert!(synthetic_called);
+
+    // 3. select_gdi_display_for_device 拒绝空/空白、缺失以及槽位被另一块物理屏占据的重编号
+    let display_1 = DisplayInfo {
+        id: 0,
+        name: r"\\.\DISPLAY1".to_owned(),
+        width: 1920,
+        height: 1080,
+        is_primary: true,
+        ..DisplayInfo::default()
+    };
+    let display_2 = DisplayInfo {
+        id: 1,
+        name: r"\\.\DISPLAY2".to_owned(),
+        width: 1280,
+        height: 720,
+        is_primary: false,
+        ..DisplayInfo::default()
+    };
+    assert!(matches!(
+        select_gdi_display_for_device(vec![display_1.clone()], 0, ""),
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        select_gdi_display_for_device(vec![display_1.clone()], 0, "   "),
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        select_gdi_display_for_device(vec![display_1.clone()], 0, r"\\.\DISPLAY2"),
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        select_gdi_display_for_device(vec![display_1.clone()], 1, r"\\.\DISPLAY9"),
+        Err(AppError::NotFound(_))
+    ));
+
+    // 同一设备名仅发生 ID 重编号时仍精确锁定同一物理设备而非槽位上的其他屏
+    let moved_display_2 = DisplayInfo {
+        id: 0,
+        ..display_2.clone()
+    };
+    let matched = select_gdi_display_for_device(
+        vec![moved_display_2, DisplayInfo { id: 1, ..display_1 }],
+        1,
+        r"\\.\display2",
+    )
+    .expect("renumbered same device should still match by DeviceName");
+    assert_eq!(matched.id, 0);
+    assert_eq!(matched.name, r"\\.\DISPLAY2");
+
+    // 4. WinGdiScreenCapturer::new_for_device 实测入口拒绝空/空白/不存在设备名
+    let pool = FrameBufferPool::new(2, 4 * 1024 * 1024);
+    assert!(matches!(
+        WinGdiScreenCapturer::new_for_device(0, "", pool.clone()),
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        WinGdiScreenCapturer::new_for_device(0, "   ", pool.clone()),
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        WinGdiScreenCapturer::new_for_device(0, r"\\.\NNDESK_MISSING_MONITOR_99", pool),
+        Err(AppError::NotFound(_))
+    ));
+}

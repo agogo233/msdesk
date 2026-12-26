@@ -126,25 +126,30 @@ fn evaluate_output_virtual_detects_active_iddcx_adapter_and_active_virtual_monit
         false,
         true
     ));
+    let basic_render = nndesk_domain::WindowsDxgiOutputCandidate {
+        device_name: r"\\.\DISPLAY9".to_owned(),
+        vendor_id: 0x1414,
+        device_id: 0x008C,
+        adapter_flags: 2,
+        adapter_desc: "Microsoft Basic Render Driver".to_owned(),
+        is_software_adapter: true,
+        is_virtual_output: false,
+    };
     assert!(nndesk_domain::should_include_dxgi_adapter_output_with_gdi(
-        0x1414,
-        0x008C,
-        2,
-        "Microsoft Basic Render Driver",
-        false,
-        false,
-        true,
-        true
+        &basic_render,
+        nndesk_domain::DxgiOutputIncludeContext {
+            already_claimed_device_name: false,
+            has_other_active_outputs: true,
+            corroborated_by_valid_gdi: true,
+        },
     ));
     assert!(!nndesk_domain::should_include_dxgi_adapter_output_with_gdi(
-        0x1414,
-        0x008C,
-        2,
-        "Microsoft Basic Render Driver",
-        false,
-        true,
-        true,
-        true
+        &basic_render,
+        nndesk_domain::DxgiOutputIncludeContext {
+            already_claimed_device_name: true,
+            has_other_active_outputs: true,
+            corroborated_by_valid_gdi: true,
+        },
     ));
     assert!(should_include_dxgi_adapter_output(
         0x1414,

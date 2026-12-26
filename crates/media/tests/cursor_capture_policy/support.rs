@@ -47,6 +47,8 @@ struct CaptureState {
     block_next_mode: bool,
     mode_change_entered: bool,
     release_mode_change: bool,
+    backend_label: Option<&'static str>,
+    fail_capture_error: Option<AppError>,
 }
 
 pub(super) struct ScriptedCapturer {
@@ -108,6 +110,9 @@ impl ScreenCapturer for ScriptedCapturer {
     fn capture_next(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
         thread::sleep(Duration::from_millis(u64::from(timeout_ms.min(1))));
         let mut state = self.shared.lock();
+        if let Some(err) = state.fail_capture_error.take() {
+            return Err(err);
+        }
         if state.force_frame {
             if !state.frame_release {
                 return Ok(CaptureOutcome::Unchanged);
@@ -161,6 +166,10 @@ impl ScreenCapturer for ScriptedCapturer {
             self.shared.changed.notify_all();
         }
         Ok(CaptureOutcome::Unchanged)
+    }
+
+    fn backend_label(&self) -> Option<&'static str> {
+        self.shared.lock().backend_label
     }
 
     fn take_pending_cursor(&mut self) -> Option<CursorInfo> {
@@ -290,6 +299,27 @@ pub(super) fn spawn_runner(
     Arc<SharedCapturer>,
     Arc<Mutex<EncoderState>>,
 ) {
+    spawn_runner_with_options(
+        initial_mode,
+        emit_cursor,
+        fallback_separate_to_excluded,
+        0,
+        None,
+    )
+}
+
+/// 启动带自定义初始显示器 ID 与模拟后端标签的运行器，供 B3 切屏失败回滚回归使用。
+pub(super) fn spawn_runner_with_options(
+    initial_mode: CursorCaptureMode,
+    emit_cursor: bool,
+    fallback_separate_to_excluded: bool,
+    initial_display_id: u16,
+    backend_label: Option<&'static str>,
+) -> (
+    HostMediaRunner,
+    Arc<SharedCapturer>,
+    Arc<Mutex<EncoderState>>,
+) {
     let shared = Arc::new(SharedCapturer {
         state: Mutex::new(CaptureState {
             mode: initial_mode,
@@ -300,7 +330,7 @@ pub(super) fn spawn_runner(
             serial: 0,
             cursor_publications: 0,
             pending: None,
-            selected_display: 0,
+            selected_display: initial_display_id,
             display_fallback: None,
             display_enumeration_lag: false,
             force_frame: true,
@@ -312,6 +342,8 @@ pub(super) fn spawn_runner(
             block_next_mode: false,
             mode_change_entered: false,
             release_mode_change: false,
+            backend_label,
+            fail_capture_error: None,
         }),
         changed: Condvar::new(),
     });
@@ -326,6 +358,7 @@ pub(super) fn spawn_runner(
         }),
         Box::new(encoder),
         HostMediaConfig {
+            initial_display_id,
             target_fps: 240,
             capture_timeout_ms: 1,
             encoded_queue_depth: 32,
@@ -374,6 +407,23 @@ pub(super) fn wait_for_display_selection(shared: &SharedCapturer, display_id: u1
     wait_state(shared, |state| {
         state.selected_display == display_id && state.force_frame
     })
+}
+
+/// 等待采集器确实收到过指定目标 ID 的 `select_display` 调用（兼容 fallback 重定向回旧 ID 的场景）。
+pub(super) fn wait_for_display_request(shared: &SharedCapturer, requested_id: u16) -> bool {
+    wait_state(shared, |state| {
+        state.display_selections.contains(&requested_id) && state.force_frame
+    })
+}
+
+/// 读取当前脚本采集器已产出的真实帧序号，用于确认测试放行的旧屏帧已被媒体循环实际消费。
+pub(super) fn frame_serial(shared: &SharedCapturer) -> u64 {
+    shared.lock().frame_serial
+}
+
+/// 等待脚本采集器的真实帧序号至少到达 `target_serial`。
+pub(super) fn wait_for_frame_serial(shared: &SharedCapturer, target_serial: u64) -> bool {
+    wait_state(shared, |state| state.frame_serial >= target_serial)
 }
 
 /// 放行一个真实帧并返回它的 payload 标记。
@@ -522,6 +572,13 @@ pub(super) fn assert_no_packet_at_or_after(
             }
         }
     }
+}
+
+/// 在下次 `capture_next` 注入指定错误，用于验证切屏等待首帧期间的运行期故障回滚路径。
+#[cfg(windows)]
+pub(super) fn inject_next_capture_error(shared: &Arc<SharedCapturer>, err: AppError) {
+    shared.lock().fail_capture_error = Some(err);
+    shared.changed.notify_all();
 }
 
 /// 测试 panic 时也尽量停止运行器，避免脚本线程滞留影响后续用例。

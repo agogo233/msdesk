@@ -341,4 +341,28 @@ fn vram_gdi_fallback_never_falls_back_to_primary_on_explicit_switch_or_gdi_only_
     );
     assert_eq!(res.expect("primary fallback"), 0);
     assert!(primary_called);
+
+    // 5. B3 回归：显式切屏期间目标设备名缺失 -> 直接返回 NotFound 且绝不调用 primary
+    let mut primary_called = false;
+    let target_device_name: Option<&str> = None;
+    let res = build_gdi_fallback_for_vram_error(
+        1,
+        true,
+        false,
+        |exact_id| {
+            let Some(name) = target_device_name.filter(|n| !n.trim().is_empty()) else {
+                return Err::<u16, AppError>(AppError::NotFound(format!(
+                    "missing device name for #{exact_id}"
+                )));
+            };
+            assert!(!name.is_empty());
+            Ok(exact_id)
+        },
+        || {
+            primary_called = true;
+            Ok(0)
+        },
+    );
+    assert!(matches!(res, Err(AppError::NotFound(_))));
+    assert!(!primary_called);
 }

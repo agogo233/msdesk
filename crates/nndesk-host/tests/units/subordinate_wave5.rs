@@ -3714,8 +3714,9 @@ async fn subordinate_display_rebuild_uses_exclusive_lease_handoff() {
 #[path = "../shared/cursor_wave13_unit_shared.rs"]
 mod wave13_contract;
 
-/// Issue #65 回归：验证确认主屏切屏失败或重试耗尽后，仅当编排器逻辑 `active_display_id`
-/// 仍停留在失败目标时才回退至采集线程实际仍在抓取的显示器 ID；且不覆写不存在会话或更新切屏目标。
+/// Issue #65 B2 回归：验证确认主屏切屏失败或重试耗尽后，仅当编排器逻辑 `active_display_id`
+/// 仍停留在失败目标时才回退至采集线程实际仍在抓取的显示器 ID，并通过回环控制通道向观看端
+/// 推送纠偏后的权威 `ControlMessage::NegotiateStream`；且更新切屏目标 C 取代 B 后不会发出过期回滚包。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn orchestrator_reconcile_active_display_rolls_back_failed_target_without_clobbering_newer_switch()
  {
@@ -3769,7 +3770,7 @@ async fn orchestrator_reconcile_active_display_rolls_back_failed_target_without_
         StreamProfile::balanced(),
     )
     .expect("viewer");
-    let _viewer_session = viewer
+    let viewer_session = viewer
         .connect(
             ViewerConnectRequest {
                 target,
@@ -3788,10 +3789,21 @@ async fn orchestrator_reconcile_active_display_rolls_back_failed_target_without_
         .expect("viewer connect");
     let record = accept_task.await.expect("accept task");
     let sid = record.session_id;
+    let peers = loopback_peers().await;
+    let (webrtc_slot, _ctrl_rx, _dgram_rx) = crate::host_ext_handlers::WebRtcSessionSlot::new();
 
-    assert!(!orchestrator.reconcile_active_display_if_matches(SessionId::new(), 1, 0));
-    assert!(!orchestrator.reconcile_active_display_if_matches(sid, 0, 0));
+    assert!(
+        orchestrator
+            .reconcile_active_display_if_matches(SessionId::new(), 1, 0)
+            .is_none()
+    );
+    assert!(
+        orchestrator
+            .reconcile_active_display_if_matches(sid, 0, 0)
+            .is_none()
+    );
 
+    // 场景 1：观看端请求 A(0) -> B(1)，宿主机切屏失败后回退到 A(0) 并推送权威 NegotiateStream(0)
     let mut injector = NoopInputInjector;
     orchestrator
         .handle_control_message(
@@ -3801,17 +3813,80 @@ async fn orchestrator_reconcile_active_display_rolls_back_failed_target_without_
         )
         .expect("switch to display 1");
     assert_eq!(orchestrator.active_display_id(sid), Some(1));
+    let mut optimistic_b = record.negotiated.clone();
+    optimistic_b.display_id = 1;
+    viewer
+        .update_negotiated(viewer_session.generation, optimistic_b)
+        .expect("viewer tracks requested display 1");
+    assert_eq!(viewer.snapshot().active_display_id, Some(1));
+
     assert!(
-        !orchestrator.reconcile_active_display_if_matches(sid, 2, 0),
+        orchestrator
+            .reconcile_active_display_if_matches(sid, 2, 0)
+            .is_none(),
         "过期失败目标 2 不得覆盖当前逻辑目标 1"
     );
     assert_eq!(orchestrator.active_display_id(sid), Some(1));
-    assert!(
-        orchestrator.reconcile_active_display_if_matches(sid, 1, 0),
-        "匹配失败目标 1 时必须回退至实际采集屏 0"
-    );
+
+    let restored_neg = orchestrator
+        .reconcile_active_display_if_matches(sid, 1, 0)
+        .expect("匹配失败目标 1 时必须回退至实际采集屏 0 并返回权威协商");
+    assert_eq!(restored_neg.display_id, 0);
     assert_eq!(orchestrator.active_display_id(sid), Some(0));
 
+    let latest_neg = orchestrator
+        .session_negotiated_if_active_display(sid, restored_neg.display_id)
+        .expect("发送前复核必须确认当前活跃屏仍为 0");
+    assert_eq!(latest_neg.display_id, 0);
+    webrtc_slot
+        .send_control_prefer_p2p(&peers.host, &ControlMessage::NegotiateStream(latest_neg))
+        .await
+        .expect("发送回滚纠偏 NegotiateStream");
+    match tokio::time::timeout(Duration::from_secs(2), peers.viewer.recv_control())
+        .await
+        .expect("接收回滚 NegotiateStream 超时")
+        .expect("读取控制消息")
+    {
+        Some(ControlMessage::NegotiateStream(received)) => {
+            assert_eq!(received.display_id, 0);
+            viewer
+                .update_negotiated(viewer_session.generation, received)
+                .expect("viewer 消费回滚协商");
+        }
+        other => panic!("期望收到 NegotiateStream(display_id=0)，实际：{other:?}"),
+    }
+    assert_eq!(viewer.snapshot().active_display_id, Some(0));
+
+    // 场景 2：更新切屏到 C(2) 取代失败目标 B(1) 后，迟到回滚与复核均不得推送过期 NegotiateStream(0)
+    orchestrator
+        .handle_control_message(
+            sid,
+            &ControlMessage::SwitchDisplay { display_id: 2 },
+            &mut injector,
+        )
+        .expect("switch to display 2");
+    assert_eq!(orchestrator.active_display_id(sid), Some(2));
+    assert!(
+        orchestrator
+            .reconcile_active_display_if_matches(sid, 1, 0)
+            .is_none(),
+        "滞后的 B(1) 回滚不得覆写更新的目标 C(2)"
+    );
+    assert!(
+        orchestrator
+            .session_negotiated_if_active_display(sid, 0)
+            .is_none(),
+        "活跃屏已切换至 C(2) 时发送前复核必须拦截过期 NegotiateStream(0)"
+    );
+    assert_eq!(orchestrator.active_display_id(sid), Some(2));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), peers.viewer.recv_control())
+            .await
+            .is_err(),
+        "被更新切屏取代的回滚不得发出过期 NegotiateStream(0)"
+    );
+
+    peers.close().await;
     let _ = orchestrator
         .disconnect_session(
             sid,

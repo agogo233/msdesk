@@ -378,6 +378,75 @@ fn confirmed_display_switch_timeout_rolls_back_before_late_frame() {
     support::shutdown(host);
 }
 
+/// Issue #65 B3 回归：A(0) -> B(7) 等待首帧确认期间，若捕获到的仍是旧屏 A(0) 的帧，
+/// 严禁将 A 误确认为 B 的切屏成功，必须继续等待直至超时回滚。
+#[test]
+fn confirmed_display_switch_rejects_previous_display_frame_until_timeout() {
+    let (host, capturer, _) = support::spawn_runner(CursorCaptureMode::Excluded, false, false);
+    let initial = host
+        .encoded_receiver()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("initial display A frame");
+    assert_eq!(initial.header.display_id, 0);
+
+    support::set_display_fallback(&capturer, Some(0));
+    let before_serial = support::frame_serial(&capturer);
+    thread::scope(|scope| {
+        let request = scope
+            .spawn(|| host.switch_display_confirmed_with_timeout(7, Duration::from_millis(80)));
+        assert!(support::wait_for_display_request(&capturer, 7));
+        support::release_frame(&capturer);
+        assert!(
+            support::wait_for_frame_serial(&capturer, before_serial + 1),
+            "必须确认旧屏 A(0) 的真实帧已被采集线程消费"
+        );
+        let result = request.join().expect("display request thread");
+        assert!(
+            matches!(result, Err(AppError::Timeout(_))),
+            "捕获旧屏 A(0) 不得被误确认为切屏至 B(7) 成功: {result:?}"
+        );
+    });
+    assert_eq!(host.active_display_id(), 0);
+    support::shutdown(host);
+}
+
+/// Issue #65 B3 回归：A(50) -> B(51) 在 B 首帧到来前遭遇可降级 DXGI 运行期故障时，
+/// 若目标 B 的 GDI 精确恢复失败，必须先回滚并返回错误，绝不回落或把 A 误确认为 B。
+#[cfg(windows)]
+#[test]
+fn confirmed_display_switch_runtime_dxgi_failure_before_first_frame_rolls_back_without_acking_previous()
+ {
+    let (host, capturer, _) = support::spawn_runner_with_options(
+        CursorCaptureMode::Excluded,
+        false,
+        false,
+        50,
+        Some("DXGI"),
+    );
+    let initial = host
+        .encoded_receiver()
+        .recv_timeout(Duration::from_secs(2))
+        .expect("initial display A frame");
+    assert_eq!(initial.header.display_id, 50);
+
+    thread::scope(|scope| {
+        let request = scope
+            .spawn(|| host.switch_display_confirmed_with_timeout(51, Duration::from_millis(500)));
+        assert!(support::wait_for_display_selection(&capturer, 51));
+        support::inject_next_capture_error(
+            &capturer,
+            AppError::Media("DXGI_ERROR_UNSUPPORTED (0x887A0004)".to_owned()),
+        );
+        let result = request.join().expect("display request thread");
+        assert!(
+            result.is_err(),
+            "B 首帧前 DXGI 故障且无法精确恢复 B 时必须回滚报错: {result:?}"
+        );
+    });
+    assert_eq!(host.active_display_id(), 50);
+    support::shutdown(host);
+}
+
 /// 暂停旧管线建立确定性基线，再验证迁移后只有显式放行的真实新帧能编码并发布边界。
 fn assert_fresh_epoch_transition(
     initial: CursorCaptureMode,

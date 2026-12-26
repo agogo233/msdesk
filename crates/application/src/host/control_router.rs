@@ -146,7 +146,7 @@ fn rollback_media_profile_transaction_entry(
 
 impl HostSessionOrchestrator {
     /// 仅当编排器逻辑 `active_display_id` 仍停留在失败目标上时，将其回退至采集线程实际仍在抓取的
-    /// `actual_display_id` 并重算会话协商参数。
+    /// `actual_display_id` 并重算会话协商参数，返回回退后的权威 `StreamNegotiation` 供宿主同步告知观看端。
     ///
     /// 并发约束：通过比较 `expected_failed_target` 避免晚到的旧切屏失败覆写用户随后发起的新切屏目标。
     pub fn reconcile_active_display_if_matches(
@@ -154,22 +154,37 @@ impl HostSessionOrchestrator {
         session_id: SessionId,
         expected_failed_target: u16,
         actual_display_id: u16,
-    ) -> bool {
+    ) -> Option<StreamNegotiation> {
         if expected_failed_target == actual_display_id {
-            return false;
+            return None;
         }
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         let host_caps = guard.config.capabilities.clone();
         let displays_snapshot = guard.config.displays.clone();
-        let Some(entry) = guard.sessions.get_mut(&session_id) else {
-            return false;
-        };
+        let entry = guard.sessions.get_mut(&session_id)?;
         if entry.record.active_display_id != expected_failed_target {
-            return false;
+            return None;
         }
         entry.record.active_display_id = actual_display_id;
         recompute_session_negotiation(entry, None, &host_caps, &displays_snapshot, None);
-        true
+        Some(entry.record.negotiated.clone())
+    }
+
+    /// 仅当会话当前逻辑 `active_display_id` 及其协商结果的 `display_id` 仍精确等于 `expected_display_id` 时，
+    /// 返回最新权威 `StreamNegotiation`，用于在异步发送回滚纠偏 `NegotiateStream` 前拦截过期推送。
+    pub fn session_negotiated_if_active_display(
+        &self,
+        session_id: SessionId,
+        expected_display_id: u16,
+    ) -> Option<StreamNegotiation> {
+        let guard = self.state.lock().expect("host state mutex poisoned");
+        let entry = guard.sessions.get(&session_id)?;
+        if entry.record.active_display_id != expected_display_id
+            || entry.record.negotiated.display_id != expected_display_id
+        {
+            return None;
+        }
+        Some(entry.record.negotiated.clone())
     }
 
     /// 返回最后成功提交的媒体配置及当前候选 revision fence，不会把未提交候选当成已提交配置。

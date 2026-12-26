@@ -82,10 +82,10 @@ pub use traversal_policy::{
     PunchRole, TraversalPlan, TraversalStrategy, plan_traversal, predicted_ports_for_peer,
 };
 pub use virtual_display_classify::{
-    DISPLAY_MONITOR_ACTIVE_FLAG, DxgiRawOutputMeta, GdiMonitorRecord, MS_BASIC_RENDER_DEVICE_ID,
-    MS_BASIC_RENDER_VENDOR_ID, ResolvedWindowsDisplay, VirtualDisplayDriverKind,
-    WindowsDisplayCaptureSource, WindowsDxgiOutputCandidate, WindowsGdiDisplayCandidate,
-    classify_virtual_driver, is_microsoft_basic_render_adapter, resolve_windows_display_topology,
-    select_active_gdi_monitor, select_two_pass_dxgi_device_names,
+    DISPLAY_MONITOR_ACTIVE_FLAG, DxgiOutputIncludeContext, DxgiRawOutputMeta, GdiMonitorRecord,
+    MS_BASIC_RENDER_DEVICE_ID, MS_BASIC_RENDER_VENDOR_ID, ResolvedWindowsDisplay,
+    VirtualDisplayDriverKind, WindowsDisplayCaptureSource, WindowsDxgiOutputCandidate,
+    WindowsGdiDisplayCandidate, classify_virtual_driver, is_microsoft_basic_render_adapter,
+    resolve_windows_display_topology, select_active_gdi_monitor, select_two_pass_dxgi_device_names,
     should_include_dxgi_adapter_output, should_include_dxgi_adapter_output_with_gdi,
 };

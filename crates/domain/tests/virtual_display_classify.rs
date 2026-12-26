@@ -3,11 +3,11 @@
 //! @author kongweiguang
 
 use nndesk_domain::{
-    DISPLAY_MONITOR_ACTIVE_FLAG, DxgiRawOutputMeta, GdiMonitorRecord, MS_BASIC_RENDER_DEVICE_ID,
-    MS_BASIC_RENDER_VENDOR_ID, ResolvedWindowsDisplay, VirtualDisplayDriverKind,
-    WindowsDisplayCaptureSource, WindowsDxgiOutputCandidate, WindowsGdiDisplayCandidate,
-    classify_virtual_driver, is_microsoft_basic_render_adapter, resolve_windows_display_topology,
-    select_active_gdi_monitor, select_two_pass_dxgi_device_names,
+    DISPLAY_MONITOR_ACTIVE_FLAG, DxgiOutputIncludeContext, DxgiRawOutputMeta, GdiMonitorRecord,
+    MS_BASIC_RENDER_DEVICE_ID, MS_BASIC_RENDER_VENDOR_ID, ResolvedWindowsDisplay,
+    VirtualDisplayDriverKind, WindowsDisplayCaptureSource, WindowsDxgiOutputCandidate,
+    WindowsGdiDisplayCandidate, classify_virtual_driver, is_microsoft_basic_render_adapter,
+    resolve_windows_display_topology, select_active_gdi_monitor, select_two_pass_dxgi_device_names,
     should_include_dxgi_adapter_output_with_gdi,
 };
 
@@ -460,36 +460,80 @@ fn resolve_windows_display_topology_merges_corroborated_basic_render_and_gdi_onl
         ]
     );
 
+    let basic_render = WindowsDxgiOutputCandidate {
+        device_name: r"\\.\DISPLAY9".to_owned(),
+        vendor_id: MS_BASIC_RENDER_VENDOR_ID,
+        device_id: MS_BASIC_RENDER_DEVICE_ID,
+        adapter_flags: 2,
+        adapter_desc: "Microsoft Basic Render Driver".to_owned(),
+        is_software_adapter: true,
+        is_virtual_output: false,
+    };
     assert!(should_include_dxgi_adapter_output_with_gdi(
-        MS_BASIC_RENDER_VENDOR_ID,
-        MS_BASIC_RENDER_DEVICE_ID,
-        2,
-        "Microsoft Basic Render Driver",
-        false,
-        false,
-        true,
-        true,
+        &basic_render,
+        DxgiOutputIncludeContext {
+            already_claimed_device_name: false,
+            has_other_active_outputs: true,
+            corroborated_by_valid_gdi: true,
+        },
     ));
     assert!(!should_include_dxgi_adapter_output_with_gdi(
-        MS_BASIC_RENDER_VENDOR_ID,
-        MS_BASIC_RENDER_DEVICE_ID,
-        2,
-        "Microsoft Basic Render Driver",
-        false,
-        false,
-        true,
-        false,
+        &basic_render,
+        DxgiOutputIncludeContext {
+            already_claimed_device_name: false,
+            has_other_active_outputs: true,
+            corroborated_by_valid_gdi: false,
+        },
     ));
     assert!(!should_include_dxgi_adapter_output_with_gdi(
-        MS_BASIC_RENDER_VENDOR_ID,
-        MS_BASIC_RENDER_DEVICE_ID,
-        2,
-        "Microsoft Basic Render Driver",
-        false,
-        true,
-        true,
-        true,
+        &basic_render,
+        DxgiOutputIncludeContext {
+            already_claimed_device_name: true,
+            has_other_active_outputs: true,
+            corroborated_by_valid_gdi: true,
+        },
     ));
+}
+
+/// N3 回归：验证顺序无关的 Basic Render 幽灵排除——即使无佐证幽灵 Basic Render `DISPLAY9`
+/// 排在候选集首位、且另一个有效显示器 `DISPLAY1` 仅存在于 GDI 列表，仍仅保留 `DISPLAY1`（`GdiOnly`, ID 0）。
+#[test]
+fn resolve_windows_display_topology_excludes_uncorroborated_basic_render_ghost_before_gdi_only() {
+    let dxgi = vec![WindowsDxgiOutputCandidate {
+        device_name: r"\\.\DISPLAY9".to_owned(),
+        vendor_id: MS_BASIC_RENDER_VENDOR_ID,
+        device_id: MS_BASIC_RENDER_DEVICE_ID,
+        adapter_flags: 2,
+        adapter_desc: "Microsoft Basic Render Driver".to_owned(),
+        is_software_adapter: true,
+        is_virtual_output: false,
+    }];
+    let gdi = vec![WindowsGdiDisplayCandidate {
+        device_name: r"\\.\DISPLAY1".to_owned(),
+        attached_to_desktop: true,
+        mirroring_driver: false,
+        has_positive_mode: true,
+        is_virtual: false,
+    }];
+
+    let resolved = resolve_windows_display_topology(&dxgi, &gdi);
+    assert_eq!(
+        resolved,
+        vec![ResolvedWindowsDisplay {
+            display_id: 0,
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            is_virtual: false,
+            capture_source: WindowsDisplayCaptureSource::GdiOnly,
+            dxgi_candidate_index: None,
+            gdi_candidate_index: Some(0),
+        }]
+    );
+
+    // 同一候选在无任何其他有效显示器时仍保留独显兜底语义。
+    let sole = resolve_windows_display_topology(&dxgi, &[]);
+    assert_eq!(sole.len(), 1);
+    assert_eq!(sole[0].device_name, r"\\.\DISPLAY9");
+    assert_eq!(sole[0].capture_source, WindowsDisplayCaptureSource::Dxgi);
 }
 
 /// 验证当 DXGI 完全为空时仍保留真实 GDI-only 设备；当两者都为空时返回空切片而非合成记录。

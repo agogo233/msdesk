@@ -102,6 +102,18 @@ pub(crate) fn enumerate_real_windows_displays() -> Result<Vec<DisplayInfo>, AppE
         .collect())
 }
 
+/// 按规范 Windows 显示拓扑中的 `display_id` 解析真实设备名（如 `\\.\DISPLAY1`）。
+///
+/// 供切屏命令在调用 `select_display` 之前锁存目标物理身份，防止枚举滞后或重编号导致 GDI 回退串屏。
+pub(crate) fn resolve_canonical_device_name_for_id(display_id: u16) -> Option<String> {
+    enumerate_real_windows_displays()
+        .ok()?
+        .into_iter()
+        .find(|d| d.id == display_id)
+        .map(|d| d.name)
+        .filter(|name| !name.trim().is_empty())
+}
+
 /// 枚举规范 Windows 显示器拓扑；仅当真实 DXGI+GDI 归并结果完全为空时追加 `GetSystemMetrics` 合成主屏兜底。
 pub(crate) fn enumerate_canonical_windows_displays_with_fallback() -> Vec<DisplayInfo> {
     match enumerate_real_windows_displays() {

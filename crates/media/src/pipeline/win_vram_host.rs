@@ -651,10 +651,24 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                 }
                 let has_pending_switch = state.pending_display_switch.is_some();
                 let is_gdi_only_target = crate::capture::is_dxgi_gdi_only_target_error(&err);
+                let (target_display_id, target_device_name) =
+                    if let Some(pending) = state.pending_display_switch.as_ref() {
+                        (
+                            pending.target_display_id,
+                            pending.target_device_name.clone(),
+                        )
+                    } else {
+                        (
+                            display_id,
+                            crate::capture::win_dxgi_enum::resolve_canonical_device_name_for_id(
+                                display_id,
+                            ),
+                        )
+                    };
                 let pool = FrameBufferPool::new(4, crate::frame_pool::DEFAULT_FRAME_POOL_MAX_BYTES);
                 let gdi = try_degrade_vram_capture_failure(
                     &err,
-                    display_id,
+                    target_display_id,
                     &ctx.capture_backend_label,
                     &ctx.fatal_exit,
                     |id| {
@@ -663,10 +677,26 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                             has_pending_switch,
                             is_gdi_only_target,
                             |exact_id| {
-                                crate::capture::win_gdi::WinGdiScreenCapturer::new(
-                                    Some(exact_id),
-                                    pool.clone(),
-                                )
+                                if has_pending_switch || is_gdi_only_target {
+                                    let Some(name) = target_device_name
+                                        .as_deref()
+                                        .filter(|n| !n.trim().is_empty())
+                                    else {
+                                        return Err(AppError::NotFound(format!(
+                                            "显式切屏或 GdiOnly 目标 #{exact_id} 缺少有效设备名"
+                                        )));
+                                    };
+                                    crate::capture::win_gdi::WinGdiScreenCapturer::new_for_device(
+                                        exact_id,
+                                        name,
+                                        pool.clone(),
+                                    )
+                                } else {
+                                    crate::capture::win_gdi::WinGdiScreenCapturer::new(
+                                        Some(exact_id),
+                                        pool.clone(),
+                                    )
+                                }
                             },
                             || {
                                 crate::capture::win_gdi::WinGdiScreenCapturer::new(

@@ -559,6 +559,7 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                         }
                     }
                     let mut switch_to_confirm = None;
+                    let mut rollback_negotiation = None;
                     let (is_deferred_recovery, captured_dims, effective_primary_id) = {
                         let runner_guard = media_runner.lock().unwrap_or_else(|p| p.into_inner());
                         let current_runner = runner_guard
@@ -601,11 +602,13 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                                 DisplaySwitchAction::Confirmed => runner.request_idr(),
                                 DisplaySwitchAction::Exhausted => {
                                     let actual_display_id = runner.active_display_id();
-                                    drift_sync.orchestrator.reconcile_active_display_if_matches(
-                                        drift_sync.session_id,
-                                        target_display,
-                                        actual_display_id,
-                                    );
+                                    rollback_negotiation = drift_sync
+                                        .orchestrator
+                                        .reconcile_active_display_if_matches(
+                                            drift_sync.session_id,
+                                            target_display,
+                                            actual_display_id,
+                                        );
                                     tracing::warn!(
                                         session_id = %drift_sync.session_id,
                                         display_id = target_display,
@@ -644,6 +647,17 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                             });
                         (is_deferred_recovery, captured_dims, effective_primary_id)
                     };
+                    if let Some(restored_neg) = rollback_negotiation
+                        && let Some(latest_neg) = drift_sync
+                            .orchestrator
+                            .session_negotiated_if_active_display(
+                                drift_sync.session_id,
+                                restored_neg.display_id,
+                            )
+                    {
+                        let msg = ControlMessage::NegotiateStream(latest_neg);
+                        let _ = webrtc_slot.send_control_prefer_p2p(&peer, &msg).await;
+                    }
                     if let Some(target_display) = switch_to_confirm {
                         display_switch_retries = display_switch_retries.saturating_add(1);
                         match streams

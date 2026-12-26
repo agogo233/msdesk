@@ -1260,6 +1260,11 @@ impl ScreenCapturer for DxgiScreenCapturer {
         Some("DXGI")
     }
 
+    /// 返回当前 DXGI 采集器绑定的真实 Windows GDI 设备名，供切屏确认防 ID 重编号误判。
+    fn active_display_device_name(&self) -> Option<&str> {
+        Some(self.selected_display_info().name.as_str())
+    }
+
     /// 返回 DXGI 实际光标元数据形态。
     fn cursor_capture_mode(&self) -> CursorCaptureMode {
         DxgiScreenCapturer::cursor_capture_mode(self)

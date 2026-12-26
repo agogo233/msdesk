@@ -187,6 +187,14 @@ pub fn is_microsoft_basic_render_adapter(
         && classify_virtual_driver(adapter_desc, "").is_none()
 }
 
+/// DXGI 输出准入判定的拓扑上下文标志（合并重复布尔参数，消除长参数列表）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DxgiOutputIncludeContext {
+    pub already_claimed_device_name: bool,
+    pub has_other_active_outputs: bool,
+    pub corroborated_by_valid_gdi: bool,
+}
+
 /// 判定单个附着桌面的 DXGI 输出是否应纳入活跃显示器拓扑序列（无 GDI 交叉核验版本）。
 ///
 /// 设计取舍：保留原有 7 参数签名供未提供 GDI 快照的调用方复用；
@@ -200,15 +208,22 @@ pub fn should_include_dxgi_adapter_output(
     already_claimed_device_name: bool,
     has_other_active_outputs: bool,
 ) -> bool {
-    should_include_dxgi_adapter_output_with_gdi(
+    let candidate = WindowsDxgiOutputCandidate {
+        device_name: String::new(),
         vendor_id,
         device_id,
         adapter_flags,
-        adapter_desc,
+        adapter_desc: adapter_desc.to_owned(),
+        is_software_adapter: false,
         is_virtual_output,
-        already_claimed_device_name,
-        has_other_active_outputs,
-        false,
+    };
+    should_include_dxgi_adapter_output_with_gdi(
+        &candidate,
+        DxgiOutputIncludeContext {
+            already_claimed_device_name,
+            has_other_active_outputs,
+            corroborated_by_valid_gdi: false,
+        },
     )
 }
 
@@ -221,24 +236,20 @@ pub fn should_include_dxgi_adapter_output(
 ///    - 若不存在其他活跃输出（如无 GPU 虚拟机唯一主屏），直接保留兜底；
 ///    - 若已存在其他活跃输出，仅当其 `DeviceName` 未被认领 **且** 受到有效附着、非镜像、正尺寸的 GDI 设备佐证时才保留，
 ///      既修复混合环境扩展屏（如 Issue #65）被静默吞掉的缺陷，又继续拦截无佐证的幽灵 Basic Render 输出。
-#[allow(clippy::too_many_arguments)]
 pub fn should_include_dxgi_adapter_output_with_gdi(
-    vendor_id: u32,
-    device_id: u32,
-    _adapter_flags: u32,
-    adapter_desc: &str,
-    is_virtual_output: bool,
-    already_claimed_device_name: bool,
-    has_other_active_outputs: bool,
-    corroborated_by_valid_gdi: bool,
+    candidate: &WindowsDxgiOutputCandidate,
+    context: DxgiOutputIncludeContext,
 ) -> bool {
-    if already_claimed_device_name {
+    if context.already_claimed_device_name {
         return false;
     }
-    if is_microsoft_basic_render_adapter(vendor_id, device_id, adapter_desc)
-        && !is_virtual_output
-        && has_other_active_outputs
-        && !corroborated_by_valid_gdi
+    if is_microsoft_basic_render_adapter(
+        candidate.vendor_id,
+        candidate.device_id,
+        &candidate.adapter_desc,
+    ) && !candidate.is_virtual_output
+        && context.has_other_active_outputs
+        && !context.corroborated_by_valid_gdi
     {
         return false;
     }
@@ -349,6 +360,24 @@ pub fn resolve_windows_display_topology(
             .or_insert((gdi_idx, gdi.is_virtual));
     }
 
+    let non_basic_dxgi_keys: HashSet<String> = dxgi_candidates
+        .iter()
+        .filter_map(|item| {
+            let trimmed = item.device_name.trim();
+            if trimmed.is_empty()
+                || (is_microsoft_basic_render_adapter(
+                    item.vendor_id,
+                    item.device_id,
+                    &item.adapter_desc,
+                ) && !item.is_virtual_output)
+            {
+                None
+            } else {
+                Some(trimmed.to_ascii_lowercase())
+            }
+        })
+        .collect();
+
     let mut resolved = Vec::new();
     let mut claimed = HashSet::<String>::new();
 
@@ -363,15 +392,18 @@ pub fn resolve_windows_display_topology(
             }
             let key = trimmed_name.to_ascii_lowercase();
             let gdi_match = valid_gdi_by_key.get(&key).copied();
+            // 预判完整候选集中是否已存在任意其他有效显示器（非 Basic Render DXGI 或有效 GDI-only），
+            // 确保 Basic Render 独显兜底判定与候选枚举顺序彻底无关。
+            let has_other_viable_display = !resolved.is_empty()
+                || non_basic_dxgi_keys.iter().any(|other| other != &key)
+                || valid_gdi_by_key.keys().any(|other| other != &key);
             if should_include_dxgi_adapter_output_with_gdi(
-                item.vendor_id,
-                item.device_id,
-                item.adapter_flags,
-                &item.adapter_desc,
-                item.is_virtual_output,
-                claimed.contains(&key),
-                !resolved.is_empty(),
-                gdi_match.is_some(),
+                item,
+                DxgiOutputIncludeContext {
+                    already_claimed_device_name: claimed.contains(&key),
+                    has_other_active_outputs: has_other_viable_display,
+                    corroborated_by_valid_gdi: gdi_match.is_some(),
+                },
             ) {
                 claimed.insert(key);
                 let Ok(display_id) = u16::try_from(resolved.len()) else {

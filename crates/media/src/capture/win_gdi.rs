@@ -51,8 +51,8 @@ use crate::{
         evaluate_output_virtual_and_fallback_label, normalize_display_scale_percent,
         win_desktop_wake::sync_current_thread_to_input_desktop,
         win_dxgi_enum::{
-            enumerate_canonical_windows_displays_with_fallback, now_unix_micros,
-            utf16_null_terminated,
+            enumerate_canonical_windows_displays_with_fallback, enumerate_real_windows_displays,
+            now_unix_micros, utf16_null_terminated,
         },
     },
     frame_pool::FrameBufferPool,
@@ -470,23 +470,72 @@ pub struct WinGdiScreenCapturer {
 // SAFETY: `WinGdiScreenCapturer` 仅由单一专用采集 OS 线程独占持有，不在多线程间共享 GDI 句柄。
 unsafe impl Send for WinGdiScreenCapturer {}
 
-impl WinGdiScreenCapturer {
-    /// 创建并绑定指定显示器（`None` 表示主显示器）的 GDI 降级屏幕采集器。
-    pub fn new(display_id: Option<u16>, pool: FrameBufferPool) -> Result<Self, AppError> {
-        let _ = sync_current_thread_to_input_desktop();
-        let displays = resolve_available_displays();
-        let selected_display = match display_id {
-            Some(id) => displays
-                .into_iter()
-                .find(|d| d.id == id)
-                .ok_or_else(|| AppError::NotFound(format!("未找到 GDI 显示器 #{id}")))?,
-            None => displays
+/// 在真实显示器集合中解析 GDI 采集目标：显式 `Some(id)` 严禁回落合成主屏，
+/// 仅 `None` 默认主屏请求允许在真实集合为空时调用 `synthetic_primary`。
+pub fn select_gdi_display_for_request(
+    real_displays: Vec<DisplayInfo>,
+    display_id: Option<u16>,
+    synthetic_primary: impl FnOnce() -> Option<DisplayInfo>,
+) -> Result<DisplayInfo, AppError> {
+    match display_id {
+        Some(id) => real_displays
+            .into_iter()
+            .find(|d| d.id == id)
+            .ok_or_else(|| AppError::NotFound(format!("未找到 GDI 显示器 #{id}"))),
+        None => {
+            let candidates = if real_displays.is_empty() {
+                synthetic_primary().into_iter().collect()
+            } else {
+                real_displays
+            };
+            candidates
                 .iter()
                 .find(|d| d.is_primary)
-                .or_else(|| displays.first())
+                .or_else(|| candidates.first())
                 .cloned()
-                .ok_or_else(|| AppError::Media("未检测到任何可用的 Windows 显示器".to_owned()))?,
-        };
+                .ok_or_else(|| AppError::Media("未检测到任何可用的 Windows 显示器".to_owned()))
+        }
+    }
+}
+
+/// 按显式 `(display_id, device_name)` 在真实显示器集合中解析唯一目标：
+/// 空/空白设备名或设备名缺失时严格返回 `AppError::NotFound`，严禁退化为按数字 ID 或合成主屏抓取。
+pub fn select_gdi_display_for_device(
+    real_displays: Vec<DisplayInfo>,
+    display_id: u16,
+    device_name: &str,
+) -> Result<DisplayInfo, AppError> {
+    let trimmed = device_name.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::NotFound(format!(
+            "GDI 显示器 #{display_id} 缺少有效设备名"
+        )));
+    }
+    real_displays
+        .iter()
+        .find(|d| d.id == display_id && d.name.eq_ignore_ascii_case(trimmed))
+        .or_else(|| {
+            real_displays
+                .iter()
+                .find(|d| d.name.eq_ignore_ascii_case(trimmed))
+        })
+        .cloned()
+        .ok_or_else(|| AppError::NotFound(format!("未找到 GDI 显示器 #{display_id} ({trimmed})")))
+}
+
+impl WinGdiScreenCapturer {
+    /// 创建并绑定指定显示器（`None` 表示主显示器）的 GDI 降级屏幕采集器。
+    ///
+    /// 约束：显式 `Some(id)` 严格只在 `enumerate_real_windows_displays()` 真实拓扑中解析，
+    /// 绝不借用 `GetSystemMetrics` 合成主屏兜底；合成主屏仅保留给 `None`。
+    pub fn new(display_id: Option<u16>, pool: FrameBufferPool) -> Result<Self, AppError> {
+        let _ = sync_current_thread_to_input_desktop();
+        let real_displays = enumerate_real_windows_displays().unwrap_or_default();
+        let selected_display = select_gdi_display_for_request(
+            real_displays,
+            display_id,
+            synthetic_primary_gdi_fallback,
+        )?;
         debug!(
             display_id = selected_display.id,
             width = selected_display.width,
@@ -504,8 +553,8 @@ impl WinGdiScreenCapturer {
 
     /// 按显式 `(display_id, device_name)` 精确构造 GDI 采集器（供 `GdiOnly` 目标与切屏降级使用）。
     ///
-    /// 约束：仅接受大小写不敏感 `DeviceName` 精确匹配的实时目标（绝不回落主屏或 `None`），
-    /// 防止枚举瞬间重编号导致静默串采其他显示器。
+    /// 约束：仅在 `enumerate_real_windows_displays()` 真实拓扑中接受大小写不敏感 `DeviceName` 精确匹配；
+    /// 空设备名、设备缺失或重编号后槽位已被他屏占据时严格报错，绝不回落按数字 ID 或合成主屏。
     pub fn new_for_device(
         display_id: u16,
         device_name: &str,
@@ -514,21 +563,12 @@ impl WinGdiScreenCapturer {
         let _ = sync_current_thread_to_input_desktop();
         let trimmed = device_name.trim();
         if trimmed.is_empty() {
-            return Self::new(Some(display_id), pool);
+            return Err(AppError::NotFound(format!(
+                "GDI 显示器 #{display_id} 缺少有效设备名"
+            )));
         }
-        let displays = resolve_available_displays();
-        let selected_display = displays
-            .iter()
-            .find(|d| d.id == display_id && d.name.eq_ignore_ascii_case(trimmed))
-            .or_else(|| {
-                displays
-                    .iter()
-                    .find(|d| d.name.eq_ignore_ascii_case(trimmed))
-            })
-            .cloned()
-            .ok_or_else(|| {
-                AppError::NotFound(format!("未找到 GDI 显示器 #{display_id} ({trimmed})"))
-            })?;
+        let real_displays = enumerate_real_windows_displays().unwrap_or_default();
+        let selected_display = select_gdi_display_for_device(real_displays, display_id, trimmed)?;
         debug!(
             display_id = selected_display.id,
             device_name = %selected_display.name,
@@ -715,6 +755,11 @@ impl ScreenCapturer for WinGdiScreenCapturer {
 
     fn backend_label(&self) -> Option<&'static str> {
         Some("GDI")
+    }
+
+    /// 返回当前 GDI 采集器绑定的真实 Windows `DeviceName`，供切屏确认校验目标身份。
+    fn active_display_device_name(&self) -> Option<&str> {
+        Some(self.selected_display.name.as_str())
     }
 
     /// GDI 不提供可靠的独立光标形状与热点，始终诚实报告 `Excluded`。

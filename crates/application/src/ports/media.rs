@@ -378,6 +378,11 @@ pub trait ScreenCapturer: Send {
         None
     }
 
+    /// 返回当前采集器实际绑定的显示器设备名（如 Windows 的 `\\.\DISPLAY1`），供切屏确认核对真实身份。
+    fn active_display_device_name(&self) -> Option<&str> {
+        None
+    }
+
     /// 返回采集器实际光标形态；旧适配器默认保守为无可靠元数据的 `Excluded`。
     fn cursor_capture_mode(&self) -> CursorCaptureMode {
         CursorCaptureMode::Excluded

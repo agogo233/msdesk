@@ -41,6 +41,7 @@ use crate::{
             target_frame_interval, track_captured_dimensions,
         },
         is_pending_display_switch_expired, register_pending_display_switch,
+        should_accept_confirmed_display_frame,
         still_keepalive::{
             PacketDispatchInput, PacketDispatchOutcome, SharedHostCounters, StillPacingTracker,
             UnchangedEncodeAction, dispatch_encoded_packet,
@@ -151,22 +152,33 @@ impl VramLoopState {
         Ok(display_id)
     }
 
-    /// 显式切屏遇可降级 DXGI 错误时构造针对**精确 `display_id`** 的 GDI 采集器；
-    /// 严禁回落 `None`/主屏，且 `NotFound` 或访问拒绝原样返回交由上层保留原显示器。
+    /// 显式切屏遇可降级 DXGI 错误时仅按锁存的精确 `target_device_name` 构造目标 GDI 采集器；
+    /// 严禁调用 `WinGdiScreenCapturer::new(Some(display_id), ...)` 或 `None`/主屏，
+    /// 且 `NotFound`、空设备名或访问拒绝原样返回交由上层保留原显示器。
     fn try_exact_target_gdi_for_switch(
         &self,
         display_id: u16,
+        target_device_name: Option<&str>,
         dxgi_err: &AppError,
     ) -> Option<(WinGdiScreenCapturer, FrameBufferPool)> {
         if !is_degradable_dxgi_capture_failure(dxgi_err) {
             return None;
         }
+        let Some(name) = target_device_name.filter(|n| !n.trim().is_empty()) else {
+            warn!(
+                display_id,
+                dxgi_error = %dxgi_err,
+                "VRAM 显式切屏缺少目标设备名，拒绝回落按数字 ID 或主屏构造 GDI 采集器"
+            );
+            return None;
+        };
         let pool = FrameBufferPool::new(4, crate::frame_pool::DEFAULT_FRAME_POOL_MAX_BYTES);
-        match WinGdiScreenCapturer::new(Some(display_id), pool.clone()) {
+        match WinGdiScreenCapturer::new_for_device(display_id, name, pool.clone()) {
             Ok(gdi) => Some((gdi, pool)),
             Err(gdi_err) => {
                 warn!(
                     display_id,
+                    device_name = name,
                     dxgi_error = %dxgi_err,
                     gdi_error = %gdi_err,
                     "VRAM 显式切屏回退精确目标 GDI 采集器失败（严禁回落主屏）"
@@ -212,13 +224,27 @@ impl VramLoopState {
         true
     }
 
-    /// 真实 GPU 帧提交前再次检查终态；回复失败时回滚并禁止该帧编码。
+    /// 真实 GPU 帧提交前再次检查终态与捕获身份；A → B 期间捕获到旧屏 A 时拒绝确认并继续等待。
     pub(crate) fn complete_confirmed_display_switch(&mut self, actual_display_id: u16) -> bool {
         let Some(pending) = self.pending_display_switch.take() else {
             return true;
         };
         if is_pending_display_switch_expired(&pending) {
             self.rollback_display_switch(pending, true);
+            return false;
+        }
+        if !should_accept_confirmed_display_frame(
+            &pending,
+            actual_display_id,
+            self.capturer.active_display_device_name(),
+        ) {
+            warn!(
+                target_display_id = pending.target_display_id,
+                previous_display_id = pending.previous_display_id,
+                captured_display_id = actual_display_id,
+                "VRAM 确认切屏等待首帧期间收到旧显示器帧，拒绝误确认并继续等待目标帧"
+            );
+            self.pending_display_switch = Some(pending);
             return false;
         }
         self.active_display_id
@@ -630,10 +656,16 @@ impl VramLoopState {
                     self.missing_display_retries = 0;
                     self.missing_display_retry_since = None;
                     let previous_display_id = self.active_display_id.load(Ordering::Acquire);
+                    let target_device_name =
+                        crate::capture::win_dxgi_enum::resolve_canonical_device_name_for_id(
+                            display_id,
+                        );
                     if let Err(err) = self.confirm_display_switch(display_id) {
-                        if let Some((gdi, pool)) =
-                            self.try_exact_target_gdi_for_switch(display_id, &err)
-                        {
+                        if let Some((gdi, pool)) = self.try_exact_target_gdi_for_switch(
+                            display_id,
+                            target_device_name.as_deref(),
+                            &err,
+                        ) {
                             warn!(
                                 display_id,
                                 error = %err,
@@ -666,10 +698,17 @@ impl VramLoopState {
                     self.missing_display_retries = 0;
                     self.missing_display_retry_since = None;
                     let previous_display_id = self.active_display_id.load(Ordering::Acquire);
+                    let target_device_name =
+                        crate::capture::win_dxgi_enum::resolve_canonical_device_name_for_id(
+                            display_id,
+                        );
                     let result = self.prepare_confirmed_display_switch(display_id);
                     if let Err(ref err) = result
-                        && let Some((gdi, pool)) =
-                            self.try_exact_target_gdi_for_switch(display_id, err)
+                        && let Some((gdi, pool)) = self.try_exact_target_gdi_for_switch(
+                            display_id,
+                            target_device_name.as_deref(),
+                            err,
+                        )
                     {
                         cancel_pending_display_switch(&mut self.pending_display_switch);
                         warn!(
@@ -679,6 +718,8 @@ impl VramLoopState {
                         );
                         let pending = PendingDisplaySwitch {
                             command_id,
+                            target_display_id: display_id,
+                            target_device_name,
                             reply,
                             previous_display_id,
                             deadline,
@@ -702,6 +743,8 @@ impl VramLoopState {
                     }
                     let pending = PendingDisplaySwitch {
                         command_id,
+                        target_display_id: display_id,
+                        target_device_name,
                         reply,
                         previous_display_id,
                         deadline,

@@ -200,11 +200,42 @@ pub enum HostPipelineCommand {
 /// 等待真实帧确认的切屏命令；回复通道始终属于单个 command_id，超时或取代不会串台。
 pub(crate) struct PendingDisplaySwitch {
     pub(crate) command_id: u64,
+    pub(crate) target_display_id: u16,
+    #[cfg(windows)]
+    pub(crate) target_device_name: Option<String>,
     pub(crate) reply: crossbeam_channel::Sender<(u64, Result<u16, AppError>)>,
     /// 发起切换前最后一个真实帧确认的显示器，超时后必须恢复到该 ID。
     pub(crate) previous_display_id: u16,
     pub(crate) deadline: Instant,
     pub(crate) cancelled: Arc<AtomicBool>,
+}
+
+/// 校验真实捕获帧是否足以确认当前待决切屏，防止 A → B 期间把仍在输出的旧屏 A 帧误确认为成功。
+///
+/// 当 `target_display_id != previous_display_id` 且捕获帧仍报告 `previous_display_id` 时，
+/// 默认拒绝确认并继续等待直到超时回滚；仅在 Windows 上若采集器报告的真实 `DeviceName`
+/// 与切屏前解析出的 `target_device_name`（大小写不敏感）精确一致时才允许确认。
+pub(crate) fn should_accept_confirmed_display_frame(
+    pending: &PendingDisplaySwitch,
+    captured_display_id: u16,
+    active_device_name: Option<&str>,
+) -> bool {
+    if pending.target_display_id == pending.previous_display_id
+        || captured_display_id != pending.previous_display_id
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    if let (Some(expected), Some(actual)) =
+        (pending.target_device_name.as_deref(), active_device_name)
+        && !expected.trim().is_empty()
+        && expected.trim().eq_ignore_ascii_case(actual.trim())
+    {
+        return true;
+    }
+    #[cfg(not(windows))]
+    let _ = active_device_name;
+    false
 }
 
 /// 查询确认等待是否已被调用方取消或已超过绝对期限。

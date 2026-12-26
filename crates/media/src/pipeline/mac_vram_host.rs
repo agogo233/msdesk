@@ -712,6 +712,7 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                     let result = st.prepare_confirmed_display_switch(&mut ctx, display_id);
                     let pending = PendingDisplaySwitch {
                         command_id,
+                        target_display_id: display_id,
                         reply,
                         previous_display_id,
                         deadline,

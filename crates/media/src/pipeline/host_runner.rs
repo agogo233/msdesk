@@ -239,7 +239,7 @@ use crate::{
     pipeline::{
         HighResTimerGuard, PendingDisplaySwitch, cancel_pending_display_switch,
         elevate_current_thread_priority, is_pending_display_switch_expired, join_with_deadline,
-        register_pending_display_switch,
+        register_pending_display_switch, should_accept_confirmed_display_frame,
         still_keepalive::{
             PacketDispatchInput, PacketDispatchOutcome, SharedHostCounters, StillPacingTracker,
             UnchangedEncodeAction, dispatch_encoded_packet, synthesize_initial_bgra_snapshot,
@@ -1210,11 +1210,13 @@ impl HostLoopState {
     }
 
     /// 仅当当前后端是 DXGI 且错误属于可降级失败（含合法 `GdiOnly` 目标或 `0x887A0004`）时，
-    /// 构造针对**精确 `display_id`** 的 GDI 采集器；严禁传入 `None` 回落主屏。
+    /// 按切屏前已解析的真实 `target_device_name` 构造精确目标 GDI 采集器；
+    /// 严禁调用 `WinGdiScreenCapturer::new(Some(display_id), ...)` 或 `None` 回落主屏。
     #[cfg(windows)]
     fn build_exact_target_gdi_for_switch(
         &self,
         display_id: u16,
+        target_device_name: Option<&str>,
         dxgi_err: AppError,
     ) -> Result<Box<dyn ScreenCapturer>, AppError> {
         if self.capturer.backend_label() != Some("DXGI")
@@ -1222,14 +1224,26 @@ impl HostLoopState {
         {
             return Err(dxgi_err);
         }
+        let Some(name) = target_device_name.filter(|n| !n.trim().is_empty()) else {
+            warn!(
+                display_id,
+                dxgi_error = %dxgi_err,
+                "显式切屏缺少目标设备名，拒绝回落按数字 ID 或主屏构造 GDI 采集器"
+            );
+            return Err(AppError::NotFound(format!(
+                "显示器 #{display_id} 缺少有效设备名，拒绝回落主屏"
+            )));
+        };
         let pool = self.recycle_pool.clone().unwrap_or_else(|| {
             FrameBufferPool::new(4, crate::frame_pool::DEFAULT_FRAME_POOL_MAX_BYTES)
         });
-        match crate::capture::win_gdi::WinGdiScreenCapturer::new(Some(display_id), pool) {
+        match crate::capture::win_gdi::WinGdiScreenCapturer::new_for_device(display_id, name, pool)
+        {
             Ok(gdi) => Ok(Box::new(gdi)),
             Err(gdi_err) => {
                 warn!(
                     display_id,
+                    device_name = name,
                     dxgi_error = %dxgi_err,
                     gdi_error = %gdi_err,
                     "显式切屏回退精确目标 GDI 采集器失败（严禁回落主屏）"
@@ -1249,6 +1263,9 @@ impl HostLoopState {
         #[cfg(windows)]
         let previous_display_id = self.active_display_id;
         #[cfg(windows)]
+        let target_device_name =
+            crate::capture::win_dxgi_enum::resolve_canonical_device_name_for_id(display_id);
+        #[cfg(windows)]
         let pending_rollback = self.pending_switch_rollback_capturer.take();
         if let Err(err) = self.capturer.select_display(display_id) {
             #[cfg(windows)]
@@ -1257,7 +1274,11 @@ impl HostLoopState {
                     self.capturer.backend_label(),
                     &err,
                 );
-                let gdi = match self.build_exact_target_gdi_for_switch(display_id, err) {
+                let gdi = match self.build_exact_target_gdi_for_switch(
+                    display_id,
+                    target_device_name.as_deref(),
+                    err,
+                ) {
                     Ok(cap) => cap,
                     Err(switch_err) => {
                         if let Some((prev_cap, prev_label)) = pending_rollback {
@@ -1337,9 +1358,13 @@ impl HostLoopState {
     /// 受确认切屏只负责选择并复位旧状态；拓扑枚举可能滞后，实际 ID 必须由首个真实帧确认。
     /// 返回的请求 ID 仅表示 `select_display` 已接受，不会更新局部或共享的实际显示器 ID。
     ///
-    /// Windows 事务约束：若 DXGI 对合法 `GdiOnly` 或不支持的目标失败，则暂存原采集器并切至精确目标 GDI，
-    /// 仅在首个真实帧确认后才提交 GDI 后端标签与光标模式；超时或失败时原样恢复旧采集器。
-    fn prepare_confirmed_display_switch(&mut self, display_id: u16) -> Result<u16, AppError> {
+    /// Windows 事务约束：若 DXGI 对合法 `GdiOnly` 或不支持的目标失败，则暂存原采集器并按锁存设备名
+    /// 切至精确目标 GDI，仅在首个真实帧确认后才提交 GDI 后端标签与光标模式；超时或失败时原样恢复旧采集器。
+    fn prepare_confirmed_display_switch(
+        &mut self,
+        display_id: u16,
+        #[cfg(windows)] target_device_name: Option<&str>,
+    ) -> Result<u16, AppError> {
         #[cfg(windows)]
         let previous_display_id = self.active_display_id;
         if let Err(err) = self.capturer.select_display(display_id) {
@@ -1349,7 +1374,11 @@ impl HostLoopState {
                     self.capturer.backend_label(),
                     &err,
                 );
-                let gdi = match self.build_exact_target_gdi_for_switch(display_id, err) {
+                let gdi = match self.build_exact_target_gdi_for_switch(
+                    display_id,
+                    target_device_name,
+                    err,
+                ) {
                     Ok(cap) => cap,
                     Err(switch_err) => {
                         if reselect_previous {
@@ -1378,6 +1407,21 @@ impl HostLoopState {
 
     /// 放弃未确认切换并恢复上次真实确认的显示器；回复失败本身也会触发同一回滚。
     fn rollback_display_switch(&mut self, pending: PendingDisplaySwitch, notify_caller: bool) {
+        let err = notify_caller.then(|| {
+            AppError::Timeout(format!(
+                "确认切屏超时，已恢复显示器 #{}",
+                pending.previous_display_id
+            ))
+        });
+        self.rollback_display_switch_with_error(pending, err);
+    }
+
+    /// 回滚未确认切屏并将可选显式错误回传至该命令自己的回复通道。
+    fn rollback_display_switch_with_error(
+        &mut self,
+        pending: PendingDisplaySwitch,
+        reply_error: Option<AppError>,
+    ) {
         let previous_display_id = pending.previous_display_id;
         #[cfg(windows)]
         let restored_capturer =
@@ -1405,13 +1449,8 @@ impl HostLoopState {
         self.shared_active_display_id
             .store(previous_display_id, Ordering::Release);
         self.reset_display_switch_state();
-        if notify_caller {
-            let _ = pending.reply.try_send((
-                pending.command_id,
-                Err(AppError::Timeout(format!(
-                    "确认切屏超时，已恢复显示器 #{previous_display_id}"
-                ))),
-            ));
+        if let Some(err) = reply_error {
+            let _ = pending.reply.try_send((pending.command_id, Err(err)));
         }
     }
 
@@ -1428,13 +1467,27 @@ impl HostLoopState {
         true
     }
 
-    /// 在提交真实帧前再次检查期限；回复成功才允许编码，失败则回滚并跳过该晚到帧。
+    /// 在提交真实帧前再次检查期限与真实捕获身份；A → B 期间捕获到旧屏 A 时拒绝确认并继续等待。
     fn complete_confirmed_display_switch(&mut self, actual_display_id: u16) -> bool {
         let Some(pending) = self.pending_display_switch.take() else {
             return true;
         };
         if is_pending_display_switch_expired(&pending) {
             self.rollback_display_switch(pending, true);
+            return false;
+        }
+        if !should_accept_confirmed_display_frame(
+            &pending,
+            actual_display_id,
+            self.capturer.active_display_device_name(),
+        ) {
+            warn!(
+                target_display_id = pending.target_display_id,
+                previous_display_id = pending.previous_display_id,
+                captured_display_id = actual_display_id,
+                "确认切屏等待首帧期间收到旧显示器帧，拒绝误确认并继续等待目标帧"
+            );
+            self.pending_display_switch = Some(pending);
             return false;
         }
         self.active_display_id = actual_display_id;
@@ -1716,7 +1769,8 @@ impl HostLoopState {
     }
 
     /// 采集运行期遇到不可恢复的 DXGI/D3D11 失败时，在 Windows 上透明重建 GDI 采集器并保留当前编码线程；
-    /// 非 DXGI 致命错误、已降级 GDI 后再次失败或 GDI 重建失败返回 `false` 交由循环终止并报清晰错误。
+    /// 若存在未决切屏 A → B，优先按目标锁存设备名精确恢复 B；若目标恢复失败，必须先回滚并向 B 返回错误，
+    /// 再尝试在原显示器 A 上做运行期 GDI 恢复，绝不把 A 误确认为 B。
     #[cfg(windows)]
     fn recover_capture_failure_to_gdi(&mut self, err: &AppError) -> bool {
         if self.capturer.backend_label() == Some("GDI") {
@@ -1728,6 +1782,58 @@ impl HostLoopState {
         let pool = self.recycle_pool.clone().unwrap_or_else(|| {
             FrameBufferPool::new(4, crate::frame_pool::DEFAULT_FRAME_POOL_MAX_BYTES)
         });
+        if let Some(pending) = self.pending_display_switch.take() {
+            let pending_target_id = pending.target_display_id;
+            let pending_prev_id = pending.previous_display_id;
+            let target_gdi_res = match pending
+                .target_device_name
+                .as_deref()
+                .filter(|n| !n.trim().is_empty())
+            {
+                Some(name) => crate::capture::win_gdi::WinGdiScreenCapturer::new_for_device(
+                    pending_target_id,
+                    name,
+                    pool.clone(),
+                ),
+                None => Err(AppError::NotFound(format!(
+                    "切屏目标显示器 #{pending_target_id} 缺少有效设备名，拒绝回落原显示器"
+                ))),
+            };
+            match target_gdi_res {
+                Ok(capturer) => {
+                    let prev_label = *self
+                        .capture_backend_label
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let prev_cap = std::mem::replace(&mut self.capturer, Box::new(capturer));
+                    if self.pending_switch_rollback_capturer.is_none() {
+                        self.pending_switch_rollback_capturer = Some((prev_cap, prev_label));
+                    }
+                    self.pending_display_switch = Some(pending);
+                    self.reset_display_switch_state();
+                    warn!(
+                        target_display_id = pending_target_id,
+                        previous_display_id = pending_prev_id,
+                        error = %err,
+                        "切屏等待首帧期间 DXGI 采集失败，已精确切换至目标 GDI 采集器继续等待首帧确认"
+                    );
+                    return true;
+                }
+                Err(target_err) => {
+                    warn!(
+                        target_display_id = pending_target_id,
+                        previous_display_id = pending_prev_id,
+                        dxgi_error = %err,
+                        target_error = %target_err,
+                        "切屏等待首帧期间目标 GDI 恢复失败，先回滚未决切屏再尝试恢复原显示器"
+                    );
+                    self.rollback_display_switch_with_error(pending, Some(target_err));
+                    if self.capturer.backend_label() == Some("GDI") {
+                        return true;
+                    }
+                }
+            }
+        }
         match crate::capture::win_gdi::WinGdiScreenCapturer::new(Some(self.active_display_id), pool)
         {
             Ok(capturer) => {
@@ -1875,9 +1981,21 @@ impl HostLoopState {
                         self.missing_display_retry_since = None;
                     }
                     let previous_display_id = self.active_display_id;
-                    let result = self.prepare_confirmed_display_switch(display_id);
+                    #[cfg(windows)]
+                    let target_device_name =
+                        crate::capture::win_dxgi_enum::resolve_canonical_device_name_for_id(
+                            display_id,
+                        );
+                    let result = self.prepare_confirmed_display_switch(
+                        display_id,
+                        #[cfg(windows)]
+                        target_device_name.as_deref(),
+                    );
                     let pending = PendingDisplaySwitch {
                         command_id,
+                        target_display_id: display_id,
+                        #[cfg(windows)]
+                        target_device_name,
                         reply,
                         previous_display_id,
                         deadline,

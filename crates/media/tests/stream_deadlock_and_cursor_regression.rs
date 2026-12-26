@@ -487,25 +487,30 @@ fn iddcx_virtual_adapter_inclusion_edid_model_name_and_4k_encoder_cap() {
         false,
         true,
     ));
+    let basic_render = nndesk_domain::WindowsDxgiOutputCandidate {
+        device_name: r"\\.\DISPLAY9".to_owned(),
+        vendor_id: MS_BASIC_RENDER_VENDOR_ID,
+        device_id: MS_BASIC_RENDER_DEVICE_ID,
+        adapter_flags: 0x2,
+        adapter_desc: "Microsoft Basic Render Driver".to_owned(),
+        is_software_adapter: true,
+        is_virtual_output: false,
+    };
     assert!(nndesk_domain::should_include_dxgi_adapter_output_with_gdi(
-        MS_BASIC_RENDER_VENDOR_ID,
-        MS_BASIC_RENDER_DEVICE_ID,
-        0x2,
-        "Microsoft Basic Render Driver",
-        false,
-        false,
-        true,
-        true,
+        &basic_render,
+        nndesk_domain::DxgiOutputIncludeContext {
+            already_claimed_device_name: false,
+            has_other_active_outputs: true,
+            corroborated_by_valid_gdi: true,
+        },
     ));
     assert!(!nndesk_domain::should_include_dxgi_adapter_output_with_gdi(
-        MS_BASIC_RENDER_VENDOR_ID,
-        MS_BASIC_RENDER_DEVICE_ID,
-        0x2,
-        "Microsoft Basic Render Driver",
-        false,
-        true,
-        true,
-        true,
+        &basic_render,
+        nndesk_domain::DxgiOutputIncludeContext {
+            already_claimed_device_name: true,
+            has_other_active_outputs: true,
+            corroborated_by_valid_gdi: true,
+        },
     ));
     assert!(!should_include_dxgi_adapter_output(
         0x10DE,
