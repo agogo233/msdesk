@@ -304,9 +304,11 @@ pub(super) fn dispatch_authorized_control_side_effects(
         {
             let peer = Arc::clone(&ctx.peer);
             let slot = ctx.webrtc_slot.clone();
+            let host_caps = ctx.orchestrator.host_capabilities();
             let reply = crate::host_net_diag::build_host_peer_capabilities_ext(
                 ctx.active_hw_encode.load(Ordering::Relaxed),
                 ctx.capture_backend,
+                &host_caps,
             );
             tokio::spawn(async move {
                 let _ = slot.send_control_prefer_p2p(&peer, &reply).await;

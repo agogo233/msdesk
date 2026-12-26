@@ -14,18 +14,39 @@ use nndesk_host::{
 };
 use nndesk_infrastructure::FileAccessOperation;
 use nndesk_protocol::{
-    FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER,
-    FEAT_STANDALONE_APP, FEAT_STANDALONE_APP_CATALOG, FEAT_STANDALONE_INPUT_EPOCH,
-    FEAT_STANDALONE_LIVE_PREVIEW, FEAT_WEBRTC_SIGNAL, FileBrowserFrame, PeerCapabilitiesExtInfo,
+    CodecCapabilities, FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_HOST_HDR10_ENCODE,
+    FEAT_HOST_HEVC_ENCODE, FEAT_HOST_VIDEO_CAPS, FEAT_HOST_YUV444_ENCODE, FEAT_MOBILE_VIEWPORT_FIT,
+    FEAT_REMOTE_FILE_OFFER, FEAT_STANDALONE_APP, FEAT_STANDALONE_APP_CATALOG,
+    FEAT_STANDALONE_INPUT_EPOCH, FEAT_STANDALONE_LIVE_PREVIEW, FEAT_WEBRTC_SIGNAL,
+    FileBrowserFrame, HostVideoCapabilities, PeerCapabilitiesExtInfo,
 };
 
-/// 仅 Windows 交互桌面可宣告独立应用与目录能力，其余位必须完整，切换编码器也不能改变协议能力。
+/// 仅 Windows 交互桌面可宣告独立应用与目录能力，其余位必须完整；动态视频能力位必须真实反映宿主能力矩阵。
 #[test]
 fn headless_host_capabilities_ext_and_fast_net_env_are_consistent() {
+    use nndesk_domain::VideoCodecKind;
+
     let backend = default_platform_capture_backend_label();
     assert!(!backend.is_empty());
 
-    let hw_msg = build_host_peer_capabilities_ext(true, backend);
+    let dynamic_mask = FEAT_HOST_VIDEO_CAPS
+        | FEAT_HOST_HEVC_ENCODE
+        | FEAT_HOST_YUV444_ENCODE
+        | FEAT_HOST_HDR10_ENCODE;
+    let full_caps = CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::H264, VideoCodecKind::Hevc],
+        supports_yuv444: true,
+        supports_hdr10: true,
+        ..CodecCapabilities::default()
+    };
+    let h264_only_caps = CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::H264],
+        supports_yuv444: false,
+        supports_hdr10: false,
+        ..CodecCapabilities::default()
+    };
+
+    let hw_msg = build_host_peer_capabilities_ext(true, backend, &full_caps);
     let hw_info = PeerCapabilitiesExtInfo::from_message(&hw_msg).expect("PeerCapabilitiesExt");
     let interactive = cfg!(windows) && interactive_app_desktop();
     assert_eq!(hw_info.supports(FEAT_STANDALONE_APP), interactive);
@@ -33,12 +54,20 @@ fn headless_host_capabilities_ext_and_fast_net_env_are_consistent() {
     assert_eq!(hw_info.supports(FEAT_STANDALONE_LIVE_PREVIEW), interactive);
     assert_eq!(hw_info.supports(FEAT_STANDALONE_INPUT_EPOCH), interactive);
     assert_eq!(
-        hw_info.feature_bits
+        (hw_info.feature_bits & !dynamic_mask)
             | FEAT_STANDALONE_APP
             | FEAT_STANDALONE_APP_CATALOG
             | FEAT_STANDALONE_LIVE_PREVIEW
             | FEAT_STANDALONE_INPUT_EPOCH,
         HOST_EXT_FEATURE_BITS
+    );
+    assert_eq!(
+        hw_info.host_video_capabilities(),
+        Some(HostVideoCapabilities {
+            supports_hevc: true,
+            supports_yuv444: true,
+            supports_hdr10: true,
+        })
     );
     assert!(hw_info.supports(nndesk_protocol::FEAT_APP_ICONS));
     assert!(hw_info.hw_encode);
@@ -53,10 +82,35 @@ fn headless_host_capabilities_ext_and_fast_net_env_are_consistent() {
         assert!(hw_info.supports(bit));
     }
 
-    let sw_msg = build_host_peer_capabilities_ext(false, backend);
-    let sw_info = PeerCapabilitiesExtInfo::from_message(&sw_msg).expect("PeerCapabilitiesExt");
-    assert_eq!(sw_info.feature_bits, hw_info.feature_bits);
-    assert!(!sw_info.hw_encode);
+    // 当前处于软编回退（hw_encode=false）时，静态协议位不变，动态视频位仍如实反映宿主能力矩阵。
+    let sw_fallback_full = build_host_peer_capabilities_ext(false, backend, &full_caps);
+    let sw_full_info =
+        PeerCapabilitiesExtInfo::from_message(&sw_fallback_full).expect("PeerCapabilitiesExt");
+    assert_eq!(sw_full_info.feature_bits, hw_info.feature_bits);
+    assert!(!sw_full_info.hw_encode);
+    assert_eq!(
+        sw_full_info.host_video_capabilities(),
+        Some(HostVideoCapabilities {
+            supports_hevc: true,
+            supports_yuv444: true,
+            supports_hdr10: true,
+        })
+    );
+
+    let h264_msg = build_host_peer_capabilities_ext(false, backend, &h264_only_caps);
+    let h264_info = PeerCapabilitiesExtInfo::from_message(&h264_msg).expect("PeerCapabilitiesExt");
+    assert_eq!(
+        h264_info.feature_bits & !dynamic_mask,
+        hw_info.feature_bits & !dynamic_mask
+    );
+    assert_eq!(
+        h264_info.host_video_capabilities(),
+        Some(HostVideoCapabilities {
+            supports_hevc: false,
+            supports_yuv444: false,
+            supports_hdr10: false,
+        })
+    );
 
     let env = read_local_net_env_fast();
     assert!(env.missing_permissions.is_empty());

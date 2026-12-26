@@ -198,6 +198,7 @@ pub async fn spawn_session_pumps(
             .peer_capabilities_ext(record.session_id)
             .is_some();
 
+    let mut initial_video_caps_bits = 0_u64;
     let (injector, initial_hw_encode, capture_backend) = if video_free {
         (
             Arc::new(Mutex::new(
@@ -273,12 +274,22 @@ pub async fn spawn_session_pumps(
         }
         // 能力必须先于 IDR、视频桥和光标泵发布，避免首帧抢先暴露未协商的光标语义。
         if push_initial_ext && !session_cancel.is_cancelled() {
-            let _ = peer
+            let host_caps = deps.orchestrator.host_capabilities();
+            let sent_bits = nndesk_protocol::encode_host_video_capability_bits(&host_caps);
+            if peer
                 .send_control(&build_host_peer_capabilities_ext(
                     started.hw_encode,
                     started.capture_backend,
+                    &host_caps,
                 ))
-                .await;
+                .await
+                .is_ok()
+                && nndesk_protocol::encode_host_video_capability_bits(
+                    &deps.orchestrator.host_capabilities(),
+                ) == sent_bits
+            {
+                initial_video_caps_bits = sent_bits;
+            }
         }
         primary_recovery_rx = Some(started.runner.encoder_recovery_receiver());
         started.runner.request_idr();
@@ -317,10 +328,12 @@ pub async fn spawn_session_pumps(
 
     let active_hw_encode = Arc::new(AtomicBool::new(initial_hw_encode));
     if video_free && push_initial_ext && !session_cancel.is_cancelled() {
+        let host_caps = deps.orchestrator.host_capabilities();
         let _ = peer
             .send_control(&build_host_peer_capabilities_ext(
                 initial_hw_encode,
                 capture_backend,
+                &host_caps,
             ))
             .await;
     }
@@ -560,10 +573,16 @@ pub async fn spawn_session_pumps(
     Ok(RunningHostSession {
         app,
         interactive,
+        video_free,
         session_id: record.session_id,
         peer,
         webrtc_slot,
         granted_mode: record.granted_mode,
+        active_hw_encode,
+        capture_backend,
+        advertised_video_caps_bits: Arc::new(std::sync::atomic::AtomicU64::new(
+            initial_video_caps_bits,
+        )),
         cancel: session_cancel,
         reclaim_notify,
         media_runner,

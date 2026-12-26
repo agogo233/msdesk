@@ -1889,3 +1889,69 @@ async fn hardware_codec_toggle_overlap_with_update_profile_recomputes_negotiatio
 
     h.teardown().await;
 }
+
+/// 回归测试（Issue #63）：桌面内嵌宿主在会话运行期间更新 `host_capabilities` 并重新通告后，
+/// 主控端快照的 `remote_video_capabilities` 必须从 H.264-only 实时更新为 HEVC+4:4:4+HDR10。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_host_readvertises_updated_video_capabilities_to_viewer_snapshot() {
+    use nndesk_protocol::HostVideoCapabilities;
+
+    let _lock = HW_GATE_TEST_LOCK.lock().await;
+    let _reset = GuardResetOnDrop;
+    set_hardware_codec_driver_fault(None);
+    set_hardware_codec_disabled_by_cli(false);
+    set_hardware_codec_user_enabled(true);
+    clear_hardware_codec_probe_unavailable();
+    set_guard_state_snapshot(HardwareCodecGuardState::SoftwareOnlyNoHardware);
+
+    let h = LoopbackHarness::start(None, h264_caps()).await;
+    let init_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if h.viewer.snapshot().remote_video_capabilities
+            == Some(HostVideoCapabilities {
+                supports_hevc: false,
+                supports_yuv444: false,
+                supports_hdr10: false,
+            })
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < init_deadline,
+            "等待桌面主控端收到初始 H.264-only remote_video_capabilities 超时，当前={:?}",
+            h.viewer.snapshot().remote_video_capabilities
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let upgraded_caps = CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::H264, VideoCodecKind::Hevc],
+        supports_yuv444: true,
+        supports_hdr10: true,
+        ..h264_caps()
+    };
+    h.host_orch.update_host_capabilities(upgraded_caps);
+    h.host_svc
+        .broadcast_peer_capabilities_ext(Some(&tokio::runtime::Handle::current()));
+
+    let update_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if h.viewer.snapshot().remote_video_capabilities
+            == Some(HostVideoCapabilities {
+                supports_hevc: true,
+                supports_yuv444: true,
+                supports_hdr10: true,
+            })
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < update_deadline,
+            "等待桌面主控端收到重通告后的 HEVC+444+HDR10 remote_video_capabilities 超时，当前={:?}",
+            h.viewer.snapshot().remote_video_capabilities
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    h.teardown().await;
+}

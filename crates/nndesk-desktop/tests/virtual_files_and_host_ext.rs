@@ -297,7 +297,30 @@ fn virtual_descriptors_filter_unsafe_names_and_host_ext_declares_all_features() 
     assert_eq!(descs[1].name, "design-spec.pdf");
     assert_eq!(valid[1].remote_path, "C:/docs/design-spec.pdf");
 
-    let msg = build_host_peer_capabilities_ext(false, default_platform_capture_backend_label());
+    let dynamic_mask = nndesk_protocol::FEAT_HOST_VIDEO_CAPS
+        | nndesk_protocol::FEAT_HOST_HEVC_ENCODE
+        | nndesk_protocol::FEAT_HOST_YUV444_ENCODE
+        | nndesk_protocol::FEAT_HOST_HDR10_ENCODE;
+    let h264_only_caps = nndesk_protocol::CodecCapabilities {
+        supported_codecs: vec![nndesk_domain::VideoCodecKind::H264],
+        supports_yuv444: false,
+        supports_hdr10: false,
+        ..nndesk_protocol::CodecCapabilities::default()
+    };
+    let full_caps = nndesk_protocol::CodecCapabilities {
+        supported_codecs: vec![
+            nndesk_domain::VideoCodecKind::H264,
+            nndesk_domain::VideoCodecKind::Hevc,
+        ],
+        supports_yuv444: true,
+        supports_hdr10: true,
+        ..nndesk_protocol::CodecCapabilities::default()
+    };
+    let msg = build_host_peer_capabilities_ext(
+        false,
+        default_platform_capture_backend_label(),
+        &h264_only_caps,
+    );
     let ext = PeerCapabilitiesExtInfo::from_message(&msg).expect("PeerCapabilitiesExt");
     let interactive = cfg!(windows) && interactive_app_desktop();
     assert_eq!(ext.supports(FEAT_STANDALONE_APP), interactive);
@@ -305,13 +328,37 @@ fn virtual_descriptors_filter_unsafe_names_and_host_ext_declares_all_features() 
     assert_eq!(ext.supports(FEAT_STANDALONE_LIVE_PREVIEW), interactive);
     assert_eq!(ext.supports(FEAT_STANDALONE_INPUT_EPOCH), interactive);
     assert_eq!(
-        ext.feature_bits
+        (ext.feature_bits & !dynamic_mask)
             | FEAT_STANDALONE_APP
             | FEAT_STANDALONE_APP_CATALOG
             | FEAT_STANDALONE_LIVE_PREVIEW
             | FEAT_STANDALONE_INPUT_EPOCH,
         HOST_EXT_FEATURE_BITS
     );
+    assert_eq!(
+        ext.host_video_capabilities(),
+        Some(nndesk_protocol::HostVideoCapabilities {
+            supports_hevc: false,
+            supports_yuv444: false,
+            supports_hdr10: false,
+        })
+    );
+    let full_sw_msg = build_host_peer_capabilities_ext(
+        false,
+        default_platform_capture_backend_label(),
+        &full_caps,
+    );
+    let full_sw_ext =
+        PeerCapabilitiesExtInfo::from_message(&full_sw_msg).expect("PeerCapabilitiesExt");
+    assert_eq!(
+        full_sw_ext.host_video_capabilities(),
+        Some(nndesk_protocol::HostVideoCapabilities {
+            supports_hevc: true,
+            supports_yuv444: true,
+            supports_hdr10: true,
+        })
+    );
+    assert!(!full_sw_ext.hw_encode);
     assert!(ext.supports(FEAT_DIAG_PROBE));
     assert!(ext.supports(FEAT_REMOTE_FILE_OFFER));
     assert!(ext.supports(FEAT_MOBILE_VIEWPORT_FIT));

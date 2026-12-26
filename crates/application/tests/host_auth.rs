@@ -609,3 +609,72 @@ fn negotiate_stream_emits_adjustment_reason_when_hevc_falls_back_to_h264() {
         negotiated.adjustment_reasons
     );
 }
+
+/// 回归测试（Issue #63）：面对仅支持 H.264 的被控端，重复协商 HEVC、4:4:4 与 HDR10
+/// 每次都必须回退至 H.264 4:2:0 8-bit 并附带明确中文回退原因。
+#[test]
+fn repeated_hevc_444_hdr_negotiation_against_h264_only_host_emits_fallback_reasons() {
+    use nndesk_application::negotiate_stream_parameters;
+    use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
+
+    let viewer_full_caps = CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::Hevc, VideoCodecKind::H264],
+        supports_yuv444: true,
+        supports_hdr10: true,
+        yuv444_hdr_mutually_exclusive: false,
+        max_width: 3840,
+        max_height: 2160,
+        max_fps: 120,
+        supports_virtual_display: true,
+        supports_opus_audio: true,
+        supports_true_opus: true,
+        prefers_constrained_baseline: false,
+        audio_output_devices: Vec::new(),
+        audio_input_devices: Vec::new(),
+    };
+    let h264_only_host = CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::H264],
+        supports_yuv444: false,
+        supports_hdr10: false,
+        ..viewer_full_caps.clone()
+    };
+
+    for (codec, chroma, depth) in [
+        (
+            VideoCodecKind::Hevc,
+            ChromaSubsampling::Yuv420,
+            ColorDepth::Bit8,
+        ),
+        (
+            VideoCodecKind::Hevc,
+            ChromaSubsampling::Yuv420,
+            ColorDepth::Bit8,
+        ),
+        (
+            VideoCodecKind::Hevc,
+            ChromaSubsampling::Yuv444,
+            ColorDepth::Bit8,
+        ),
+        (
+            VideoCodecKind::Hevc,
+            ChromaSubsampling::Yuv420,
+            ColorDepth::Bit10,
+        ),
+    ] {
+        let mut req = StreamProfile::balanced();
+        req.preferred_codec = codec;
+        req.chroma = chroma;
+        req.color_depth = depth;
+        let neg = negotiate_stream_parameters(&req, &viewer_full_caps, &h264_only_host, &[]);
+        assert_eq!(neg.selected_codec, VideoCodecKind::H264);
+        assert_eq!(neg.chroma, ChromaSubsampling::Yuv420);
+        assert_eq!(neg.color_depth, ColorDepth::Bit8);
+        assert!(
+            neg.adjustment_reasons
+                .iter()
+                .any(|reason| reason.contains("HEVC") && reason.contains("H.264")),
+            "expected HEVC fallback reason for ({codec:?}, {chroma:?}, {depth:?}), got: {:?}",
+            neg.adjustment_reasons
+        );
+    }
+}

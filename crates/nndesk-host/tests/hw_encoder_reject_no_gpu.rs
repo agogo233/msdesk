@@ -971,3 +971,205 @@ async fn headless_host_hardware_codec_overlap_with_update_profile_recomputes_hev
     let _ = host.shutdown(sd).await;
     let _ = viewer_ep.shutdown(sd.as_instant()).await;
 }
+
+/// 回归测试（Issue #63）：无头宿主在软编回退中完成重测并更新 `host_capabilities` 后，
+/// 必须向已连接的活跃桌面视频会话重新通告携带最新动态视频能力位的 `PeerCapabilitiesExt`，
+/// 同时保持 `hw_encode` 如实反映当前运行中的编码器状态（仍为 `false`）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_reprobe_readvertises_updated_video_capabilities_to_connected_session() {
+    use nndesk_media::{
+        CodecBackendKind, CodecDescriptor, CodecProbeReport, build_capabilities_from_descriptors,
+    };
+    use nndesk_protocol::{HostVideoCapabilities, PeerCapabilitiesExtInfo};
+
+    let _lock = HOST_HW_REJECT_LOCK.lock().await;
+    let _guard = GuardResetOnDrop;
+    set_hardware_codec_driver_fault(None);
+    set_hardware_codec_disabled_by_cli(false);
+    set_hardware_codec_user_enabled(true);
+    clear_hardware_codec_probe_unavailable();
+    set_guard_state_snapshot(HardwareCodecGuardState::SoftwareOnlyNoHardware);
+
+    let temp = TempDir::new().expect("tempdir");
+    let seq = Arc::new(AtomicU32::new(1));
+    let capturer_factory: CapturerFactoryFn = Arc::new(move |_, _| {
+        Ok(Box::new(SyntheticCapturer {
+            seq: Arc::clone(&seq),
+        }))
+    });
+    let injector_factory: InjectorFactoryFn = Arc::new(|_| Ok(Box::new(DummyInjector)));
+
+    let layout = DataDirLayout::from_root(temp.path()).expect("layout");
+    let mut cfg = HeadlessHostConfig::production(layout, true);
+    cfg.master_key_provider = Some(Arc::new(MemoryMasterKeyProvider::new()));
+    cfg.displays_override = Some(vec![DisplayInfo {
+        id: 0,
+        name: "Host-0".to_owned(),
+        model_name: None,
+        width: 320,
+        height: 240,
+        refresh_hz: 60,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        is_virtual: false,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+    }]);
+    cfg.prefer_hardware_encoder = true;
+    cfg.prefer_vram_zero_copy = false;
+    cfg.enable_audio_capture = false;
+    cfg.capturer_factory = Some(capturer_factory);
+    cfg.injector_factory = Some(injector_factory);
+    cfg.encoder_override = None;
+
+    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg)
+        .await
+        .expect("start host");
+    let sw_report = software_only_codec_probe_report();
+    apply_hardware_codec_reprobe_report_for_platform(
+        &host,
+        &sw_report,
+        platform_supports_hardware_codecs(),
+    );
+
+    let pin = host.initial_pin().to_owned();
+    let host_addr = host.endpoint().local_peer_address().expect("host addr");
+    let viewer_ep = Arc::new(
+        IrohTransportEndpoint::bind(EndpointConfig::loopback())
+            .await
+            .expect("viewer ep"),
+    );
+    let viewer_orch = ViewerSessionOrchestrator::new(
+        viewer_ep.clone(),
+        host_addr.endpoint_id.clone(),
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer orch");
+    let req = ViewerConnectRequest {
+        target: host_addr,
+        device_id: None,
+        access_mode: AccessMode::FullControl,
+        profile: StreamProfile::balanced(),
+        auth_method: AuthMethod::TemporaryPin,
+        credential: pin.into_bytes(),
+        capabilities: CodecCapabilities::default(),
+        client_name: "viewer-reprobe".to_owned(),
+        client_os: nndesk_domain::DeviceOs::Windows,
+    };
+    let snap = viewer_orch
+        .connect(req, ShutdownDeadline::from_timeout(Duration::from_secs(5)))
+        .await
+        .expect("viewer connect");
+    let transport = viewer_orch.active_transport().expect("transport");
+
+    // 确认初始收到的 PeerCapabilitiesExt 明确通告仅支持 H.264（含哨兵位）。
+    let initial_ext = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match transport.recv_control().await.expect("recv control") {
+                Some(msg @ ControlMessage::PeerCapabilitiesExt { .. }) => {
+                    break PeerCapabilitiesExtInfo::from_message(&msg).expect("ext info");
+                }
+                Some(_) => continue,
+                None => panic!("control stream closed before initial PeerCapabilitiesExt"),
+            }
+        }
+    })
+    .await
+    .expect("wait initial PeerCapabilitiesExt");
+    assert_eq!(
+        initial_ext.host_video_capabilities(),
+        Some(HostVideoCapabilities {
+            supports_hevc: false,
+            supports_yuv444: false,
+            supports_hdr10: false,
+        })
+    );
+    assert!(!initial_ext.hw_encode);
+
+    // 构造支持 HEVC + 4:4:4 + HDR10 的硬件重测报告并发布。
+    let encoders = vec![
+        CodecDescriptor {
+            codec: VideoCodecKind::H264,
+            backend: CodecBackendKind::OpenH264Software,
+            friendly_name: "OpenH264".to_owned(),
+            is_hardware: false,
+            score: CodecBackendKind::OpenH264Software.priority_score(),
+        },
+        CodecDescriptor {
+            codec: VideoCodecKind::Hevc,
+            backend: CodecBackendKind::NvencNative,
+            friendly_name: "Test NVENC HEVC".to_owned(),
+            is_hardware: true,
+            score: CodecBackendKind::NvencNative.priority_score(),
+        },
+    ];
+    let decoders = vec![CodecDescriptor {
+        codec: VideoCodecKind::Hevc,
+        backend: CodecBackendKind::D3d11vaNative,
+        friendly_name: "Test D3D11VA HEVC".to_owned(),
+        is_hardware: true,
+        score: CodecBackendKind::D3d11vaNative.priority_score(),
+    }];
+    let mut caps = build_capabilities_from_descriptors(&encoders, &decoders);
+    caps.supports_yuv444 = true;
+    caps.supports_hdr10 = true;
+    let upgraded_report = CodecProbeReport {
+        encoders,
+        decoders,
+        capabilities: caps,
+        preprobed_format_support: None,
+    };
+    apply_hardware_codec_reprobe_report_for_platform(&host, &upgraded_report, true);
+
+    let updated_ext = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match transport.recv_control().await.expect("recv control") {
+                Some(msg @ ControlMessage::PeerCapabilitiesExt { .. }) => {
+                    let info = PeerCapabilitiesExtInfo::from_message(&msg).expect("ext info");
+                    if info
+                        .host_video_capabilities()
+                        .is_some_and(|v| v.supports_hevc)
+                    {
+                        break info;
+                    }
+                }
+                Some(_) => continue,
+                None => panic!("control stream closed before re-advertised PeerCapabilitiesExt"),
+            }
+        }
+    })
+    .await
+    .expect("wait re-advertised PeerCapabilitiesExt");
+    assert_eq!(
+        updated_ext.host_video_capabilities(),
+        Some(HostVideoCapabilities {
+            supports_hevc: true,
+            supports_yuv444: true,
+            supports_hdr10: true,
+        })
+    );
+    assert!(
+        !updated_ext.hw_encode,
+        "当前运行器仍处于软编回退时 hw_encode 必须维持 false"
+    );
+
+    viewer_orch
+        .update_remote_capabilities_ext(snap.generation, updated_ext)
+        .expect("update remote ext");
+    assert_eq!(
+        viewer_orch.snapshot().remote_video_capabilities,
+        Some(HostVideoCapabilities {
+            supports_hevc: true,
+            supports_yuv444: true,
+            supports_hdr10: true,
+        })
+    );
+
+    let sd = ShutdownDeadline::from_timeout(Duration::from_secs(3));
+    let _ = viewer_orch.disconnect("done", sd).await;
+    let _ = host.shutdown(sd).await;
+    let _ = viewer_ep.shutdown(sd.as_instant()).await;
+}

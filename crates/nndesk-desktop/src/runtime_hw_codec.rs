@@ -258,6 +258,8 @@ impl DesktopRuntime {
             let host_caps = sw_report.host_capabilities();
             *self.codec_report.write().unwrap_or_else(|p| p.into_inner()) = sw_report;
             self.host_orchestrator.update_host_capabilities(host_caps);
+            self.host_service
+                .broadcast_peer_capabilities_ext(Some(&self.runtime_handle));
             let snapshot = map_guard_state_to_ui_snapshot(
                 &if nndesk_media::is_hardware_codec_disabled_by_env() {
                     HardwareCodecGuardState::DisabledByEnv
@@ -295,6 +297,8 @@ impl DesktopRuntime {
             nndesk_media::is_hardware_codec_allowed() && outcome.report.has_hardware_decoder();
         *self.codec_report.write().unwrap_or_else(|p| p.into_inner()) = outcome.report;
         self.host_orchestrator.update_host_capabilities(host_caps);
+        self.host_service
+            .broadcast_peer_capabilities_ext(Some(&self.runtime_handle));
         let snapshot =
             map_guard_state_to_ui_snapshot(&outcome.guard_state, outcome.freshly_tripped_fault);
         *self

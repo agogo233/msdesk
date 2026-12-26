@@ -195,6 +195,8 @@ fn recovered_session_never_shows_connection_failed_overlay() {
         negotiated: Some(stale_hevc_negotiation()),
         negotiation_revision: 0,
         local_supports_hevc: true,
+        local_supports_yuv444: false,
+        local_supports_hdr10: false,
         displays: Vec::new(),
         active_display_id: Some(0),
         subscribed_displays: vec![0],
@@ -202,6 +204,7 @@ fn recovered_session_never_shows_connection_failed_overlay() {
         remote_os: Some(DeviceOs::Windows),
         remote_host_name: Some("OFFICE-PC".to_owned()),
         remote_capabilities: None,
+        remote_video_capabilities: None,
         telemetry: telemetry(
             VideoCodecKind::H264,
             true,

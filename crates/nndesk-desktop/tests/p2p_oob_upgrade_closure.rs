@@ -86,7 +86,11 @@ async fn exercise_closure(end: End) {
     );
     let viewer = SharedPeerTransport::new(Arc::new(viewer.unwrap()));
     let host = SharedPeerTransport::new(Arc::new(host.unwrap()));
-    let caps = build_host_peer_capabilities_ext(false, "test");
+    let caps = build_host_peer_capabilities_ext(
+        false,
+        "test",
+        &nndesk_protocol::CodecCapabilities::default(),
+    );
     assert_eq!(
         viewer.p2p_upgrade_phase(),
         nndesk_domain::P2pUpgradePhase::Unavailable

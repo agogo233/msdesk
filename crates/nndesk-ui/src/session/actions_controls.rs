@@ -53,8 +53,8 @@ impl RemoteSessionView {
         {
             self.pending_quality_codec_change = None;
             self.show_banner_with_tone(
-                BannerTone::Error,
-                crate::i18n::t("session.control_center.quality_codec_failed"),
+                BannerTone::Info,
+                crate::i18n::t("session.control_center.quality_codec_timeout"),
                 cx,
             );
         }
@@ -110,6 +110,47 @@ impl RemoteSessionView {
         if (next.preferred_codec, next.chroma, next.color_depth)
             == (baseline_codec, baseline_chroma, baseline_depth)
         {
+            return;
+        }
+        // 动作入口兜底核验双端视频编码能力，防止置灰透传或其他快捷入口发出必败请求。
+        let hw_enabled = self.control_ack_snapshot().hardware_codec_enabled;
+        let unsupported = if next.chroma == ChromaSubsampling::Yuv444
+            && baseline_chroma != ChromaSubsampling::Yuv444
+        {
+            crate::session::control_center_quality::chroma_444_pill_disabled_reason(
+                hw_enabled,
+                self.snapshot.local_supports_hevc,
+                self.snapshot.local_supports_yuv444,
+                self.snapshot.remote_video_capabilities,
+                false,
+            )
+        } else if next.color_depth == ColorDepth::Bit10 && baseline_depth != ColorDepth::Bit10 {
+            crate::session::control_center_quality::hdr10_switch_disabled_reason(
+                hw_enabled,
+                self.snapshot.local_supports_hevc,
+                self.snapshot.local_supports_hdr10,
+                self.snapshot.remote_video_capabilities,
+                false,
+            )
+        } else if next.preferred_codec == VideoCodecKind::Hevc
+            && baseline_codec != VideoCodecKind::Hevc
+        {
+            crate::session::control_center_quality::hevc_pill_disabled_reason_for_endpoints(
+                hw_enabled,
+                self.snapshot.local_supports_hevc,
+                self.snapshot.remote_video_capabilities,
+                false,
+            )
+        } else {
+            crate::session::control_center_quality::guard_software_codec_profile_change(
+                hw_enabled,
+                Some(next.preferred_codec),
+                Some(next.chroma),
+                Some(next.color_depth == ColorDepth::Bit10),
+            )
+        };
+        if let Some(reason) = unsupported {
+            self.show_banner_with_tone(BannerTone::Info, reason, cx);
             return;
         }
         match self.bridge.update_profile(next.clone()) {

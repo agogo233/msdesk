@@ -975,11 +975,16 @@ async fn rebuild_desktop_media_runner_with_request(
         })
         .await;
     }
+    let host_caps = ctx.orchestrator.host_capabilities();
     let _ = ctx
         .webrtc_slot
         .send_control_prefer_p2p(
             &ctx.peer_ctrl,
-            &build_host_peer_capabilities_ext(effective.hw_accelerated, started.capture_backend),
+            &build_host_peer_capabilities_ext(
+                effective.hw_accelerated,
+                started.capture_backend,
+                &host_caps,
+            ),
         )
         .await;
     drop(

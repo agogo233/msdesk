@@ -4,16 +4,19 @@
 
 use nndesk_domain::{NatTopologyKind, PeerNetEnvSnapshot, TransferId};
 use nndesk_protocol::{
-    AppCatalogEntryV2, BulkChannelKind, BulkFrame, ControlMessage, FEAT_APPS_CATALOG_V2,
-    FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL,
-    FileTransferFrame, FrameFlags, InstalledAppDescriptor, KNOWN_FEATURE_BITS,
+    AppCatalogEntryV2, BulkChannelKind, BulkFrame, CodecCapabilities, ControlMessage,
+    FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE, FEAT_HOST_HDR10_ENCODE, FEAT_HOST_HEVC_ENCODE,
+    FEAT_HOST_VIDEO_CAPS, FEAT_HOST_YUV444_ENCODE, FEAT_MOBILE_VIEWPORT_FIT,
+    FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL, FileTransferFrame, FrameFlags,
+    HostVideoCapabilities, InstalledAppDescriptor, KNOWN_FEATURE_BITS,
     MAX_DIAG_PROBE_PAYLOAD_BYTES, MobileViewportFitParams, OfferedRemoteFile,
     PeerCapabilitiesExtInfo, ProtocolError, VIDEO_FRAME_HEADER_SIZE, WEBRTC_BULK_MUX_PREFIX_SIZE,
     WEBRTC_CHUNK_HEADER_SIZE, WEBRTC_DC_BULK, WEBRTC_DC_CTRL, WEBRTC_DC_MEDIA,
     WEBRTC_MAX_CHUNK_BYTES, WEBRTC_MAX_CHUNKS_PER_MESSAGE, WebRtcChannelKind, WebRtcChunkHeader,
     WebRtcReassembler, WebRtcSignalKind, compute_auth_proof_digest, decode_control_frame,
-    decode_webrtc_bulk_mux, encode_control_frame, encode_webrtc_bulk_mux, split_webrtc_message,
-    try_decode_control_frame_tolerant, xorshift64_payload,
+    decode_webrtc_bulk_mux, encode_control_frame, encode_host_video_capability_bits,
+    encode_webrtc_bulk_mux, split_webrtc_message, try_decode_control_frame_tolerant,
+    xorshift64_payload,
 };
 
 /// 逐个解码零值载荷并核对旧标签，防止中间交换两个变体却保持末尾编号不变。
@@ -407,4 +410,128 @@ fn webrtc_reassembler_rejects_excessive_total_slots_and_strictly_caps_pending_by
         Err(ProtocolError::PayloadTooLarge { .. })
     ));
     assert!(reassembler.pending_bytes() <= max_bytes);
+}
+
+/// 回归测试（Issue #63）：动态宿主视频能力位不并入 `KNOWN_FEATURE_BITS`，
+/// 且严格遵守哨兵位与 HEVC 前置条件。
+#[test]
+fn host_video_capability_bits_roundtrip_respect_sentinel_and_hevc_prerequisite() {
+    use nndesk_domain::VideoCodecKind;
+
+    let dynamic_mask = FEAT_HOST_VIDEO_CAPS
+        | FEAT_HOST_HEVC_ENCODE
+        | FEAT_HOST_YUV444_ENCODE
+        | FEAT_HOST_HDR10_ENCODE;
+    assert_eq!(
+        KNOWN_FEATURE_BITS & dynamic_mask,
+        0,
+        "动态宿主视频能力位 16..=19 绝不可并入 KNOWN_FEATURE_BITS"
+    );
+
+    // 缺少哨兵位时即使 17..=19 全部置位也必须返回 None（兼容旧端）。
+    let no_sentinel = PeerCapabilitiesExtInfo {
+        feature_bits: KNOWN_FEATURE_BITS
+            | FEAT_HOST_HEVC_ENCODE
+            | FEAT_HOST_YUV444_ENCODE
+            | FEAT_HOST_HDR10_ENCODE,
+        hw_encode: true,
+        capture_backend: "DXGI".to_owned(),
+    };
+    assert_eq!(no_sentinel.host_video_capabilities(), None);
+
+    // 携带哨兵位但缺少 HEVC 时，即便 4:4:4 与 HDR10 误置位也必须在解码端清零。
+    let bad_prereq = PeerCapabilitiesExtInfo {
+        feature_bits: FEAT_HOST_VIDEO_CAPS | FEAT_HOST_YUV444_ENCODE | FEAT_HOST_HDR10_ENCODE,
+        hw_encode: false,
+        capture_backend: "DXGI".to_owned(),
+    };
+    assert_eq!(
+        bad_prereq.host_video_capabilities(),
+        Some(HostVideoCapabilities {
+            supports_hevc: false,
+            supports_yuv444: false,
+            supports_hdr10: false,
+        })
+    );
+
+    // 覆盖全部编码器组合并验证经 PeerCapabilitiesExt 线缆往返无损。
+    let cases = [
+        (
+            vec![VideoCodecKind::H264],
+            true,
+            true,
+            HostVideoCapabilities {
+                supports_hevc: false,
+                supports_yuv444: false,
+                supports_hdr10: false,
+            },
+        ),
+        (
+            vec![VideoCodecKind::H264, VideoCodecKind::Hevc],
+            false,
+            false,
+            HostVideoCapabilities {
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_hdr10: false,
+            },
+        ),
+        (
+            vec![VideoCodecKind::H264, VideoCodecKind::Hevc],
+            true,
+            false,
+            HostVideoCapabilities {
+                supports_hevc: true,
+                supports_yuv444: true,
+                supports_hdr10: false,
+            },
+        ),
+        (
+            vec![VideoCodecKind::H264, VideoCodecKind::Hevc],
+            false,
+            true,
+            HostVideoCapabilities {
+                supports_hevc: true,
+                supports_yuv444: false,
+                supports_hdr10: true,
+            },
+        ),
+        (
+            vec![VideoCodecKind::H264, VideoCodecKind::Hevc],
+            true,
+            true,
+            HostVideoCapabilities {
+                supports_hevc: true,
+                supports_yuv444: true,
+                supports_hdr10: true,
+            },
+        ),
+    ];
+
+    for (codecs, yuv444, hdr10, expected) in cases {
+        let caps = CodecCapabilities {
+            supported_codecs: codecs,
+            supports_yuv444: yuv444,
+            supports_hdr10: hdr10,
+            ..CodecCapabilities::default()
+        };
+        let encoded_bits = encode_host_video_capability_bits(&caps);
+        assert_ne!(encoded_bits & FEAT_HOST_VIDEO_CAPS, 0);
+        if !expected.supports_hevc {
+            assert_eq!(
+                encoded_bits
+                    & (FEAT_HOST_HEVC_ENCODE | FEAT_HOST_YUV444_ENCODE | FEAT_HOST_HDR10_ENCODE),
+                0
+            );
+        }
+        let info = PeerCapabilitiesExtInfo {
+            feature_bits: KNOWN_FEATURE_BITS | encoded_bits,
+            hw_encode: false,
+            capture_backend: "DXGI".to_owned(),
+        };
+        let wire = encode_control_frame(&info.to_message()).expect("encode ext");
+        let decoded = decode_control_frame(&wire).expect("decode ext");
+        let parsed = PeerCapabilitiesExtInfo::from_message(&decoded).expect("parse ext");
+        assert_eq!(parsed.host_video_capabilities(), Some(expected));
+    }
 }

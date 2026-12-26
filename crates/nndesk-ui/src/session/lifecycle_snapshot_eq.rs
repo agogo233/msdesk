@@ -56,6 +56,8 @@ pub fn viewer_snapshot_visibly_equal(a: &ViewerSessionSnapshot, b: &ViewerSessio
         && a.negotiated == b.negotiated
         && a.negotiation_revision == b.negotiation_revision
         && a.local_supports_hevc == b.local_supports_hevc
+        && a.local_supports_yuv444 == b.local_supports_yuv444
+        && a.local_supports_hdr10 == b.local_supports_hdr10
         && a.displays == b.displays
         && a.active_display_id == b.active_display_id
         && a.subscribed_displays == b.subscribed_displays
@@ -63,6 +65,7 @@ pub fn viewer_snapshot_visibly_equal(a: &ViewerSessionSnapshot, b: &ViewerSessio
         && a.remote_os == b.remote_os
         && a.remote_host_name == b.remote_host_name
         && a.remote_capabilities == b.remote_capabilities
+        && a.remote_video_capabilities == b.remote_video_capabilities
         && a.last_error == b.last_error
         && a.telemetry.path_kind == b.telemetry.path_kind
         && a.telemetry.p2p_upgrade_phase == b.telemetry.p2p_upgrade_phase

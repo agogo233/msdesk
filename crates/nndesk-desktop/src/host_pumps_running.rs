@@ -38,6 +38,9 @@ pub struct RunningHostSession {
     pub(super) session_id: SessionId,
     pub(super) granted_mode: AccessMode,
     pub(super) video_free: bool,
+    pub(super) active_hw_encode: Arc<AtomicBool>,
+    pub(super) capture_backend: &'static str,
+    pub(super) advertised_video_caps_bits: Arc<std::sync::atomic::AtomicU64>,
     pub(super) peer: Arc<IrohPeerTransport>,
     pub(super) webrtc_slot: WebRtcSessionSlot,
     pub(super) cancel: CancellationToken,
@@ -85,6 +88,56 @@ impl RunningHostSession {
     /// 返回会话是否已进入取消状态。
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
+    }
+
+    /// 仅针对活跃桌面视频会话构造带最新动态视频能力位的 `PeerCapabilitiesExt` 重通告目标。
+    /// 不在此处预写 `advertised_video_caps_bits`，仅在确认入队或发送成功且能力未漂移后提交。
+    pub(crate) fn video_capabilities_ext_target(
+        &self,
+        host_caps: &nndesk_protocol::CodecCapabilities,
+    ) -> Option<(
+        Arc<IrohPeerTransport>,
+        WebRtcSessionSlot,
+        Arc<std::sync::atomic::AtomicU64>,
+        u64,
+        nndesk_protocol::ControlMessage,
+    )> {
+        if self.app.is_some() || self.video_free || self.is_cancelled() {
+            return None;
+        }
+        let bits = nndesk_protocol::encode_host_video_capability_bits(host_caps);
+        Some((
+            Arc::clone(&self.peer),
+            self.webrtc_slot.clone(),
+            Arc::clone(&self.advertised_video_caps_bits),
+            bits,
+            crate::host_net_diag::build_host_peer_capabilities_ext(
+                self.active_hw_encode.load(Ordering::Relaxed),
+                self.capture_backend,
+                host_caps,
+            ),
+        ))
+    }
+
+    /// 若插入 `active_sessions` 前宿主动态视频能力位已变更，返回待补发的最新 `PeerCapabilitiesExt`。
+    pub(crate) fn catchup_video_capabilities_ext_if_stale(
+        &self,
+        host_caps: &nndesk_protocol::CodecCapabilities,
+    ) -> Option<(
+        Arc<IrohPeerTransport>,
+        WebRtcSessionSlot,
+        Arc<std::sync::atomic::AtomicU64>,
+        u64,
+        nndesk_protocol::ControlMessage,
+    )> {
+        if self.app.is_some() || self.video_free || self.is_cancelled() {
+            return None;
+        }
+        let current_bits = nndesk_protocol::encode_host_video_capability_bits(host_caps);
+        if self.advertised_video_caps_bits.load(Ordering::Acquire) == current_bits {
+            return None;
+        }
+        self.video_capabilities_ext_target(host_caps)
     }
 
     /// 在给定截止时间内停止该会话的主/从属媒体线程、还原默认麦克风、释放修饰键并有界回收全部任务。

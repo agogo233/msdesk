@@ -218,12 +218,113 @@ pub enum QualityCodecSettlement {
     StillPending,
     /// 协商已落到目标格式（`h264_downgraded` 标识切回 H.264 同步关闭了 4:4:4/HDR10）。
     Applied { h264_downgraded: bool },
-    /// 被控端返回了不同格式且本快照已自带新的 `adjustment_reasons`，交由该横幅单次展示。
+    /// 被控端返回了不同格式且响应携带适用的编码/色度/HDR 调整原因（即便与历史原因重复）。
     AdjustedByHostReason,
-    /// 被控端回退到请求前基线格式且未附带新原因说明。
+    /// 被控端未附带适用原因，但动态能力位明确表明目标能力不受远端支持。
+    UnsupportedByRemote,
+    /// 被控端未附带原因且仍保持请求前基线格式（例如旧版宿主空原因回退）。
+    Unchanged,
+    /// 存在显式错误/失败详情时的真实切换失败。
     Failed,
-    /// 被控端钳制为既非目标也非基线的其他可用格式。
+    /// 被控端钳制为既非目标也非基线的其他可用格式且未附带适用原因。
     Clamped,
+}
+
+/// 单次协商快照应用时待办编码切换与被动调整提示的联合裁决结果（保证单次仅弹一条横幅）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QualityNegotiationFeedback {
+    pub clear_pending: bool,
+    pub next_seen_reasons: Option<Vec<String>>,
+    pub banner: Option<(crate::session::capabilities::BannerTone, String)>,
+}
+
+/// 返回面向用户提示的视频编码标准名称。
+fn codec_display_label(codec: VideoCodecKind) -> &'static str {
+    match codec {
+        VideoCodecKind::H264 => "H.264",
+        VideoCodecKind::Hevc => "HEVC",
+        VideoCodecKind::Av1 => "AV1",
+    }
+}
+
+/// 从 `StreamNegotiation.adjustment_reasons` 提取与编码/色度/HDR 相关的原因（保留顺序并去重）。
+///
+/// 设计原因：主动点击切换编码器时必须不受历史去重缓存屏蔽，否则重复的 HEVC 回退说明会被误吞并误判为失败；
+/// 同时必须排除刷新率钳制等无关原因，防止将其错误当作编码器切换解释。
+pub fn collect_applicable_codec_adjustment_reasons(reasons: &[String]) -> Vec<String> {
+    let mut matched = Vec::new();
+    for raw in reasons {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let is_recovery_only = lower.contains("已自动恢复")
+            && !lower.contains("回退")
+            && !lower.contains("不支持")
+            && !lower.contains("暂不可用")
+            && !lower.contains("关闭");
+        if is_recovery_only {
+            continue;
+        }
+        let applicable = [
+            "hevc",
+            "h.264",
+            "h264",
+            "av1",
+            "所选编码",
+            "软编",
+            "硬件编码",
+            "硬件编解码",
+            "色彩模式",
+            "色度",
+            "位深",
+            "真彩",
+            "4:4:4",
+            "yuv444",
+            "yuv 4:4:4",
+            "4:2:0",
+            "hdr",
+            "10-bit",
+            "8-bit",
+            "codec",
+            "chroma",
+            "hardware encod",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+        if applicable && !matched.iter().any(|existing: &String| existing == trimmed) {
+            matched.push(trimmed.to_owned());
+        }
+    }
+    matched
+}
+
+/// 判断被控端动态视频能力位是否明确否定当前在途切换请求的目标格式（HEVC 为 4:4:4 / HDR10 前置）。
+fn remote_rejects_pending_format(
+    pending: &PendingQualityCodecChange,
+    remote: nndesk_application::HostVideoCapabilities,
+) -> Option<&'static str> {
+    if (pending.requested_codec == VideoCodecKind::Hevc
+        || pending.requested_chroma == ChromaSubsampling::Yuv444
+        || pending.requested_depth == ColorDepth::Bit10)
+        && !remote.supports_hevc
+    {
+        return Some(crate::i18n::t(
+            "session.control_center.quality_codec_remote_unsupported",
+        ));
+    }
+    if pending.requested_chroma == ChromaSubsampling::Yuv444 && !remote.supports_yuv444 {
+        return Some(crate::i18n::t(
+            "session.control_center.quality_chroma_444_remote_unsupported",
+        ));
+    }
+    if pending.requested_depth == ColorDepth::Bit10 && !remote.supports_hdr10 {
+        return Some(crate::i18n::t(
+            "session.control_center.quality_hdr_remote_unsupported",
+        ));
+    }
+    None
 }
 
 /// 计算当前会话实际生效的 `(codec, chroma, color_depth)` 三元组（优先权威 `negotiated`，缺省回退 `profile`）。
@@ -237,13 +338,17 @@ pub fn effective_quality_format(
     }
 }
 
-/// 按协商修订号与权威 `StreamNegotiation` 结算在途切换状态；
-/// 设计原因：与 `adjustment_reasons` 协同去重，避免主机说明降级原因时同时弹出两条重复横幅。
-pub fn settle_pending_quality_codec_change(
+/// 按协商修订号、适用原因、远端动态能力与显式错误标识结算在途切换状态。
+///
+/// 约束：仅当调用方提供显式错误标识时返回 `Failed`（红色错误横幅）；无原因且回到基线格式时收敛为
+/// `Unchanged`（中性提示），彻底杜绝旧版宿主或重复回退场景误报“编码器切换失败”。
+pub fn settle_pending_quality_codec_change_with_context(
     pending: &PendingQualityCodecChange,
     negotiation_revision: u64,
     negotiated: Option<&nndesk_application::StreamNegotiation>,
-    has_new_host_adjustment_reason: bool,
+    has_applicable_host_reason: bool,
+    remote_video_capabilities: Option<nndesk_application::HostVideoCapabilities>,
+    has_explicit_error: bool,
 ) -> QualityCodecSettlement {
     if negotiation_revision <= pending.baseline_negotiation_revision {
         return QualityCodecSettlement::StillPending;
@@ -262,8 +367,17 @@ pub fn settle_pending_quality_codec_change(
             h264_downgraded: pending.expect_h264_downgrade_note,
         };
     }
-    if has_new_host_adjustment_reason {
+    if has_explicit_error {
+        return QualityCodecSettlement::Failed;
+    }
+    if has_applicable_host_reason {
         return QualityCodecSettlement::AdjustedByHostReason;
+    }
+    if remote_video_capabilities
+        .and_then(|remote| remote_rejects_pending_format(pending, remote))
+        .is_some()
+    {
+        return QualityCodecSettlement::UnsupportedByRemote;
     }
     let baseline = (
         pending.baseline_codec,
@@ -271,16 +385,143 @@ pub fn settle_pending_quality_codec_change(
         pending.baseline_depth,
     );
     if actual == baseline {
-        QualityCodecSettlement::Failed
+        QualityCodecSettlement::Unchanged
     } else {
         QualityCodecSettlement::Clamped
     }
 }
 
-/// 判定控制中心「HEVC」胶囊按钮是否应禁用并返回点击置灰项时应展示的本地化提示文案。
-pub fn hevc_pill_disabled_reason(
+/// 兼容既有签名：默认不传远端动态能力与显式错误标识，委托至 `settle_pending_quality_codec_change_with_context`。
+pub fn settle_pending_quality_codec_change(
+    pending: &PendingQualityCodecChange,
+    negotiation_revision: u64,
+    negotiated: Option<&nndesk_application::StreamNegotiation>,
+    has_applicable_host_reason: bool,
+) -> QualityCodecSettlement {
+    settle_pending_quality_codec_change_with_context(
+        pending,
+        negotiation_revision,
+        negotiated,
+        has_applicable_host_reason,
+        None,
+        false,
+    )
+}
+
+/// 联合裁决在途编码切换结算与被动 `adjustment_reasons` 提示，确保单次快照应用最多弹出一条横幅。
+///
+/// 设计原因：将被动去重（避免遥测轮询重复刷屏）与主动切换解释（即便原因与历史重复也必须如实说明本次点击为何未生效）
+/// 清晰拆离，消除 `lifecycle.rs` 中重复回退被误判为红色编码器失败的根因。
+pub fn resolve_quality_negotiation_feedback(
+    pending: Option<&PendingQualityCodecChange>,
+    unseen_reasons: &[String],
+    negotiation_revision: u64,
+    negotiated: Option<&nndesk_application::StreamNegotiation>,
+    remote_video_capabilities: Option<nndesk_application::HostVideoCapabilities>,
+) -> QualityNegotiationFeedback {
+    use crate::session::capabilities::BannerTone;
+
+    let next_seen_reasons = negotiated
+        .filter(|_| !unseen_reasons.is_empty())
+        .map(|neg| neg.adjustment_reasons.clone());
+    let Some(pending) = pending else {
+        let banner =
+            (!unseen_reasons.is_empty()).then(|| (BannerTone::Info, unseen_reasons.join("；")));
+        return QualityNegotiationFeedback {
+            clear_pending: false,
+            next_seen_reasons,
+            banner,
+        };
+    };
+    let applicable_reasons = negotiated
+        .map(|neg| collect_applicable_codec_adjustment_reasons(&neg.adjustment_reasons))
+        .unwrap_or_default();
+    let settlement = settle_pending_quality_codec_change_with_context(
+        pending,
+        negotiation_revision,
+        negotiated,
+        !applicable_reasons.is_empty(),
+        remote_video_capabilities,
+        false,
+    );
+    match settlement {
+        QualityCodecSettlement::StillPending => QualityNegotiationFeedback {
+            clear_pending: false,
+            next_seen_reasons,
+            banner: (!unseen_reasons.is_empty())
+                .then(|| (BannerTone::Info, unseen_reasons.join("；"))),
+        },
+        QualityCodecSettlement::Applied { h264_downgraded } => QualityNegotiationFeedback {
+            clear_pending: true,
+            next_seen_reasons,
+            banner: Some((
+                BannerTone::Success,
+                if h264_downgraded {
+                    crate::i18n::t("session.control_center.quality_codec_h264_downgraded")
+                } else {
+                    crate::i18n::t("session.control_center.quality_codec_applied")
+                }
+                .to_owned(),
+            )),
+        },
+        QualityCodecSettlement::AdjustedByHostReason => QualityNegotiationFeedback {
+            clear_pending: true,
+            next_seen_reasons,
+            banner: Some((BannerTone::Info, applicable_reasons.join("；"))),
+        },
+        QualityCodecSettlement::UnsupportedByRemote => {
+            let msg = remote_video_capabilities
+                .and_then(|remote| remote_rejects_pending_format(pending, remote))
+                .unwrap_or_else(|| {
+                    crate::i18n::t("session.control_center.quality_codec_remote_unsupported")
+                });
+            QualityNegotiationFeedback {
+                clear_pending: true,
+                next_seen_reasons,
+                banner: Some((BannerTone::Info, msg.to_owned())),
+            }
+        }
+        QualityCodecSettlement::Unchanged => {
+            let codec = negotiated
+                .map(|neg| neg.selected_codec)
+                .unwrap_or(pending.baseline_codec);
+            QualityNegotiationFeedback {
+                clear_pending: true,
+                next_seen_reasons,
+                banner: Some((
+                    BannerTone::Info,
+                    crate::i18n::tf(
+                        "session.control_center.quality_codec_unchanged",
+                        &[("codec", codec_display_label(codec))],
+                    ),
+                )),
+            }
+        }
+        QualityCodecSettlement::Clamped => QualityNegotiationFeedback {
+            clear_pending: true,
+            next_seen_reasons,
+            banner: Some((
+                BannerTone::Info,
+                crate::i18n::t("session.control_center.quality_codec_clamped").to_owned(),
+            )),
+        },
+        QualityCodecSettlement::Failed => QualityNegotiationFeedback {
+            clear_pending: true,
+            next_seen_reasons,
+            banner: Some((
+                BannerTone::Error,
+                crate::i18n::t("session.control_center.quality_codec_failed").to_owned(),
+            )),
+        },
+    }
+}
+
+/// 判定控制中心「HEVC」胶囊按钮是否应禁用并返回点击置灰项时的本地化提示文案（联合校验双端能力）。
+/// 远端能力为 `None`（旧版宿主）时保持兼容可点击，交由协商回包诚实提示。
+pub fn hevc_pill_disabled_reason_for_endpoints(
     hw_enabled: bool,
     local_supports_hevc: bool,
+    remote_video_capabilities: Option<nndesk_application::HostVideoCapabilities>,
     format_pending: bool,
 ) -> Option<&'static str> {
     if format_pending {
@@ -295,6 +536,104 @@ pub fn hevc_pill_disabled_reason(
         return Some(crate::i18n::t(
             "session.control_center.quality_codec_unsupported",
         ));
+    }
+    if let Some(remote) = remote_video_capabilities
+        && !remote.supports_hevc
+    {
+        return Some(crate::i18n::t(
+            "session.control_center.quality_codec_remote_unsupported",
+        ));
+    }
+    None
+}
+
+/// 兼容既有签名：仅按本机 HEVC 解码能力与软硬编门控判断，委托至双端联合判定函数。
+pub fn hevc_pill_disabled_reason(
+    hw_enabled: bool,
+    local_supports_hevc: bool,
+    format_pending: bool,
+) -> Option<&'static str> {
+    hevc_pill_disabled_reason_for_endpoints(hw_enabled, local_supports_hevc, None, format_pending)
+}
+
+/// 判定控制中心「锐利 4:4:4」分段按钮是否应禁用（HEVC 为双端前置条件；旧版宿主保持兼容可点击）。
+pub fn chroma_444_pill_disabled_reason(
+    hw_enabled: bool,
+    local_supports_hevc: bool,
+    local_supports_yuv444: bool,
+    remote_video_capabilities: Option<nndesk_application::HostVideoCapabilities>,
+    format_pending: bool,
+) -> Option<&'static str> {
+    if format_pending {
+        return Some(crate::i18n::t(
+            "session.control_center.quality_codec_pending",
+        ));
+    }
+    if !hw_enabled {
+        return Some(crate::i18n::t("session.quality.software_codec_limit_note"));
+    }
+    if !local_supports_hevc {
+        return Some(crate::i18n::t(
+            "session.control_center.quality_codec_unsupported",
+        ));
+    }
+    if !local_supports_yuv444 {
+        return Some(crate::i18n::t(
+            "session.control_center.quality_chroma_444_local_unsupported",
+        ));
+    }
+    if let Some(remote) = remote_video_capabilities {
+        if !remote.supports_hevc {
+            return Some(crate::i18n::t(
+                "session.control_center.quality_codec_remote_unsupported",
+            ));
+        }
+        if !remote.supports_yuv444 {
+            return Some(crate::i18n::t(
+                "session.control_center.quality_chroma_444_remote_unsupported",
+            ));
+        }
+    }
+    None
+}
+
+/// 判定控制中心「10-bit HDR」开关是否应禁用（HEVC 为双端前置条件；旧版宿主保持兼容可点击）。
+pub fn hdr10_switch_disabled_reason(
+    hw_enabled: bool,
+    local_supports_hevc: bool,
+    local_supports_hdr10: bool,
+    remote_video_capabilities: Option<nndesk_application::HostVideoCapabilities>,
+    format_pending: bool,
+) -> Option<&'static str> {
+    if format_pending {
+        return Some(crate::i18n::t(
+            "session.control_center.quality_codec_pending",
+        ));
+    }
+    if !hw_enabled {
+        return Some(crate::i18n::t("session.quality.software_codec_limit_note"));
+    }
+    if !local_supports_hevc {
+        return Some(crate::i18n::t(
+            "session.control_center.quality_codec_unsupported",
+        ));
+    }
+    if !local_supports_hdr10 {
+        return Some(crate::i18n::t(
+            "session.control_center.quality_hdr_local_unsupported",
+        ));
+    }
+    if let Some(remote) = remote_video_capabilities {
+        if !remote.supports_hevc {
+            return Some(crate::i18n::t(
+                "session.control_center.quality_codec_remote_unsupported",
+            ));
+        }
+        if !remote.supports_hdr10 {
+            return Some(crate::i18n::t(
+                "session.control_center.quality_hdr_remote_unsupported",
+            ));
+        }
     }
     None
 }

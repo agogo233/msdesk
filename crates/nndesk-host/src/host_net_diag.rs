@@ -114,17 +114,25 @@ pub fn peer_supports_live_preview(caps: Option<&nndesk_protocol::PeerCapabilitie
 }
 
 /// 构造无头被控端向主控端发送的权威 `ControlMessage::PeerCapabilitiesExt`。
-pub fn build_host_peer_capabilities_ext(hw_encode: bool, capture_backend: &str) -> ControlMessage {
+///
+/// 设计原因：动态编码能力位由实时 `host_caps` 派生并叠加在静态协议能力位之上，
+/// 使主控端能区分“当前处于软编回退”与“宿主机本身不支持 HEVC/4:4:4/HDR10 编码”。
+pub fn build_host_peer_capabilities_ext(
+    hw_encode: bool,
+    capture_backend: &str,
+    host_caps: &nndesk_protocol::CodecCapabilities,
+) -> ControlMessage {
+    let base_bits = if interactive_app_desktop() {
+        HOST_EXT_FEATURE_BITS
+    } else {
+        HOST_EXT_FEATURE_BITS
+            & !(nndesk_protocol::FEAT_STANDALONE_APP
+                | nndesk_protocol::FEAT_STANDALONE_APP_CATALOG
+                | nndesk_protocol::FEAT_STANDALONE_LIVE_PREVIEW
+                | nndesk_protocol::FEAT_STANDALONE_INPUT_EPOCH)
+    };
     ControlMessage::PeerCapabilitiesExt {
-        feature_bits: if interactive_app_desktop() {
-            HOST_EXT_FEATURE_BITS
-        } else {
-            HOST_EXT_FEATURE_BITS
-                & !(nndesk_protocol::FEAT_STANDALONE_APP
-                    | nndesk_protocol::FEAT_STANDALONE_APP_CATALOG
-                    | nndesk_protocol::FEAT_STANDALONE_LIVE_PREVIEW
-                    | nndesk_protocol::FEAT_STANDALONE_INPUT_EPOCH)
-        },
+        feature_bits: base_bits | nndesk_protocol::encode_host_video_capability_bits(host_caps),
         hw_encode,
         capture_backend: capture_backend.to_owned(),
     }

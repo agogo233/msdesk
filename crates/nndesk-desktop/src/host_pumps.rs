@@ -305,13 +305,24 @@ pub async fn spawn_session_pumps(
             .orchestrator
             .peer_capabilities_ext(record.session_id)
             .is_some();
+    let mut initial_video_caps_bits = 0_u64;
     if push_initial_ext && !session_cancel.is_cancelled() {
-        let _ = peer
+        let host_caps = deps.orchestrator.host_capabilities();
+        let sent_bits = nndesk_protocol::encode_host_video_capability_bits(&host_caps);
+        if peer
             .send_control(&build_host_peer_capabilities_ext(
                 initial_hw_encode,
                 capture_backend,
+                &host_caps,
             ))
-            .await;
+            .await
+            .is_ok()
+            && nndesk_protocol::encode_host_video_capability_bits(
+                &deps.orchestrator.host_capabilities(),
+            ) == sent_bits
+        {
+            initial_video_caps_bits = sent_bits;
+        }
     }
 
     let (webrtc_slot, webrtc_ctrl_rx, webrtc_dgram_rx) = WebRtcSessionSlot::new();
@@ -579,6 +590,11 @@ pub async fn spawn_session_pumps(
         session_id: record.session_id,
         granted_mode: record.granted_mode,
         video_free: !interactive,
+        active_hw_encode,
+        capture_backend,
+        advertised_video_caps_bits: Arc::new(std::sync::atomic::AtomicU64::new(
+            initial_video_caps_bits,
+        )),
         peer,
         webrtc_slot,
         cancel: session_cancel,

@@ -188,7 +188,7 @@ fn publish_hardware_codec_outcome_locked(
         .unwrap_or_else(|p| p.into_inner()) = dto;
 }
 
-/// 启动及显式外部报告使用的无条件当前态发布入口。
+/// 启动及显式外部报告使用的无条件当前态发布入口；释放偏好锁后再广播能力更新，杜绝锁反转。
 pub(crate) fn publish_hardware_codec_outcome(
     host: &HeadlessHostRuntime,
     outcome: IsolatedCodecProbeOutcome,
@@ -200,9 +200,11 @@ pub(crate) fn publish_hardware_codec_outcome(
         outcome,
         platform_supports_hardware_codecs(),
     );
+    drop(prefs);
+    host.broadcast_peer_capabilities_ext();
 }
 
-/// 异步探测专用发布：代次不匹配时整份丢弃，不触碰任何主机或全局运行态。
+/// 异步探测专用发布：代次不匹配时整份丢弃，不触碰任何主机或全局运行态；发布成功后锁外广播能力变更。
 fn publish_hardware_codec_outcome_if_generation(
     host: &HeadlessHostRuntime,
     generation: u64,
@@ -219,6 +221,8 @@ fn publish_hardware_codec_outcome_if_generation(
         outcome,
         platform_supports_hardware_codecs(),
     );
+    drop(prefs);
+    host.broadcast_peer_capabilities_ext();
     true
 }
 
@@ -283,6 +287,8 @@ pub(crate) fn apply_hardware_codec_preference(
             clear_fault_fields(&mut status);
         }
         converge_software_runtime(host);
+        drop(prefs);
+        host.broadcast_peer_capabilities_ext();
         return;
     }
     if !hw_enabled {
@@ -304,6 +310,8 @@ pub(crate) fn apply_hardware_codec_preference(
             clear_fault_fields(&mut status);
         }
         converge_software_runtime(host);
+        drop(prefs);
+        host.broadcast_peer_capabilities_ext();
         return;
     }
 
@@ -340,6 +348,10 @@ pub(crate) fn apply_hardware_codec_preference(
     host.prefer_hardware_encoder.store(false, Ordering::Relaxed);
     if transitioning_from_disabled {
         converge_software_runtime(host);
+    }
+    drop(prefs);
+    if transitioning_from_disabled {
+        host.broadcast_peer_capabilities_ext();
     }
     struct CodecProbeInflightGuard(Arc<HeadlessHostRuntime>);
     impl Drop for CodecProbeInflightGuard {
@@ -465,4 +477,6 @@ pub fn apply_hardware_codec_reprobe_report_for_platform(
         outcome,
         platform_supported,
     );
+    drop(prefs);
+    host.broadcast_peer_capabilities_ext();
 }

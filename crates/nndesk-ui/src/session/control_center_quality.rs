@@ -11,10 +11,13 @@ use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
 #[path = "quality_model.rs"]
 mod model;
 pub use model::{
-    BitrateChoice, PendingQualityCodecChange, QualityCodecSettlement, SOFTWARE_CODEC_LIMIT_NOTE,
-    effective_quality_format, guard_software_codec_profile_change, hevc_pill_disabled_reason,
-    resolve_bitrate_slider_event, resolve_chroma_hdr_transition,
-    settle_pending_quality_codec_change,
+    BitrateChoice, PendingQualityCodecChange, QualityCodecSettlement, QualityNegotiationFeedback,
+    SOFTWARE_CODEC_LIMIT_NOTE, chroma_444_pill_disabled_reason,
+    collect_applicable_codec_adjustment_reasons, effective_quality_format,
+    guard_software_codec_profile_change, hdr10_switch_disabled_reason, hevc_pill_disabled_reason,
+    hevc_pill_disabled_reason_for_endpoints, resolve_bitrate_slider_event,
+    resolve_chroma_hdr_transition, resolve_quality_negotiation_feedback,
+    settle_pending_quality_codec_change, settle_pending_quality_codec_change_with_context,
 };
 
 use crate::{
@@ -211,11 +214,35 @@ pub(crate) fn render_quality_tab(
         VideoCodecKind::H264
     };
     let eff_hdr = hw_enabled && raw_depth == ColorDepth::Bit10;
-    let hevc_disabled_reason = hevc_pill_disabled_reason(
+    let hevc_disabled_reason = hevc_pill_disabled_reason_for_endpoints(
         hw_enabled,
         view.snapshot.local_supports_hevc,
+        view.snapshot.remote_video_capabilities,
         format_pending,
     );
+    let chroma_444_disabled_reason = chroma_444_pill_disabled_reason(
+        hw_enabled,
+        view.snapshot.local_supports_hevc,
+        view.snapshot.local_supports_yuv444,
+        view.snapshot.remote_video_capabilities,
+        format_pending,
+    );
+    let hdr_disabled_reason = hdr10_switch_disabled_reason(
+        hw_enabled,
+        view.snapshot.local_supports_hevc,
+        view.snapshot.local_supports_hdr10,
+        view.snapshot.remote_video_capabilities,
+        format_pending,
+    );
+    let hdr_subtitle = if !hw_enabled {
+        Some(SharedString::from(crate::i18n::t(
+            "session.control_center.quality_hdr_requires_hw",
+        )))
+    } else if !format_pending {
+        hdr_disabled_reason.map(SharedString::from)
+    } else {
+        None
+    };
     let h264_disabled_reason =
         format_pending.then(|| crate::i18n::t("session.control_center.quality_codec_pending"));
 
@@ -234,6 +261,15 @@ pub(crate) fn render_quality_tab(
                     format_pending,
                     theme,
                     cx.listener(|view, _, _, cx| {
+                        // `apple_segment_item` 仅视觉置灰仍会触发点击回调，须在入口二次门控。
+                        if view.pending_quality_codec_change.is_some() {
+                            view.show_banner_with_tone(
+                                BannerTone::Info,
+                                crate::i18n::t("session.control_center.quality_codec_pending"),
+                                cx,
+                            );
+                            return;
+                        }
                         let base = effective_profile_snapshot(view);
                         let (next, _) = resolve_chroma_hdr_transition(
                             &base,
@@ -248,22 +284,16 @@ pub(crate) fn render_quality_tab(
                     "cc-q-chroma-444",
                     crate::i18n::t("session.control_center.quality_chroma_444"),
                     eff_chroma == ChromaSubsampling::Yuv444,
-                    !hw_enabled || format_pending,
+                    chroma_444_disabled_reason.is_some(),
                     theme,
                     cx.listener(|view, _, _, cx| {
-                        if view.pending_quality_codec_change.is_some() {
-                            view.apply_quality_format_profile_change(
-                                view.snapshot.profile.clone(),
-                                false,
-                                cx,
-                            );
-                            return;
-                        }
-                        if let Some(reason) = guard_software_codec_profile_change(
+                        // 点击瞬间按最新快照重算双端能力，拦截置灰透传并防止状态陈旧误发请求。
+                        if let Some(reason) = chroma_444_pill_disabled_reason(
                             view.control_ack_snapshot().hardware_codec_enabled,
-                            None,
-                            Some(ChromaSubsampling::Yuv444),
-                            None,
+                            view.snapshot.local_supports_hevc,
+                            view.snapshot.local_supports_yuv444,
+                            view.snapshot.remote_video_capabilities,
+                            view.pending_quality_codec_change.is_some(),
                         ) {
                             view.show_banner_with_tone(BannerTone::Info, reason, cx);
                             return;
@@ -304,23 +334,22 @@ pub(crate) fn render_quality_tab(
             AppleSwitchRowSpec {
                 id: "cc-q-hdr10",
                 label: SharedString::from("10-bit HDR"),
-                subtitle: (!hw_enabled).then(|| {
-                    SharedString::from(crate::i18n::t(
-                        "session.control_center.quality_hdr_requires_hw",
-                    ))
-                }),
+                subtitle: hdr_subtitle,
                 checked: eff_hdr,
-                disabled: !hw_enabled || format_pending,
+                disabled: hdr_disabled_reason.is_some(),
                 disabled_badge: None,
             },
             theme,
             cx.listener(|view, checked: &bool, _, cx| {
-                if let Some(reason) = guard_software_codec_profile_change(
-                    view.control_ack_snapshot().hardware_codec_enabled,
-                    None,
-                    None,
-                    Some(*checked),
-                ) {
+                if *checked
+                    && let Some(reason) = hdr10_switch_disabled_reason(
+                        view.control_ack_snapshot().hardware_codec_enabled,
+                        view.snapshot.local_supports_hevc,
+                        view.snapshot.local_supports_hdr10,
+                        view.snapshot.remote_video_capabilities,
+                        view.pending_quality_codec_change.is_some(),
+                    )
+                {
                     view.show_banner_with_tone(BannerTone::Info, reason, cx);
                     return;
                 }
@@ -329,11 +358,14 @@ pub(crate) fn render_quality_tab(
                 view.apply_quality_format_profile_change(next, false, cx);
             }),
             Some(Box::new(cx.listener(|view, _, _, cx| {
-                let msg = if view.pending_quality_codec_change.is_some() {
-                    crate::i18n::t("session.control_center.quality_codec_pending")
-                } else {
-                    crate::i18n::t("session.quality.software_codec_limit_note")
-                };
+                let msg = hdr10_switch_disabled_reason(
+                    view.control_ack_snapshot().hardware_codec_enabled,
+                    view.snapshot.local_supports_hevc,
+                    view.snapshot.local_supports_hdr10,
+                    view.snapshot.remote_video_capabilities,
+                    view.pending_quality_codec_change.is_some(),
+                )
+                .unwrap_or_else(|| crate::i18n::t("session.control_center.quality_codec_pending"));
                 view.show_banner_with_tone(BannerTone::Info, msg, cx);
             }))),
         ))
@@ -481,7 +513,24 @@ fn codec_pill(
         disabled_reason.is_some(),
         theme,
         cx.listener(move |view, _, _, cx| {
-            if let Some(reason) = disabled_reason {
+            // `apple_segment_item` 仅视觉置灰仍触发回调；按点击瞬间最新快照二次核验双端能力。
+            let live_disabled = match codec {
+                VideoCodecKind::Hevc => hevc_pill_disabled_reason_for_endpoints(
+                    view.control_ack_snapshot().hardware_codec_enabled,
+                    view.snapshot.local_supports_hevc,
+                    view.snapshot.remote_video_capabilities,
+                    view.pending_quality_codec_change.is_some(),
+                ),
+                VideoCodecKind::H264 => view
+                    .pending_quality_codec_change
+                    .is_some()
+                    .then(|| crate::i18n::t("session.control_center.quality_codec_pending")),
+                VideoCodecKind::Av1 => view
+                    .pending_quality_codec_change
+                    .is_some()
+                    .then(|| crate::i18n::t("session.control_center.quality_codec_pending")),
+            };
+            if let Some(reason) = live_disabled.or(disabled_reason) {
                 view.show_banner_with_tone(BannerTone::Info, reason, cx);
                 return;
             }

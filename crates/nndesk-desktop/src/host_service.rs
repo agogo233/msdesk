@@ -471,16 +471,34 @@ impl HostRuntimeService {
                 let sid = running.session_id();
                 let is_video_free = running.is_video_free();
                 let reclaim_notify = running.reclaim_token();
-                let (previous, desktop_count) = {
+                // 闭合 `spawn_session_pumps` 首次发包与插入活跃表之间的能力更新窗口。
+                let (previous, desktop_count, catchup_ext) = {
                     let mut guard = self.active_sessions.lock().await;
+                    let host_caps = self.deps.orchestrator.host_capabilities();
+                    let catchup = running.catchup_video_capabilities_ext_if_stale(&host_caps);
                     let prev = guard.insert(sid, running);
                     self.starting_peers
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .remove(&sid);
                     let count = guard.values().filter(|s| !s.is_video_free()).count();
-                    (prev, count)
+                    (prev, count, catchup)
                 };
+                if let Some((peer, webrtc_slot, advertised_bits, sent_bits, msg)) = catchup_ext {
+                    let sent = webrtc_slot.try_send_control_p2p(&msg)
+                        || peer.try_enqueue_control(msg.clone())
+                        || webrtc_slot
+                            .send_control_prefer_p2p(&peer, &msg)
+                            .await
+                            .is_ok();
+                    if sent
+                        && nndesk_protocol::encode_host_video_capability_bits(
+                            &self.deps.orchestrator.host_capabilities(),
+                        ) == sent_bits
+                    {
+                        advertised_bits.store(sent_bits, std::sync::atomic::Ordering::Release);
+                    }
+                }
                 self.sync_sleep_inhibition(desktop_count);
                 if !is_video_free {
                     self.notify_sessions_changed();
@@ -530,6 +548,77 @@ impl HostRuntimeService {
                     )
                     .await;
             }
+        }
+    }
+
+    /// 宿主编码能力矩阵变更后向全部活跃桌面视频会话重新通告 `PeerCapabilitiesExt`。
+    ///
+    /// 优先无阻塞 `try_lock` 采集目标并立即释放会话表锁，再以 P2P 优先非阻塞入队；
+    /// 若锁竞争或发送队列饱和，则借用传入运行时句柄（或当前 Tokio 运行时）异步补发。
+    #[doc(hidden)]
+    pub fn broadcast_peer_capabilities_ext(&self, runtime: Option<&tokio::runtime::Handle>) {
+        let current_handle = tokio::runtime::Handle::try_current().ok();
+        let handle = runtime.or(current_handle.as_ref());
+        if let Ok(guard) = self.active_sessions.try_lock() {
+            let host_caps = self.deps.orchestrator.host_capabilities();
+            let targets: Vec<_> = guard
+                .values()
+                .filter_map(|s| s.video_capabilities_ext_target(&host_caps))
+                .collect();
+            drop(guard);
+            for (peer, webrtc_slot, advertised_bits, sent_bits, msg) in targets {
+                if webrtc_slot.try_send_control_p2p(&msg) || peer.try_enqueue_control(msg.clone()) {
+                    if nndesk_protocol::encode_host_video_capability_bits(
+                        &self.deps.orchestrator.host_capabilities(),
+                    ) == sent_bits
+                    {
+                        advertised_bits.store(sent_bits, std::sync::atomic::Ordering::Release);
+                    }
+                    continue;
+                }
+                if let Some(rt) = handle {
+                    let orch = Arc::clone(&self.deps.orchestrator);
+                    rt.spawn(async move {
+                        if webrtc_slot
+                            .send_control_prefer_p2p(&peer, &msg)
+                            .await
+                            .is_ok()
+                            && nndesk_protocol::encode_host_video_capability_bits(
+                                &orch.host_capabilities(),
+                            ) == sent_bits
+                        {
+                            advertised_bits.store(sent_bits, std::sync::atomic::Ordering::Release);
+                        }
+                    });
+                }
+            }
+            return;
+        }
+        if let Some(rt) = handle {
+            let sessions = Arc::clone(&self.active_sessions);
+            let orchestrator = Arc::clone(&self.deps.orchestrator);
+            rt.spawn(async move {
+                let targets: Vec<_> = {
+                    let guard = sessions.lock().await;
+                    let host_caps = orchestrator.host_capabilities();
+                    guard
+                        .values()
+                        .filter_map(|s| s.video_capabilities_ext_target(&host_caps))
+                        .collect()
+                };
+                for (peer, webrtc_slot, advertised_bits, sent_bits, msg) in targets {
+                    if webrtc_slot
+                        .send_control_prefer_p2p(&peer, &msg)
+                        .await
+                        .is_ok()
+                        && nndesk_protocol::encode_host_video_capability_bits(
+                            &orchestrator.host_capabilities(),
+                        ) == sent_bits
+                    {
+                        advertised_bits.store(sent_bits, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            });
         }
     }
 

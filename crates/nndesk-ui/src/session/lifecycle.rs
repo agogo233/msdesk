@@ -423,19 +423,18 @@ impl RemoteSessionView {
             self.device_name = host_name.to_owned();
             ui_changed = true;
         }
-        // 按单条原因去重：编排器会合并历史原因，只要出现新的有效降级原因才弹出提示，
-        // 避免同一降级在后续遥测/重协商更新时重复刷屏。
-        let adjustment_toast = next.negotiated.as_ref().and_then(|neg| {
-            let new_reasons = collect_unseen_adjustment_reasons(
-                &self.last_negotiation_reasons,
-                &neg.adjustment_reasons,
-            );
-            if new_reasons.is_empty() {
-                None
-            } else {
-                Some((neg.adjustment_reasons.clone(), new_reasons))
-            }
-        });
+        // 按单条原因去重仅用于被动提示防刷屏；在途编码切换的解释权交由 `resolve_quality_negotiation_feedback`
+        // 独立抽取适用原因，防止重复回退说明被误吞后误判为红色编码器失败。
+        let unseen_adjustment_reasons = next
+            .negotiated
+            .as_ref()
+            .map(|neg| {
+                collect_unseen_adjustment_reasons(
+                    &self.last_negotiation_reasons,
+                    &neg.adjustment_reasons,
+                )
+            })
+            .unwrap_or_default();
         let prev_active_id = self.snapshot.active_display_id.unwrap_or(0);
         let mut effective_next = next;
         if self.local_view_only_override {
@@ -522,62 +521,35 @@ impl RemoteSessionView {
         if self.sync_waiting_first_frame_timer(cx) {
             ui_changed = true;
         }
-        let codec_toast = if gen_changed || next_phase.is_terminal() {
+        let quality_feedback = if gen_changed || next_phase.is_terminal() {
             if self.pending_quality_codec_change.take().is_some() {
                 ui_changed = true;
             }
-            None
-        } else if let Some(pending) = &self.pending_quality_codec_change {
-            use crate::session::control_center_quality::{
-                QualityCodecSettlement, settle_pending_quality_codec_change,
-            };
-            let settlement = settle_pending_quality_codec_change(
-                pending,
+            crate::session::control_center_quality::resolve_quality_negotiation_feedback(
+                None,
+                &unseen_adjustment_reasons,
                 self.snapshot.negotiation_revision,
                 self.snapshot.negotiated.as_ref(),
-                adjustment_toast.is_some(),
-            );
-            match settlement {
-                QualityCodecSettlement::StillPending => None,
-                QualityCodecSettlement::Applied { h264_downgraded } => {
-                    self.pending_quality_codec_change = None;
-                    ui_changed = true;
-                    let msg = if h264_downgraded {
-                        crate::i18n::t("session.control_center.quality_codec_h264_downgraded")
-                    } else {
-                        crate::i18n::t("session.control_center.quality_codec_applied")
-                    };
-                    Some((BannerTone::Success, msg))
-                }
-                QualityCodecSettlement::AdjustedByHostReason => {
-                    self.pending_quality_codec_change = None;
-                    ui_changed = true;
-                    None
-                }
-                QualityCodecSettlement::Failed => {
-                    self.pending_quality_codec_change = None;
-                    ui_changed = true;
-                    Some((
-                        BannerTone::Error,
-                        crate::i18n::t("session.control_center.quality_codec_failed"),
-                    ))
-                }
-                QualityCodecSettlement::Clamped => {
-                    self.pending_quality_codec_change = None;
-                    ui_changed = true;
-                    Some((
-                        BannerTone::Info,
-                        crate::i18n::t("session.control_center.quality_codec_clamped"),
-                    ))
-                }
-            }
+                self.snapshot.remote_video_capabilities,
+            )
         } else {
-            None
+            let feedback =
+                crate::session::control_center_quality::resolve_quality_negotiation_feedback(
+                    self.pending_quality_codec_change.as_ref(),
+                    &unseen_adjustment_reasons,
+                    self.snapshot.negotiation_revision,
+                    self.snapshot.negotiated.as_ref(),
+                    self.snapshot.remote_video_capabilities,
+                );
+            if feedback.clear_pending && self.pending_quality_codec_change.take().is_some() {
+                ui_changed = true;
+            }
+            feedback
         };
-        if let Some((all_reasons, reasons)) = adjustment_toast {
+        if let Some(all_reasons) = quality_feedback.next_seen_reasons {
             self.last_negotiation_reasons = all_reasons;
-            self.show_banner_with_tone(BannerTone::Info, reasons.join("；"), cx);
-        } else if let Some((tone, msg)) = codec_toast {
+        }
+        if let Some((tone, msg)) = quality_feedback.banner {
             self.show_banner_with_tone(tone, msg, cx);
         } else if ui_changed {
             cx.notify();

@@ -83,6 +83,8 @@ fn make_streaming_snapshot() -> ViewerSessionSnapshot {
         negotiated: None,
         negotiation_revision: 0,
         local_supports_hevc: true,
+        local_supports_yuv444: false,
+        local_supports_hdr10: false,
         displays: Vec::new(),
         active_display_id: Some(0),
         subscribed_displays: Vec::new(),
@@ -90,6 +92,7 @@ fn make_streaming_snapshot() -> ViewerSessionSnapshot {
         remote_os: Some(DeviceOs::MacOs),
         remote_host_name: None,
         remote_capabilities: None,
+        remote_video_capabilities: None,
         telemetry: TelemetrySnapshot::default(),
         last_error: None,
     }

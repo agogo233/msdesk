@@ -15,7 +15,7 @@ use nndesk_domain::{
 };
 use nndesk_protocol::{
     AuthMethod, CodecCapabilities, ControlMessage, DisplayDescriptor, HostPlatformCapabilities,
-    PeerCapabilitiesExtInfo, ReliableInputEvent, StreamNegotiation,
+    HostVideoCapabilities, PeerCapabilitiesExtInfo, ReliableInputEvent, StreamNegotiation,
 };
 
 use crate::{
@@ -56,6 +56,10 @@ pub struct ViewerSessionSnapshot {
     pub negotiation_revision: u64,
     /// 本机控制端当前会话能力声明是否包含 HEVC 解码支持（仅本地状态，不改变协议线格式）。
     pub local_supports_hevc: bool,
+    /// 本机控制端当前会话能力声明是否包含锐利 4:4:4 解码支持。
+    pub local_supports_yuv444: bool,
+    /// 本机控制端当前会话能力声明是否包含 10-bit HDR 解码支持。
+    pub local_supports_hdr10: bool,
     pub displays: Vec<DisplayDescriptor>,
     pub active_display_id: Option<u16>,
     pub subscribed_displays: Vec<u16>,
@@ -63,6 +67,8 @@ pub struct ViewerSessionSnapshot {
     pub remote_os: Option<DeviceOs>,
     pub remote_host_name: Option<String>,
     pub remote_capabilities: Option<HostPlatformCapabilities>,
+    /// 被控端经 `PeerCapabilitiesExt` 动态通告的视频编码能力（旧版未携带哨兵位时为 `None`）。
+    pub remote_video_capabilities: Option<HostVideoCapabilities>,
     pub telemetry: TelemetrySnapshot,
     pub last_error: Option<String>,
 }
@@ -73,6 +79,8 @@ pub(crate) struct ViewerRuntimeState {
     pub negotiated: Option<StreamNegotiation>,
     pub negotiation_revision: u64,
     pub local_supports_hevc: bool,
+    pub local_supports_yuv444: bool,
+    pub local_supports_hdr10: bool,
     pub displays: Vec<DisplayDescriptor>,
     pub active_display_id: Option<u16>,
     pub subscribed_displays: BTreeSet<u16>,
@@ -109,6 +117,8 @@ impl ViewerSessionOrchestrator {
                 negotiated: None,
                 negotiation_revision: 0,
                 local_supports_hevc: true,
+                local_supports_yuv444: false,
+                local_supports_hdr10: false,
                 displays: Vec::new(),
                 active_display_id: None,
                 subscribed_displays: BTreeSet::new(),
@@ -158,6 +168,8 @@ impl ViewerSessionOrchestrator {
                 .capabilities
                 .supported_codecs
                 .contains(&VideoCodecKind::Hevc);
+            guard.local_supports_yuv444 = request.capabilities.supports_yuv444;
+            guard.local_supports_hdr10 = request.capabilities.supports_hdr10;
             guard
                 .session
                 .transition_to(SessionPhase::ConnectingTransport, now)?;
@@ -186,6 +198,8 @@ impl ViewerSessionOrchestrator {
                 .capabilities
                 .supported_codecs
                 .contains(&VideoCodecKind::Hevc);
+            guard.local_supports_yuv444 = request.capabilities.supports_yuv444;
+            guard.local_supports_hdr10 = request.capabilities.supports_hdr10;
             guard.negotiated = None;
             guard.subscribed_displays.clear();
             guard.remote_os = None;
@@ -502,6 +516,8 @@ impl ViewerSessionOrchestrator {
             negotiated: guard.negotiated.clone(),
             negotiation_revision: guard.negotiation_revision,
             local_supports_hevc: guard.local_supports_hevc,
+            local_supports_yuv444: guard.local_supports_yuv444,
+            local_supports_hdr10: guard.local_supports_hdr10,
             displays: guard.displays.clone(),
             active_display_id: guard.active_display_id,
             subscribed_displays: guard.subscribed_displays.iter().copied().collect(),
@@ -509,6 +525,10 @@ impl ViewerSessionOrchestrator {
             remote_os: guard.remote_os,
             remote_host_name: guard.remote_host_name.clone(),
             remote_capabilities: guard.remote_capabilities.clone(),
+            remote_video_capabilities: guard
+                .remote_capabilities_ext
+                .as_ref()
+                .and_then(PeerCapabilitiesExtInfo::host_video_capabilities),
             telemetry: guard.session.telemetry().clone(),
             last_error: guard.session.last_error().map(str::to_owned),
         }

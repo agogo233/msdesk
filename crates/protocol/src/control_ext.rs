@@ -41,6 +41,16 @@ pub const FEAT_CURSOR_PRESENTATION: u64 = 1 << 14;
 /// 参考 `FEAT_CURSOR_PRESENTATION` 先例，暂不并入 `KNOWN_FEATURE_BITS`，由已适配的组合根显式宣告，
 /// 避免尚未适配的跨仓端（`nndesk-web` / `nndesk-mobile`）收到 `AcceptWithPath` 中止上传。
 pub const FEAT_TRANSFER_RESOLVED_PATH: u64 = 1 << 15;
+/// 动态特性位：被控端在 `PeerCapabilitiesExt.feature_bits` 中通告真实视频编码能力（17..=19）。
+/// 参考 `FEAT_CURSOR_PRESENTATION` / `FEAT_TRANSFER_RESOLVED_PATH` 先例，不并入 `KNOWN_FEATURE_BITS`，
+/// 由宿主组合根按实时 `CodecCapabilities` 动态置位，避免旧版或静态声明误报编码能力。
+pub const FEAT_HOST_VIDEO_CAPS: u64 = 1 << 16;
+/// 动态特性位：被控端支持 HEVC 编码（仅在同时置位 `FEAT_HOST_VIDEO_CAPS` 时有效）。
+pub const FEAT_HOST_HEVC_ENCODE: u64 = 1 << 17;
+/// 动态特性位：被控端支持锐利 4:4:4 编码（依赖 HEVC，仅在同时置位哨兵与 HEVC 位时有效）。
+pub const FEAT_HOST_YUV444_ENCODE: u64 = 1 << 18;
+/// 动态特性位：被控端支持 10-bit HDR 编码（依赖 HEVC，仅在同时置位哨兵与 HEVC 位时有效）。
+pub const FEAT_HOST_HDR10_ENCODE: u64 = 1 << 19;
 /// 当前版本已定义的全部特性位（未来新增位只许追加更高位）。
 pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_REMOTE_FILE_OFFER
@@ -485,6 +495,36 @@ pub enum WebRtcSignalKind {
     FallbackRelay,
 }
 
+/// 被控端通过 `PeerCapabilitiesExt.feature_bits` 动态通告的视频编码能力摘要（不改变线缆结构体布局）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostVideoCapabilities {
+    pub supports_hevc: bool,
+    pub supports_yuv444: bool,
+    pub supports_hdr10: bool,
+}
+
+/// 将被控端实时 `CodecCapabilities` 编码为 `PeerCapabilitiesExt.feature_bits` 的动态视频能力位。
+///
+/// 设计原因与约束：
+/// - 恒置 `FEAT_HOST_VIDEO_CAPS` 哨兵位，使主控端严格区分“旧版未通告（`None`）”与“新版明确仅支持 H.264”；
+/// - 4:4:4 与 HDR10 依赖 HEVC 编码器，缺少 `VideoCodecKind::Hevc` 时绝不置位二者，杜绝矛盾能力位组合。
+pub fn encode_host_video_capability_bits(caps: &crate::control_types::CodecCapabilities) -> u64 {
+    let mut bits = FEAT_HOST_VIDEO_CAPS;
+    let has_hevc = caps
+        .supported_codecs
+        .contains(&nndesk_domain::VideoCodecKind::Hevc);
+    if has_hevc {
+        bits |= FEAT_HOST_HEVC_ENCODE;
+        if caps.supports_yuv444 {
+            bits |= FEAT_HOST_YUV444_ENCODE;
+        }
+        if caps.supports_hdr10 {
+            bits |= FEAT_HOST_HDR10_ENCODE;
+        }
+    }
+    bits
+}
+
 /// 扩展能力握手内容（`ControlMessage::PeerCapabilitiesExt` 的值对象形态，便于在会话状态中存储）。
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct PeerCapabilitiesExtInfo {
@@ -497,6 +537,20 @@ impl PeerCapabilitiesExtInfo {
     /// 判断对端是否声明支持指定特性位（`0` 表示基础能力，恒为 `true`）。
     pub fn supports(&self, feature_bit: u64) -> bool {
         feature_bit == 0 || self.feature_bits & feature_bit == feature_bit
+    }
+
+    /// 解析对端动态通告的视频编码能力；缺少 `FEAT_HOST_VIDEO_CAPS` 哨兵位时一律返回 `None`，
+    /// 即使低阶能力位被意外置位也不得误判。同时强制要求 HEVC 为 4:4:4 与 HDR10 的前置条件。
+    pub fn host_video_capabilities(&self) -> Option<HostVideoCapabilities> {
+        if (self.feature_bits & FEAT_HOST_VIDEO_CAPS) == 0 {
+            return None;
+        }
+        let supports_hevc = self.supports(FEAT_HOST_HEVC_ENCODE);
+        Some(HostVideoCapabilities {
+            supports_hevc,
+            supports_yuv444: supports_hevc && self.supports(FEAT_HOST_YUV444_ENCODE),
+            supports_hdr10: supports_hevc && self.supports(FEAT_HOST_HDR10_ENCODE),
+        })
     }
 
     /// 从控制消息中提取扩展能力；非 `PeerCapabilitiesExt` 变体返回 `None`。
