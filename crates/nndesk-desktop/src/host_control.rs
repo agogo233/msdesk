@@ -97,7 +97,10 @@ pub(crate) struct ControlRxArgs {
     pub active_hw_encode: Arc<AtomicBool>,
     /// 当前主屏运行器启动/重建时实际获得的门控硬编准入值（用于区分“启动期无硬编”与“已尝试硬编”）。
     pub active_runner_hw_allowed: Arc<AtomicBool>,
+    pub active_capture_backend: Arc<Mutex<&'static str>>,
     pub capture_backend: &'static str,
+    pub video_caps_notify: Option<Arc<Notify>>,
+    pub video_caps_force_publish: Option<Arc<AtomicBool>>,
     pub audio_enabled: Arc<AtomicBool>,
     pub selected_output_device: Arc<Mutex<Option<String>>>,
     pub selected_input_device: Arc<Mutex<Option<String>>>,
@@ -152,7 +155,10 @@ pub(crate) struct ControlRxContext {
     pub active_hw_encode: Arc<AtomicBool>,
     /// 当前主屏运行器启动/重建时实际获得的门控硬编准入值，仅在替代运行器成功挂载后更新。
     pub(crate) active_runner_hw_allowed: Arc<AtomicBool>,
+    pub(crate) active_capture_backend: Arc<Mutex<&'static str>>,
     pub capture_backend: &'static str,
+    pub(crate) video_caps_notify: Option<Arc<Notify>>,
+    pub(crate) video_caps_force_publish: Option<Arc<AtomicBool>>,
     pub prefer_hardware_codec: Arc<AtomicBool>,
     pub saved_hw_format: Mutex<Option<(VideoCodecKind, ChromaSubsampling, ColorDepth)>>,
     pub audio_enabled: Arc<AtomicBool>,
@@ -223,7 +229,10 @@ impl From<ControlRxArgs> for ControlRxContext {
             active_codec: args.active_codec,
             active_hw_encode: args.active_hw_encode,
             active_runner_hw_allowed: args.active_runner_hw_allowed,
+            active_capture_backend: args.active_capture_backend,
             capture_backend: args.capture_backend,
+            video_caps_notify: args.video_caps_notify,
+            video_caps_force_publish: args.video_caps_force_publish,
             prefer_hardware_codec: Arc::new(AtomicBool::new(prefer_hw)),
             saved_hw_format: Mutex::new(None),
             audio_enabled: args.audio_enabled,
@@ -256,6 +265,25 @@ impl From<ControlRxArgs> for ControlRxContext {
             window_cmd_tx: args.window_cmd_tx,
             service_adopt_patch_builder: args.service_adopt_patch_builder,
         }
+    }
+}
+
+impl ControlRxContext {
+    /// 请求当前桌面视频会话的串行能力发布任务重通告 `PeerCapabilitiesExt`。
+    ///
+    /// 返回 `true` 表示已投递至串行发布器；返回 `false` 表示当前会话无发布器（免视频或独立应用）。
+    pub(crate) fn request_video_capabilities_publish(&self, force: bool) -> bool {
+        let (Some(notify), Some(force_publish)) = (
+            self.video_caps_notify.as_ref(),
+            self.video_caps_force_publish.as_ref(),
+        ) else {
+            return false;
+        };
+        if force {
+            force_publish.store(true, Ordering::Release);
+        }
+        notify.notify_one();
+        true
     }
 }
 

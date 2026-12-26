@@ -324,20 +324,26 @@ pub(super) fn dispatch_authorized_control_side_effects(
                 ctx.granted_mode == AccessMode::FullControl,
             );
         }
-        ControlMessage::PeerCapabilitiesExt { .. }
-            if ctx.video_free && !ctx.ext_replied.swap(true, Ordering::AcqRel) =>
-        {
-            let peer = Arc::clone(&ctx.peer);
-            let slot = ctx.webrtc_slot.clone();
-            let host_caps = ctx.orchestrator.host_capabilities();
-            let reply = crate::host_net_diag::build_host_peer_capabilities_ext(
-                ctx.active_hw_encode.load(Ordering::Relaxed),
-                ctx.capture_backend,
-                &host_caps,
-            );
-            tokio::spawn(async move {
-                let _ = slot.send_control_prefer_p2p(&peer, &reply).await;
-            });
+        ControlMessage::PeerCapabilitiesExt { .. } => {
+            if ctx.request_video_capabilities_publish(true) {
+                ctx.ext_replied.store(true, Ordering::Release);
+            } else if ctx.video_free && !ctx.ext_replied.swap(true, Ordering::AcqRel) {
+                let peer = Arc::clone(&ctx.peer);
+                let slot = ctx.webrtc_slot.clone();
+                let host_caps = ctx.orchestrator.host_capabilities();
+                let capture_backend = *ctx
+                    .active_capture_backend
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let reply = crate::host_net_diag::build_host_peer_capabilities_ext(
+                    ctx.active_hw_encode.load(Ordering::Relaxed),
+                    capture_backend,
+                    &host_caps,
+                );
+                tokio::spawn(async move {
+                    let _ = slot.send_control_prefer_p2p(&peer, &reply).await;
+                });
+            }
         }
         ControlMessage::MobileViewportFitRequest { .. }
             if ctx.granted_mode == AccessMode::FullControl =>

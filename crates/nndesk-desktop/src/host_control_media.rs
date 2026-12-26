@@ -43,7 +43,6 @@ use super::{
     send_system_control_ack,
 };
 use crate::{
-    host_net_diag::build_host_peer_capabilities_ext,
     host_pumps::subordinate::{SubscribeDisplayRequest, SyncSubordinatesRequest},
     host_service::{
         NO_HARDWARE_ENCODER_ACK_REASON, apply_effective_hardware_encoder_deps,
@@ -951,6 +950,9 @@ async fn rebuild_desktop_media_runner_with_request(
         .store(effective.hw_accelerated, Ordering::Release);
     ctx.active_runner_hw_allowed
         .store(started.effective_hw_allowed, Ordering::Release);
+    *ctx.active_capture_backend
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = started.capture_backend;
     started.runner.request_idr();
     let old_runner = ctx
         .runner_for_ctrl
@@ -975,18 +977,7 @@ async fn rebuild_desktop_media_runner_with_request(
         })
         .await;
     }
-    let host_caps = ctx.orchestrator.host_capabilities();
-    let _ = ctx
-        .webrtc_slot
-        .send_control_prefer_p2p(
-            &ctx.peer_ctrl,
-            &build_host_peer_capabilities_ext(
-                effective.hw_accelerated,
-                started.capture_backend,
-                &host_caps,
-            ),
-        )
-        .await;
+    ctx.request_video_capabilities_publish(true);
     drop(
         ctx.subordinate_runners
             .spawn_primary_cursor_pump(&ctx.cancel_ctrl),

@@ -203,20 +203,23 @@ fn supported_protocol_does_not_authorize_locked_desktop() {
 }
 
 /// 回归测试（B4）：单会话能力发布任务必须严格串行且合并中间更新；
-/// 当旧更新 A（HEVC 开启）在途阻塞期间新更新 B（仅 H.264）到达时，不得并发发送，
-/// 且释放 A 后线上最终抵达的能力必须始终收敛为 B，发送失败时也不得提前提交 `advertised_bits`。
+/// 当旧更新 A（HEVC 开启、热重建为 `hw_encode=true`/`DXGI`）在途阻塞期间并发发生降级
+/// （仅 H.264、`hw_encode=false`/`GDI`）时，不得并发发送，且最终抵达能力必须严格收敛为最新降级态；
+/// 同时验证 `force_publish` 在状态未变时仍会发送，且发送失败时会恢复 `force_publish` 并保留旧已发布状态。
 #[tokio::test]
 async fn video_capabilities_publisher_serializes_coalesces_and_retries_on_failure() {
     use std::{
         sync::{
             Arc, Mutex,
-            atomic::{AtomicU64, AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Duration,
     };
 
     use nndesk_domain::VideoCodecKind;
-    use nndesk_host::session_pumps::run_video_capabilities_publisher;
+    use nndesk_host::session_pumps::{
+        PublishedPeerCapabilitiesState, run_video_capabilities_publisher,
+    };
     use nndesk_protocol::encode_host_video_capability_bits;
     use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
@@ -234,22 +237,27 @@ async fn video_capabilities_publisher_serializes_coalesces_and_retries_on_failur
         ..CodecCapabilities::default()
     };
 
-    let live_caps = Arc::new(Mutex::new(h264_caps.clone()));
-    let advertised = Arc::new(AtomicU64::new(encode_host_video_capability_bits(
-        &h264_caps,
-    )));
+    let live_state = Arc::new(Mutex::new((h264_caps.clone(), false, "DXGI")));
+    let published = Arc::new(Mutex::new(Some(PublishedPeerCapabilitiesState {
+        video_caps_bits: encode_host_video_capability_bits(&h264_caps),
+        hw_encode: false,
+        capture_backend: "DXGI",
+    })));
     let notify = Arc::new(Notify::new());
+    let force_publish = Arc::new(AtomicBool::new(false));
     let cancel = CancellationToken::new();
 
     let in_flight = Arc::new(AtomicUsize::new(0));
     let max_in_flight = Arc::new(AtomicUsize::new(0));
-    let delivered = Arc::new(Mutex::new(Vec::<HostVideoCapabilities>::new()));
+    let delivered = Arc::new(Mutex::new(
+        Vec::<(HostVideoCapabilities, bool, String)>::new(),
+    ));
     let first_started = Arc::new(Notify::new());
     let release_first = Arc::new(Notify::new());
     let send_count = Arc::new(AtomicUsize::new(0));
-    let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_next = Arc::new(AtomicBool::new(false));
 
-    let live_reader = Arc::clone(&live_caps);
+    let live_reader = Arc::clone(&live_state);
     let in_flight_s = Arc::clone(&in_flight);
     let max_in_flight_s = Arc::clone(&max_in_flight);
     let delivered_s = Arc::clone(&delivered);
@@ -260,10 +268,11 @@ async fn video_capabilities_publisher_serializes_coalesces_and_retries_on_failur
 
     let publisher = tokio::spawn(run_video_capabilities_publisher(
         Arc::clone(&notify),
-        Arc::clone(&advertised),
+        Arc::clone(&force_publish),
+        Arc::clone(&published),
         cancel.clone(),
-        move || live_reader.lock().expect("live caps").clone(),
-        move |caps| {
+        move || live_reader.lock().expect("live state").clone(),
+        move |caps, hw_encode, capture_backend| {
             let in_flight = Arc::clone(&in_flight_s);
             let max_in_flight = Arc::clone(&max_in_flight_s);
             let delivered = Arc::clone(&delivered_s);
@@ -281,13 +290,14 @@ async fn video_capabilities_publisher_serializes_coalesces_and_retries_on_failur
                 }
                 let ok = !fail_next.swap(false, Ordering::SeqCst);
                 if ok {
-                    let msg = build_host_peer_capabilities_ext(false, "DXGI", &caps);
+                    let msg = build_host_peer_capabilities_ext(hw_encode, capture_backend, &caps);
                     let info =
                         PeerCapabilitiesExtInfo::from_message(&msg).expect("PeerCapabilitiesExt");
-                    delivered
-                        .lock()
-                        .expect("delivered")
-                        .push(info.host_video_capabilities().expect("video caps"));
+                    delivered.lock().expect("delivered").push((
+                        info.host_video_capabilities().expect("video caps"),
+                        info.hw_encode,
+                        info.capture_backend,
+                    ));
                 }
                 in_flight.fetch_sub(1, Ordering::SeqCst);
                 ok
@@ -295,21 +305,22 @@ async fn video_capabilities_publisher_serializes_coalesces_and_retries_on_failur
         },
     ));
 
-    // 触发 A（HEVC 开启）并等待其进入在途阻塞。
-    *live_caps.lock().expect("live caps") = hevc_caps.clone();
+    // 触发热重建 A（HEVC 开启、hw_encode=true、DXGI）并等待其进入在途阻塞。
+    *live_state.lock().expect("live state") = (hevc_caps.clone(), true, "DXGI");
+    force_publish.store(true, Ordering::Release);
     notify.notify_one();
     tokio::time::timeout(Duration::from_secs(2), first_started.notified())
         .await
         .expect("A send started");
 
-    // 在 A 尚未返回期间切换为 B（仅 H.264）并再次通知；发布任务不得并发发送 B。
-    *live_caps.lock().expect("live caps") = h264_caps.clone();
+    // 在 A 尚未返回期间发生重叠降级（仅 H.264、hw_encode=false、GDI）并再次通知；不得并发发送。
+    *live_state.lock().expect("live state") = (h264_caps.clone(), false, "GDI");
     notify.notify_one();
     tokio::task::yield_now().await;
     assert_eq!(in_flight.load(Ordering::SeqCst), 1);
     assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
 
-    // 释放 A 后，发布任务必须顺序补发 B 并使最终状态严格收敛为 B。
+    // 释放 A 后，发布任务必须顺序补发最新降级态并使最终状态严格收敛为 (H.264, false, GDI)。
     release_first.notify_one();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
@@ -323,54 +334,81 @@ async fn video_capabilities_publisher_serializes_coalesces_and_retries_on_failur
     assert_eq!(
         *delivered.lock().expect("delivered"),
         vec![
-            HostVideoCapabilities {
-                supports_hevc: true,
-                supports_yuv444: true,
-                supports_hdr10: true,
-            },
-            HostVideoCapabilities {
-                supports_hevc: false,
-                supports_yuv444: false,
-                supports_hdr10: false,
-            },
+            (
+                HostVideoCapabilities {
+                    supports_hevc: true,
+                    supports_yuv444: true,
+                    supports_hdr10: true,
+                },
+                true,
+                "DXGI".to_owned(),
+            ),
+            (
+                HostVideoCapabilities {
+                    supports_hevc: false,
+                    supports_yuv444: false,
+                    supports_hdr10: false,
+                },
+                false,
+                "GDI".to_owned(),
+            ),
         ]
     );
-    assert_eq!(
-        advertised.load(Ordering::Acquire),
-        encode_host_video_capability_bits(&h264_caps)
-    );
+    let expected_h264 = PublishedPeerCapabilitiesState {
+        video_caps_bits: encode_host_video_capability_bits(&h264_caps),
+        hw_encode: false,
+        capture_backend: "GDI",
+    };
+    assert_eq!(*published.lock().expect("published"), Some(expected_h264));
 
-    // 验证发送失败时不提交 advertised_bits，后续唤醒会重试成功。
+    // 状态未变时 force_publish=true 仍必须发送；且若发送失败，必须恢复 force_publish=true 并保留旧已发布状态。
     fail_next.store(true, Ordering::SeqCst);
-    *live_caps.lock().expect("live caps") = hevc_caps.clone();
+    force_publish.store(true, Ordering::Release);
     notify.notify_one();
     let fail_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while send_count.load(Ordering::SeqCst) < 3 {
         assert!(
             tokio::time::Instant::now() < fail_deadline,
-            "wait for failed attempt"
+            "wait for forced failed attempt"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(
-        advertised.load(Ordering::Acquire),
-        encode_host_video_capability_bits(&h264_caps)
+    assert!(
+        force_publish.load(Ordering::Acquire),
+        "强制发送失败后必须恢复 force_publish = true"
     );
+    assert_eq!(*published.lock().expect("published"), Some(expected_h264));
     assert_eq!(delivered.lock().expect("delivered").len(), 2);
 
+    // 不变更状态、不重新置位 force_publish，仅再次唤醒即可重试并完成之前未成功的强制发送。
     notify.notify_one();
     let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while delivered.lock().expect("delivered").len() < 3 {
         assert!(
             tokio::time::Instant::now() < retry_deadline,
-            "wait for retry send"
+            "wait for forced retry send"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert!(!force_publish.load(Ordering::Acquire));
     assert_eq!(
-        advertised.load(Ordering::Acquire),
-        encode_host_video_capability_bits(&hevc_caps)
+        delivered.lock().expect("delivered").last().cloned(),
+        Some((
+            HostVideoCapabilities {
+                supports_hevc: false,
+                supports_yuv444: false,
+                supports_hdr10: false,
+            },
+            false,
+            "GDI".to_owned(),
+        ))
     );
+
+    // 普通通知在状态未变化且 force_publish=false 时应被去重跳过。
+    let sends_before_noop = send_count.load(Ordering::SeqCst);
+    notify.notify_one();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(send_count.load(Ordering::SeqCst), sends_before_noop);
 
     cancel.cancel();
     tokio::time::timeout(Duration::from_secs(2), publisher)

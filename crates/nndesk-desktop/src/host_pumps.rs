@@ -17,7 +17,9 @@ mod running;
 pub(crate) mod subordinate;
 
 pub(crate) use fatal::spawn_host_media_fatal_watcher;
-pub use running::{RunningHostSession, run_video_capabilities_publisher};
+pub use running::{
+    PublishedPeerCapabilitiesState, RunningHostSession, run_video_capabilities_publisher,
+};
 
 use std::{
     path::PathBuf,
@@ -305,7 +307,7 @@ pub async fn spawn_session_pumps(
             .orchestrator
             .peer_capabilities_ext(record.session_id)
             .is_some();
-    let mut initial_video_caps_bits = 0_u64;
+    let mut initial_published_state = None;
     if push_initial_ext && !session_cancel.is_cancelled() {
         let host_caps = deps.orchestrator.host_capabilities();
         let sent_bits = nndesk_protocol::encode_host_video_capability_bits(&host_caps);
@@ -321,9 +323,15 @@ pub async fn spawn_session_pumps(
                 &deps.orchestrator.host_capabilities(),
             ) == sent_bits
         {
-            initial_video_caps_bits = sent_bits;
+            initial_published_state = Some(PublishedPeerCapabilitiesState {
+                video_caps_bits: sent_bits,
+                hw_encode: initial_hw_encode,
+                capture_backend,
+            });
         }
     }
+    let active_capture_backend = Arc::new(Mutex::new(capture_backend));
+    let published_video_caps_state = Arc::new(Mutex::new(initial_published_state));
 
     let (webrtc_slot, webrtc_ctrl_rx, webrtc_dgram_rx) = WebRtcSessionSlot::new();
     subordinate_runners.attach_webrtc_bridge_slot(webrtc_slot.bridge_arc());
@@ -437,6 +445,9 @@ pub async fn spawn_session_pumps(
             }),
         })
     });
+    let video_caps_notify = (!video_free && app.is_none()).then(|| Arc::new(Notify::new()));
+    let video_caps_force_publish =
+        (!video_free && app.is_none()).then(|| Arc::new(AtomicBool::new(false)));
     tasks.push(spawn_control_rx_task(ControlRxArgs {
         app: app.clone(),
         deps: raw_deps.clone(),
@@ -463,7 +474,10 @@ pub async fn spawn_session_pumps(
         active_codec,
         active_hw_encode: Arc::clone(&active_hw_encode),
         active_runner_hw_allowed: Arc::clone(&active_runner_hw_allowed),
+        active_capture_backend: Arc::clone(&active_capture_backend),
         capture_backend,
+        video_caps_notify: video_caps_notify.clone(),
+        video_caps_force_publish: video_caps_force_publish.clone(),
         audio_enabled: Arc::clone(&audio_enabled),
         selected_output_device: Arc::clone(&selected_output_device),
         selected_input_device,
@@ -585,30 +599,35 @@ pub async fn spawn_session_pumps(
         }
     }
 
-    let advertised_video_caps_bits =
-        Arc::new(std::sync::atomic::AtomicU64::new(initial_video_caps_bits));
     // 每个桌面视频会话仅派生一个串行能力发布任务并纳入 `tasks` 统一取消与回收，
-    // 消除异步广播乱序覆盖且确保首次发送完成后才允许触发后续重通告。
-    let video_caps_notify = if !video_free && app.is_none() {
-        let notify = Arc::new(Notify::new());
+    // 消除异步广播、热重建与对端能力回复之间的乱序覆盖，并确保首次发送完成后才允许后续重通告。
+    if let (Some(notify), Some(force_publish)) = (
+        video_caps_notify.as_ref(),
+        video_caps_force_publish.as_ref(),
+    ) {
         let orch_pub = Arc::clone(&deps.orchestrator);
         let peer_pub = Arc::clone(&peer);
         let webrtc_slot_pub = webrtc_slot.clone();
         let hw_encode_pub = Arc::clone(&active_hw_encode);
-        let advertised_pub = Arc::clone(&advertised_video_caps_bits);
-        let notify_pub = Arc::clone(&notify);
+        let backend_pub = Arc::clone(&active_capture_backend);
+        let published_pub = Arc::clone(&published_video_caps_state);
+        let notify_pub = Arc::clone(notify);
+        let force_pub = Arc::clone(force_publish);
         let cancel_pub = session_cancel.clone();
         tasks.push(tokio::spawn(run_video_capabilities_publisher(
             notify_pub,
-            advertised_pub,
+            force_pub,
+            published_pub,
             cancel_pub,
-            move || orch_pub.host_capabilities(),
-            move |host_caps| {
-                let msg = build_host_peer_capabilities_ext(
-                    hw_encode_pub.load(Ordering::Relaxed),
-                    capture_backend,
-                    &host_caps,
-                );
+            move || {
+                (
+                    orch_pub.host_capabilities(),
+                    hw_encode_pub.load(Ordering::Acquire),
+                    *backend_pub.lock().unwrap_or_else(|p| p.into_inner()),
+                )
+            },
+            move |host_caps, hw_encode, capture_backend| {
+                let msg = build_host_peer_capabilities_ext(hw_encode, capture_backend, &host_caps);
                 let webrtc_slot = webrtc_slot_pub.clone();
                 let peer = Arc::clone(&peer_pub);
                 async move {
@@ -619,17 +638,14 @@ pub async fn spawn_session_pumps(
                 }
             },
         )));
-        Some(notify)
-    } else {
-        None
-    };
+    }
 
     Ok(RunningHostSession {
         app,
         session_id: record.session_id,
         granted_mode: record.granted_mode,
         video_free: !interactive,
-        advertised_video_caps_bits,
+        published_video_caps_state,
         video_caps_notify,
         peer,
         webrtc_slot,

@@ -35,7 +35,6 @@ use nndesk_protocol::SystemControlKind;
 use tracing::{error, warn};
 
 use crate::{
-    host_net_diag::build_host_peer_capabilities_ext,
     session_control::{ControlContext, enforce_software_codec_clamp, send_system_control_ack},
     session_pumps::{
         SubscribeDisplayRequest, SyncSubordinatesRequest, prepare_host_media_encoder,
@@ -916,6 +915,9 @@ async fn rebuild_media_runner_with_request(
     *ctx.active_enc_cfg.lock().unwrap_or_else(|p| p.into_inner()) = committed_cfg;
     ctx.active_hw_encode
         .store(effective.hw_accelerated, Ordering::Release);
+    *ctx.active_capture_backend
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = started.capture_backend;
     started.runner.request_idr();
     let old_bridge = {
         let mut guard = ctx
@@ -942,18 +944,7 @@ async fn rebuild_media_runner_with_request(
         })
         .await;
     }
-    let host_caps = ctx.orchestrator.host_capabilities();
-    let _ = ctx
-        .webrtc_slot
-        .send_control_prefer_p2p(
-            &ctx.peer,
-            &build_host_peer_capabilities_ext(
-                effective.hw_accelerated,
-                started.capture_backend,
-                &host_caps,
-            ),
-        )
-        .await;
+    ctx.request_video_capabilities_publish(true);
     let active_bridge_cancel = ctx
         .runner_bridge_cancel
         .lock()

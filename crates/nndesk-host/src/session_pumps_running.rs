@@ -10,7 +10,7 @@ use std::{
     future::Future,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -39,22 +39,36 @@ use crate::{
     session_vclip_bridge::HostVirtualClipboardMount,
 };
 
+/// 记录单会话最近一次成功发布的 `PeerCapabilitiesExt` 完整状态指纹。
+///
+/// 设计原因与约束：
+/// - 同时包含动态视频能力位、`hw_encode` 与 `capture_backend`，确保热重建变更任一字段
+///   均能经由同一串行发布任务去重或补发，避免旧快照晚于新状态覆盖远端。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PublishedPeerCapabilitiesState {
+    pub video_caps_bits: u64,
+    pub hw_encode: bool,
+    pub capture_backend: &'static str,
+}
+
 /// 串行且合并地向单个桌面视频会话发布最新的动态视频能力扩展消息。
 ///
 /// 设计原因与约束：
-/// - 同一会话全生命周期内仅允许本任务发送重测能力更新，消除异步发送乱序覆盖（旧 HEVC 晚于新 H.264 抵达）；
-/// - 每次发送前重新读取实时 `host_capabilities`，并在成功后继续检查是否发生并发漂移，自动合并中间状态；
-/// - 发送失败时保留旧 `advertised_bits` 并退出内循环，等待下一次唤醒或补发重试，避免无界自旋；
+/// - 同一会话全生命周期内仅允许本任务发送能力更新与重通告，消除异步发送乱序覆盖（旧 HEVC 晚于新 H.264 抵达）；
+/// - 每次发送前重新读取实时 `(host_capabilities, hw_encode, capture_backend)`，并在成功后继续检查并发漂移以自动合并中间状态；
+/// - `force_publish` 支持在状态指纹未变化时仍强制重发（如热重建完成或对端请求能力回复）；
+/// - 发送失败时保留旧 `published_state`，若本次为强制发布则恢复 `force_publish = true`，避免无界自旋且不丢失补发语义；
 /// - 取消令牌与发送 `Future` 通过 `select!` 协作退出，确保停机有界且不泄漏任务。
-pub async fn run_video_capabilities_publisher<ReadCaps, SendMsg, SendFut>(
+pub async fn run_video_capabilities_publisher<ReadState, SendMsg, SendFut>(
     notify: Arc<Notify>,
-    advertised_bits: Arc<AtomicU64>,
+    force_publish: Arc<AtomicBool>,
+    published_state: Arc<Mutex<Option<PublishedPeerCapabilitiesState>>>,
     cancel: CancellationToken,
-    mut read_host_caps: ReadCaps,
+    mut read_state: ReadState,
     mut send_msg: SendMsg,
 ) where
-    ReadCaps: FnMut() -> nndesk_protocol::CodecCapabilities,
-    SendMsg: FnMut(nndesk_protocol::CodecCapabilities) -> SendFut,
+    ReadState: FnMut() -> (nndesk_protocol::CodecCapabilities, bool, &'static str),
+    SendMsg: FnMut(nndesk_protocol::CodecCapabilities, bool, &'static str) -> SendFut,
     SendFut: Future<Output = bool>,
 {
     loop {
@@ -63,19 +77,32 @@ pub async fn run_video_capabilities_publisher<ReadCaps, SendMsg, SendFut>(
             _ = notify.notified() => {}
         }
         while !cancel.is_cancelled() {
-            let host_caps = read_host_caps();
-            let target_bits = nndesk_protocol::encode_host_video_capability_bits(&host_caps);
-            if advertised_bits.load(Ordering::Acquire) == target_bits {
+            let (host_caps, hw_encode, capture_backend) = read_state();
+            let target = PublishedPeerCapabilitiesState {
+                video_caps_bits: nndesk_protocol::encode_host_video_capability_bits(&host_caps),
+                hw_encode,
+                capture_backend,
+            };
+            let forced = force_publish.swap(false, Ordering::AcqRel);
+            let already_published = published_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .is_some_and(|prev| *prev == target);
+            if !forced && already_published {
                 break;
             }
             let sent = tokio::select! {
                 _ = cancel.cancelled() => return,
-                ok = send_msg(host_caps) => ok,
+                ok = send_msg(host_caps, hw_encode, capture_backend) => ok,
             };
             if !sent {
+                if forced {
+                    force_publish.store(true, Ordering::Release);
+                }
                 break;
             }
-            advertised_bits.store(target_bits, Ordering::Release);
+            *published_state.lock().unwrap_or_else(|p| p.into_inner()) = Some(target);
         }
     }
 }
@@ -89,7 +116,7 @@ pub struct RunningHostSession {
     pub(super) peer: Arc<IrohPeerTransport>,
     pub(super) webrtc_slot: WebRtcSessionSlot,
     pub(super) granted_mode: AccessMode,
-    pub(super) advertised_video_caps_bits: Arc<AtomicU64>,
+    pub(super) published_video_caps_state: Arc<Mutex<Option<PublishedPeerCapabilitiesState>>>,
     pub(super) video_caps_notify: Option<Arc<Notify>>,
     pub(super) cancel: CancellationToken,
     pub(super) reclaim_notify: CancellationToken,
@@ -145,7 +172,13 @@ impl RunningHostSession {
     /// 若插入 `active_sessions` 前宿主动态视频能力位已变更（或初始发送未确认），返回待唤醒的串行发布句柄。
     pub(crate) fn video_caps_notify_if_stale(&self, current_bits: u64) -> Option<Arc<Notify>> {
         let notify = self.video_caps_notify()?;
-        (self.advertised_video_caps_bits.load(Ordering::Acquire) != current_bits).then_some(notify)
+        let stale = self
+            .published_video_caps_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_none_or(|state| state.video_caps_bits != current_bits);
+        stale.then_some(notify)
     }
 
     /// 按绝对截止时间执行正常退出的全量资源与系统状态有界回收。

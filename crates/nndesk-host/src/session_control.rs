@@ -94,7 +94,10 @@ pub(crate) struct ControlRxArgs {
     pub(crate) active_enc_cfg: Arc<Mutex<EncoderConfig>>,
     pub(crate) active_codec: Arc<Mutex<VideoCodecKind>>,
     pub(crate) active_hw_encode: Arc<AtomicBool>,
+    pub(crate) active_capture_backend: Arc<Mutex<&'static str>>,
     pub(crate) capture_backend: &'static str,
+    pub(crate) video_caps_notify: Option<Arc<Notify>>,
+    pub(crate) video_caps_force_publish: Option<Arc<AtomicBool>>,
     pub(crate) peer_capabilities: CodecCapabilities,
     pub(crate) session_id: SessionId,
     pub(crate) granted_mode: AccessMode,
@@ -140,7 +143,10 @@ pub(crate) struct ControlContext {
     pub(crate) active_enc_cfg: Arc<Mutex<EncoderConfig>>,
     pub(crate) active_codec: Arc<Mutex<VideoCodecKind>>,
     pub(crate) active_hw_encode: Arc<AtomicBool>,
+    pub(crate) active_capture_backend: Arc<Mutex<&'static str>>,
     pub(crate) capture_backend: &'static str,
+    pub(crate) video_caps_notify: Option<Arc<Notify>>,
+    pub(crate) video_caps_force_publish: Option<Arc<AtomicBool>>,
     pub(crate) peer_capabilities: CodecCapabilities,
     pub(crate) session_id: SessionId,
     pub(crate) granted_mode: AccessMode,
@@ -203,7 +209,10 @@ impl From<ControlRxArgs> for ControlContext {
             active_enc_cfg: args.active_enc_cfg,
             active_codec: args.active_codec,
             active_hw_encode: args.active_hw_encode,
+            active_capture_backend: args.active_capture_backend,
             capture_backend: args.capture_backend,
+            video_caps_notify: args.video_caps_notify,
+            video_caps_force_publish: args.video_caps_force_publish,
             peer_capabilities: args.peer_capabilities,
             session_id: args.session_id,
             granted_mode: args.granted_mode,
@@ -220,6 +229,25 @@ impl From<ControlRxArgs> for ControlContext {
             voice_op_lock: args.voice_op_lock,
             input_uipi_blocked: args.input_uipi_blocked,
         }
+    }
+}
+
+impl ControlContext {
+    /// 请求当前桌面视频会话的串行能力发布任务重通告 `PeerCapabilitiesExt`。
+    ///
+    /// 返回 `true` 表示已投递至串行发布器；返回 `false` 表示当前会话无发布器（免视频或独立应用）。
+    pub(crate) fn request_video_capabilities_publish(&self, force: bool) -> bool {
+        let (Some(notify), Some(force_publish)) = (
+            self.video_caps_notify.as_ref(),
+            self.video_caps_force_publish.as_ref(),
+        ) else {
+            return false;
+        };
+        if force {
+            force_publish.store(true, Ordering::Release);
+        }
+        notify.notify_one();
+        true
     }
 }
 
