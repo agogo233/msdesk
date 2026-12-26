@@ -4424,13 +4424,8 @@ async fn b2_confirm_switch_converges_to_renumbered_actual_display_id() {
     );
 
     // 模拟观看端请求切屏至 B(1)，底层在 select_display(1) 后重编号出帧为 0。
-    let mut injector = NoopInputInjector;
-    orchestrator
-        .handle_control_message(
-            sid,
-            &ControlMessage::SwitchDisplay { display_id: 1 },
-            &mut injector,
-        )
+    let switch_rev = orchestrator
+        .handle_switch_display_control(sid, 1)
         .expect("orchestrator switches to requested display 1");
     assert_eq!(orchestrator.active_display_id(sid), Some(1));
 
@@ -4447,6 +4442,7 @@ async fn b2_confirm_switch_converges_to_renumbered_actual_display_id() {
             peer: &peers.host,
         },
         1,
+        switch_rev,
     )
     .await;
 
@@ -4573,12 +4569,8 @@ async fn b2_superseded_queued_switch_skips_physical_confirm_under_runner_op_lock
     let mut injector = NoopInputInjector;
 
     // 1. 显式切屏 B(1) 排队等待 runner_op_lock 期间被 C(2) 取代。
-    orchestrator
-        .handle_control_message(
-            sid,
-            &ControlMessage::SwitchDisplay { display_id: 1 },
-            &mut injector,
-        )
+    let rev_b = orchestrator
+        .handle_switch_display_control(sid, 1)
         .expect("switch to B");
     let guard = runner_op_lock.lock().await;
     let lock_explicit = Arc::clone(&runner_op_lock);
@@ -4600,6 +4592,7 @@ async fn b2_superseded_queued_switch_skips_physical_confirm_under_runner_op_lock
                 peer: &peer_explicit,
             },
             1,
+            rev_b,
         )
         .await;
     });
@@ -4777,13 +4770,8 @@ async fn b2_superseded_during_subordinate_teardown_skips_physical_switch() {
     }
 
     // 先切换逻辑目标到 B(1)，让显式切屏任务顺利通过 runner_op_lock 前检并进入 unsubscribe_display(1)。
-    let mut injector = NoopInputInjector;
-    orchestrator
-        .handle_control_message(
-            sid,
-            &ControlMessage::SwitchDisplay { display_id: 1 },
-            &mut injector,
-        )
+    let rev_b = orchestrator
+        .handle_switch_display_control(sid, 1)
         .expect("switch to B(1)");
 
     let runner_op_lock = Arc::new(tokio::sync::Mutex::new(()));
@@ -4806,6 +4794,7 @@ async fn b2_superseded_during_subordinate_teardown_skips_physical_switch() {
                 peer: &peer_task,
             },
             1,
+            rev_b,
         )
         .await;
     });
@@ -4833,6 +4822,7 @@ async fn b2_superseded_during_subordinate_teardown_skips_physical_switch() {
         !switch_task.is_finished(),
         "释放 barrier 前显式切屏任务必须阻塞在 unsubscribe_display(1).await"
     );
+    let mut injector = NoopInputInjector;
     orchestrator
         .handle_control_message(
             sid,
@@ -5009,7 +4999,8 @@ async fn b8_runtime_recovery_renumber_reconciles_abr_without_switching_back_to_r
     let rec_injector: Arc<Mutex<Box<dyn nndesk_application::ports::media::InputInjector>>> =
         Arc::new(Mutex::new(Box::new(NoopInputInjector)));
     let cancel_token = CancellationToken::new();
-    let mut pending_recovery_negotiation: Option<(u64, u64, u16)> = None;
+    let mut pending_recovery_negotiation: Option<crate::session_pumps::PendingRecoveryNegotiation> =
+        None;
     for tick in 0..3 {
         let reconciled = crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
             crate::session_pumps::RuntimeDisplayRecoveryReconcileArgs {
@@ -5138,13 +5129,8 @@ async fn b8_runtime_recovery_renumber_reconciles_abr_without_switching_back_to_r
     }
 
     // 4. 观看端显式切换到继承 ID 0 的显示器 C：必须正常触发物理切屏并全部收敛到 0。
-    let mut injector = NoopInputInjector;
-    orchestrator
-        .handle_control_message(
-            sid,
-            &ControlMessage::SwitchDisplay { display_id: 0 },
-            &mut injector,
-        )
+    let rev_c = orchestrator
+        .handle_switch_display_control(sid, 0)
         .expect("explicit switch to C(0)");
     crate::session_control::run_locked_explicit_display_switch(
         crate::session_control::ExplicitSwitchArgs {
@@ -5158,6 +5144,7 @@ async fn b8_runtime_recovery_renumber_reconciles_abr_without_switching_back_to_r
             peer: &peers.host,
         },
         0,
+        rev_c,
     )
     .await;
     assert_eq!(
@@ -5213,6 +5200,7 @@ async fn b8_runtime_recovery_renumber_reconciles_abr_without_switching_back_to_r
             .expect("primary runner")
             .record_runtime_display_recovery(0, 1, r"\\.\DISPLAY1");
     }
+    let mut injector = NoopInputInjector;
     orchestrator
         .handle_control_message(
             sid,
@@ -6610,7 +6598,7 @@ async fn n8_pending_recovery_negotiation_retries_and_clears_on_runner_replacemen
     let mut pending = Some(0u16);
     let mut retries = 0u8;
 
-    // 1. 传输失败：事件已对账清除，但 pending_recovery_negotiation 保留 (r1_id, 1, 1)。
+    // 1. 传输失败：事件已对账清除，但 pending_recovery_negotiation 保留完整身份与代际绑定。
     let reconciled = crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
         crate::session_pumps::RuntimeDisplayRecoveryReconcileArgs {
             runner_op_lock: &runner_op_lock,
@@ -6632,7 +6620,16 @@ async fn n8_pending_recovery_negotiation_retries_and_clears_on_runner_replacemen
     )
     .await;
     assert!(reconciled);
-    assert_eq!(pending_neg, Some((r1_id, 1, 1)));
+    let (latest_gen, _) = orchestrator.displays_with_generation();
+    let expected_pending = crate::session_pumps::PendingRecoveryNegotiation {
+        runner_instance_id: r1_id,
+        recovery_generation: 1,
+        display_id: 1,
+        device_name: r"\\.\DISPLAY1".to_owned(),
+        validated_topology_gen: latest_gen,
+        explicit_selection_revision: 0,
+    };
+    assert_eq!(pending_neg, Some(expected_pending.clone()));
 
     // 2. 通道恢复：重试成功发出 NegotiateStream(1, 1920x1080) 并清空 pending_neg。
     let _ = crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
@@ -6696,7 +6693,7 @@ async fn n8_pending_recovery_negotiation_retries_and_clears_on_runner_replacemen
     if let Some(r) = old_runner {
         stop_runner(r).await;
     }
-    pending_neg = Some((r1_id, 1, 1));
+    pending_neg = Some(expected_pending);
     let _ = crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
         crate::session_pumps::RuntimeDisplayRecoveryReconcileArgs {
             runner_op_lock: &runner_op_lock,
@@ -7864,13 +7861,8 @@ async fn b8_5_explicit_selection_of_intermediate_prior_id_wins_over_coalesced_re
     .await
     .expect("join entered_rx");
 
-    let mut plain_injector = NoopInputInjector;
-    orchestrator
-        .handle_control_message(
-            sid,
-            &ControlMessage::SwitchDisplay { display_id: 1 },
-            &mut plain_injector,
-        )
+    let rev_sw = orchestrator
+        .handle_switch_display_control(sid, 1)
         .expect("explicit switch to intermediate prior id 1");
     let mid_baseline = orchestrator
         .runtime_recovery_baseline(sid)
@@ -7897,6 +7889,7 @@ async fn b8_5_explicit_selection_of_intermediate_prior_id_wins_over_coalesced_re
                 peer: &peer_sw,
             },
             1,
+            rev_sw,
         )
         .await;
     });
@@ -8017,13 +8010,8 @@ async fn b8_5_explicit_selection_of_intermediate_prior_id_wins_over_coalesced_re
         assert_eq!(r.publish_runtime_display_recovery(1, 2, r"\\.\DISPLAY1"), 2);
     }
 
-    let mut plain_injector = NoopInputInjector;
-    orchestrator
-        .handle_control_message(
-            sid,
-            &ControlMessage::SwitchDisplay { display_id: 1 },
-            &mut plain_injector,
-        )
+    let rev_sw = orchestrator
+        .handle_switch_display_control(sid, 1)
         .expect("queue explicit switch to 1 before recovery");
     assert!(
         orchestrator
@@ -8086,6 +8074,7 @@ async fn b8_5_explicit_selection_of_intermediate_prior_id_wins_over_coalesced_re
             peer: &peers.host,
         },
         1,
+        rev_sw,
     )
     .await;
     assert_eq!(
@@ -8363,6 +8352,752 @@ async fn b8_2_topology_replacement_during_subordinate_teardown_retains_recovery_
         }
     }
     assert!(saw_neg);
+
+    let maybe_runner = primary_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(r) = maybe_runner {
+        stop_runner(r).await;
+    }
+    peers.close().await;
+    let _ = orchestrator
+        .disconnect_session(
+            sid,
+            "done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await;
+    drop(viewer_ep);
+    drop(host_ep);
+}
+
+/// B8.6 回归：同 ID 连续显式切屏 `1 → 2 → 1` 下，迟到的旧修订失败/成功结算不得清除或回滚新修订；
+/// 同时排队中的显式切屏必须围栏全部 ABR 确认/回退入口。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b8_6_older_explicit_switch_cannot_clear_or_rollback_newer_same_id_selection() {
+    use nndesk_application::ControlMessage;
+
+    struct BarrierFailFirstCapturer {
+        selected: Arc<Mutex<Vec<u16>>>,
+        actual_display_id: Arc<Mutex<u16>>,
+        first_entered_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+        first_release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        failed_once: bool,
+    }
+    impl ScreenCapturer for BarrierFailFirstCapturer {
+        fn displays(&self) -> Result<Vec<DisplayInfo>, AppError> {
+            Ok(vec![
+                make_named_display_info(0, r"\\.\DISPLAY1", 1920, 1080, 0),
+                make_named_display_info(1, r"\\.\DISPLAY2", 1280, 720, 1920),
+                make_named_display_info(2, r"\\.\DISPLAY3", 2560, 1440, 3200),
+            ])
+        }
+        fn select_display(&mut self, display_id: u16) -> Result<(), AppError> {
+            self.selected
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(display_id);
+            if display_id == 1 && !self.failed_once {
+                self.failed_once = true;
+                if let Some(tx) = self
+                    .first_entered_tx
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self
+                    .first_release_rx
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                return Err(AppError::Media("injected first switch failure".to_owned()));
+            }
+            *self
+                .actual_display_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = display_id;
+            Ok(())
+        }
+        fn select_display_for_device(
+            &mut self,
+            display_id: u16,
+            _device_name: &str,
+        ) -> Result<(), AppError> {
+            self.select_display(display_id)
+        }
+        fn selected_display_id(&self) -> Option<u16> {
+            Some(
+                *self
+                    .actual_display_id
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()),
+            )
+        }
+        fn capture_next(&mut self, _timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
+            let display_id = *self
+                .actual_display_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let width = 64u32;
+            let height = 64u32;
+            let stride = width * 4;
+            Ok(CaptureOutcome::Frame(CapturedFrame {
+                display_id,
+                width,
+                height,
+                stride,
+                pixel_format: PixelFormat::Bgra8,
+                capture_timestamp_us: 1_000,
+                dirty_rects: Vec::new(),
+                data: vec![64; (stride * height) as usize],
+                cursor: None,
+            }))
+        }
+    }
+
+    let (orchestrator, sid, host_ep, viewer_ep, peers, _viewer, _viewer_gen, _init_neg) =
+        setup_b2_session_fixture().await;
+    orchestrator.update_displays(vec![
+        make_named_descriptor(0, r"\\.\DISPLAY1", 1920, 1080, 0),
+        make_named_descriptor(1, r"\\.\DISPLAY2", 1280, 720, 1920),
+        make_named_descriptor(2, r"\\.\DISPLAY3", 2560, 1440, 3200),
+    ]);
+    let (webrtc_slot, _ctrl_rx, _dgram_rx) = crate::host_ext_handlers::WebRtcSessionSlot::new();
+    let selected = Arc::new(Mutex::new(Vec::new()));
+    let actual_display_id = Arc::new(Mutex::new(0u16));
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let runner = spawn_boxed_runner(
+        Box::new(BarrierFailFirstCapturer {
+            selected: Arc::clone(&selected),
+            actual_display_id: Arc::clone(&actual_display_id),
+            first_entered_tx: Mutex::new(Some(entered_tx)),
+            first_release_rx: Mutex::new(Some(release_rx)),
+            failed_once: false,
+        }),
+        Wave5Encoder {
+            codec: VideoCodecKind::H264,
+            hardware: false,
+            keyframe_pending: false,
+            keyframe_requests: Arc::new(AtomicUsize::new(0)),
+            configurations: Arc::new(Mutex::new(Vec::new())),
+        },
+        0,
+    );
+    let primary_runner = Arc::new(Mutex::new(Some(runner)));
+    let streams = SubordinateDisplayMap::new(
+        Arc::clone(&primary_runner),
+        Arc::new(Mutex::new(test_config(1500))),
+    );
+    streams.configure_primary_cursor(super::PrimaryCursorConfig {
+        display_id: 0,
+        binding_generation: 1,
+        requested_mode: nndesk_domain::CursorMode::DesktopLocal,
+        backend_label: "Stub",
+        view_only: false,
+        peer_supported: true,
+        privacy_active: false,
+    });
+    {
+        let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
+        streams
+            .attach_primary_runner(guard.as_ref().expect("runner"), 0)
+            .expect("attach");
+    }
+
+    let runner_op_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let rev1 = orchestrator
+        .handle_switch_display_control(sid, 1)
+        .expect("rev1 switch to 1");
+    let lock1 = Arc::clone(&runner_op_lock);
+    let orch1 = Arc::clone(&orchestrator);
+    let streams1 = streams.clone();
+    let runner1 = Arc::clone(&primary_runner);
+    let slot1 = webrtc_slot.clone();
+    let peer1 = Arc::clone(&peers.host);
+    let task1 = tokio::spawn(async move {
+        crate::session_control::run_locked_explicit_display_switch(
+            crate::session_control::ExplicitSwitchArgs {
+                runner_op_lock: &lock1,
+                orchestrator: &orch1,
+                session_id: sid,
+                subordinate_runners: &streams1,
+                media_runner: &runner1,
+                capture_backend: "Stub",
+                webrtc_slot: &slot1,
+                peer: &peer1,
+            },
+            1,
+            rev1,
+        )
+        .await;
+    });
+
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first switch entered select_display");
+    })
+    .await
+    .expect("join entered_rx");
+
+    // 并发提交 2(rev2) -> 1(rev3)。
+    let rev2 = orchestrator
+        .handle_switch_display_control(sid, 2)
+        .expect("rev2 switch to 2");
+    let rev3 = orchestrator
+        .handle_switch_display_control(sid, 1)
+        .expect("rev3 switch back to 1");
+    assert!(rev1 < rev2 && rev2 < rev3);
+
+    // 子用例 B：旧 rev1 迟到的重编号成功确认(actual_display_id=4)不得清除 rev3 或改动编排器。
+    assert_eq!(
+        orchestrator.confirm_explicit_display_switch_if_matches(sid, 1, rev1, 4),
+        None
+    );
+    let mid = orchestrator
+        .runtime_recovery_baseline(sid)
+        .expect("mid baseline");
+    assert_eq!(mid.active_display_id, 1);
+    assert_eq!(mid.explicit_selection_revision, rev3);
+    assert!(mid.has_pending_explicit_selection);
+
+    // 子用例 C：ABR 结算与锁定入口均不得越权清除 rev3 或回滚 1。
+    assert_eq!(
+        orchestrator.confirm_abr_display_if_no_pending_explicit(sid, 1, 0),
+        None
+    );
+    assert_eq!(
+        orchestrator.reconcile_abr_display_if_no_pending_explicit(sid, 1, 0),
+        None
+    );
+
+    // 放行 rev1 失败返回（实际仍在 0）；rev1 不得清 rev3 或把逻辑目标回滚至 0。
+    let _ = release_tx.send(());
+    task1.await.expect("task1 finished");
+    let after_rev1 = orchestrator
+        .runtime_recovery_baseline(sid)
+        .expect("after rev1 baseline");
+    assert_eq!(after_rev1.active_display_id, 1);
+    assert_eq!(after_rev1.explicit_selection_revision, rev3);
+    assert!(after_rev1.has_pending_explicit_selection);
+
+    // ABR 锁定确认在 rev3 排队期间必须让出且不触碰 pending 围栏。
+    let mut abr_pending = Some(1u16);
+    let mut abr_retries = 0u8;
+    crate::session_pumps::run_locked_abr_display_switch_confirm(
+        crate::session_pumps::AbrSwitchConfirmArgs {
+            runner_op_lock: &runner_op_lock,
+            orchestrator: &orchestrator,
+            session_id: sid,
+            media_runner: &primary_runner,
+            streams: &streams,
+            webrtc_slot: &webrtc_slot,
+            peer: &peers.host,
+        },
+        1,
+        &mut abr_pending,
+        &mut abr_retries,
+        0,
+    )
+    .await;
+    assert!(
+        orchestrator
+            .runtime_recovery_baseline(sid)
+            .expect("after abr baseline")
+            .has_pending_explicit_selection
+    );
+    assert_eq!(
+        selected
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_slice(),
+        &[1],
+        "ABR 在 rev3 排队期间不得触发物理切屏"
+    );
+
+    // rev2 已被 rev3 取代，必须直接跳过物理切屏。
+    crate::session_control::run_locked_explicit_display_switch(
+        crate::session_control::ExplicitSwitchArgs {
+            runner_op_lock: &runner_op_lock,
+            orchestrator: &orchestrator,
+            session_id: sid,
+            subordinate_runners: &streams,
+            media_runner: &primary_runner,
+            capture_backend: "Stub",
+            webrtc_slot: &webrtc_slot,
+            peer: &peers.host,
+        },
+        2,
+        rev2,
+    )
+    .await;
+    assert_eq!(
+        selected
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_slice(),
+        &[1]
+    );
+
+    // rev3 正式结算并确认物理切屏 1，全部收敛且仅此时清除 pending。
+    crate::session_control::run_locked_explicit_display_switch(
+        crate::session_control::ExplicitSwitchArgs {
+            runner_op_lock: &runner_op_lock,
+            orchestrator: &orchestrator,
+            session_id: sid,
+            subordinate_runners: &streams,
+            media_runner: &primary_runner,
+            capture_backend: "Stub",
+            webrtc_slot: &webrtc_slot,
+            peer: &peers.host,
+        },
+        1,
+        rev3,
+    )
+    .await;
+    let final_baseline = orchestrator
+        .runtime_recovery_baseline(sid)
+        .expect("final baseline");
+    assert_eq!(final_baseline.active_display_id, 1);
+    assert_eq!(final_baseline.explicit_selection_revision, rev3);
+    assert!(!final_baseline.has_pending_explicit_selection);
+    assert_eq!(
+        primary_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .expect("runner")
+            .active_display_id(),
+        1
+    );
+    match tokio::time::timeout(Duration::from_secs(2), peers.viewer.recv_control())
+        .await
+        .expect("recv NegotiateStream(1) timeout")
+        .expect("recv NegotiateStream(1) err")
+    {
+        Some(ControlMessage::NegotiateStream(neg)) => {
+            assert_eq!(neg.display_id, 1);
+        }
+        other => panic!("期望收到 rev3 的 NegotiateStream(1)，实际：{other:?}"),
+    }
+
+    let maybe_runner = primary_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(r) = maybe_runner {
+        stop_runner(r).await;
+    }
+    peers.close().await;
+    let _ = orchestrator
+        .disconnect_session(
+            sid,
+            "done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await;
+    drop(viewer_ep);
+    drop(host_ep);
+}
+
+/// B8.7 回归：恢复协商发送失败后，若同一数字 ID 被拓扑改绑至其他设备（不同分辨率），
+/// 重试必须暂缓并保留 pending 状态，直到原设备身份重现后才发送正确几何参数的 `NegotiateStream`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b8_7_recovery_negotiation_retry_defers_on_reassigned_display_until_matching_device_returns()
+ {
+    use nndesk_application::ControlMessage;
+
+    let (orchestrator, sid, host_ep, viewer_ep, dead_peers, _viewer, _viewer_gen, _init_neg) =
+        setup_b2_session_fixture_with_enumerator(Some(Arc::new(|| {
+            vec![
+                make_named_display_info(0, r"\\.\DISPLAY3", 2560, 1440, 1920),
+                make_named_display_info(1, r"\\.\DISPLAY1", 1920, 1080, 0),
+            ]
+        })))
+        .await;
+    orchestrator.update_displays(vec![
+        make_named_descriptor(0, r"\\.\DISPLAY1", 1920, 1080, 0),
+        make_named_descriptor(1, r"\\.\DISPLAY3", 2560, 1440, 1920),
+    ]);
+    dead_peers.close().await;
+    let healthy_peers = loopback_peers().await;
+    let (webrtc_slot, _ctrl_rx, _dgram_rx) = crate::host_ext_handlers::WebRtcSessionSlot::new();
+
+    let runner1 = spawn_boxed_runner(
+        Box::new(RenumberingCapturer::new(
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(1u16)),
+        )),
+        Wave5Encoder {
+            codec: VideoCodecKind::H264,
+            hardware: false,
+            keyframe_pending: false,
+            keyframe_requests: Arc::new(AtomicUsize::new(0)),
+            configurations: Arc::new(Mutex::new(Vec::new())),
+        },
+        1,
+    );
+    let r1_id = runner1.instance_id();
+    let primary_runner = Arc::new(Mutex::new(Some(runner1)));
+    let streams = SubordinateDisplayMap::new(
+        Arc::clone(&primary_runner),
+        Arc::new(Mutex::new(test_config(1500))),
+    );
+    streams.configure_primary_cursor(super::PrimaryCursorConfig {
+        display_id: 0,
+        binding_generation: 1,
+        requested_mode: nndesk_domain::CursorMode::DesktopLocal,
+        backend_label: "Stub",
+        view_only: false,
+        peer_supported: true,
+        privacy_active: false,
+    });
+    {
+        let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
+        let r = guard.as_ref().expect("runner1");
+        streams.attach_primary_runner(r, 0).expect("attach r1");
+        assert_eq!(r.publish_runtime_display_recovery(0, 1, r"\\.\DISPLAY1"), 1);
+    }
+
+    let runner_op_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let (init_gen, _) = orchestrator.displays_with_generation();
+    let mut sync_state = nndesk_application::SessionTopologySyncState::new(init_gen);
+    let injector: Arc<Mutex<Box<dyn nndesk_application::ports::media::InputInjector>>> =
+        Arc::new(Mutex::new(Box::new(NoopInputInjector)));
+    let cancel = CancellationToken::new();
+    let mut pending_neg = None;
+    let mut last_active = orchestrator.active_display_id(sid);
+    let mut pending = Some(0u16);
+    let mut retries = 0u8;
+
+    let reconciled = crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
+        crate::session_pumps::RuntimeDisplayRecoveryReconcileArgs {
+            runner_op_lock: &runner_op_lock,
+            orchestrator: &orchestrator,
+            session_id: sid,
+            media_runner: &primary_runner,
+            streams: &streams,
+            webrtc_slot: &webrtc_slot,
+            peer: &dead_peers.host,
+            sync_state: &mut sync_state,
+            injector: &injector,
+            allow_live_enumerate: false,
+            cancel: &cancel,
+            pending_recovery_negotiation: &mut pending_neg,
+        },
+        &mut last_active,
+        &mut pending,
+        &mut retries,
+    )
+    .await;
+    assert!(reconciled);
+    let (gen_after_reconcile, _) = orchestrator.displays_with_generation();
+    assert_eq!(
+        pending_neg,
+        Some(crate::session_pumps::PendingRecoveryNegotiation {
+            runner_instance_id: r1_id,
+            recovery_generation: 1,
+            display_id: 1,
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            validated_topology_gen: gen_after_reconcile,
+            explicit_selection_revision: 0,
+        })
+    );
+
+    // 拓扑将 ID 1 改绑为不同设备 C(2560x1440)，重试必须暂缓且不得向观看端发送错误几何参数。
+    orchestrator.update_displays(vec![
+        make_named_descriptor(0, r"\\.\DISPLAY2", 1280, 720, 0),
+        make_named_descriptor(1, r"\\.\DISPLAY3", 2560, 1440, 1280),
+    ]);
+    let _ = crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
+        crate::session_pumps::RuntimeDisplayRecoveryReconcileArgs {
+            runner_op_lock: &runner_op_lock,
+            orchestrator: &orchestrator,
+            session_id: sid,
+            media_runner: &primary_runner,
+            streams: &streams,
+            webrtc_slot: &webrtc_slot,
+            peer: &healthy_peers.host,
+            sync_state: &mut sync_state,
+            injector: &injector,
+            allow_live_enumerate: false,
+            cancel: &cancel,
+            pending_recovery_negotiation: &mut pending_neg,
+        },
+        &mut last_active,
+        &mut pending,
+        &mut retries,
+    )
+    .await;
+    assert!(
+        pending_neg.is_some(),
+        "ID 1 被改绑他屏时必须保留待重试协商而不丢弃或错发"
+    );
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(80),
+            healthy_peers.viewer.recv_control()
+        )
+        .await
+        .is_err(),
+        "ID 1 身份不匹配时不得发出 C(2560x1440) 的 NegotiateStream"
+    );
+
+    // 原设备 A(1920x1080) 重新绑定到 ID 1 后重试，必须发送 A 的协商并清空 pending。
+    orchestrator.update_displays(vec![
+        make_named_descriptor(0, r"\\.\DISPLAY3", 2560, 1440, 1920),
+        make_named_descriptor(1, r"\\.\DISPLAY1", 1920, 1080, 0),
+    ]);
+    let _ = crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
+        crate::session_pumps::RuntimeDisplayRecoveryReconcileArgs {
+            runner_op_lock: &runner_op_lock,
+            orchestrator: &orchestrator,
+            session_id: sid,
+            media_runner: &primary_runner,
+            streams: &streams,
+            webrtc_slot: &webrtc_slot,
+            peer: &healthy_peers.host,
+            sync_state: &mut sync_state,
+            injector: &injector,
+            allow_live_enumerate: false,
+            cancel: &cancel,
+            pending_recovery_negotiation: &mut pending_neg,
+        },
+        &mut last_active,
+        &mut pending,
+        &mut retries,
+    )
+    .await;
+    assert_eq!(pending_neg, None);
+    match tokio::time::timeout(Duration::from_secs(2), healthy_peers.viewer.recv_control())
+        .await
+        .expect("recv restored NegotiateStream timeout")
+        .expect("recv restored NegotiateStream err")
+    {
+        Some(ControlMessage::NegotiateStream(neg)) => {
+            assert_eq!((neg.display_id, neg.width, neg.height), (1, 1920, 1080));
+        }
+        other => panic!("期望收到恢复后的 NegotiateStream(1, 1920, 1080)，实际：{other:?}"),
+    }
+
+    let maybe_runner = primary_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(r) = maybe_runner {
+        stop_runner(r).await;
+    }
+    healthy_peers.close().await;
+    let _ = orchestrator
+        .disconnect_session(
+            sid,
+            "done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await;
+    drop(viewer_ep);
+    drop(host_ep);
+}
+
+/// N13 回归：虚拟屏活跃 ID 被拓扑重映射后，必须推进显式切屏修订号并作废旧 ID 的排队标记，
+/// 使已排队的旧 `SwitchDisplay(old_virtual_id)` 任务安全跳过。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n13_virtual_display_remap_retires_stale_pending_explicit_selection() {
+    use nndesk_application::{
+        ControlMessage, ViewerConnectRequest, ViewerSessionOrchestrator,
+        ports::media::{VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
+    };
+    use nndesk_domain::{AccessMode, VirtualDisplayMode};
+    use nndesk_protocol::AuthMethod;
+
+    struct FakeVddPort {
+        next_display_id: u16,
+    }
+    impl VirtualDisplayPort for FakeVddPort {
+        fn create_or_activate(
+            &self,
+            spec: VirtualDisplaySpec,
+        ) -> Result<VirtualDisplayHandle, AppError> {
+            Ok(VirtualDisplayHandle {
+                display_id: self.next_display_id,
+                slot: spec.slot,
+                mode: spec.mode,
+                token: r"n13-vdd-token|\\.\DISPLAY_VDD".to_owned(),
+            })
+        }
+        fn restore_physical_topology(
+            &self,
+            _handle: &VirtualDisplayHandle,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn restore_all(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    let old_virtual_id = 1u16;
+    let new_virtual_id = 3u16;
+    let orchestrator = Arc::new(
+        HostSessionOrchestrator::new(
+            AccessPolicy::default(),
+            HostSessionConfig {
+                host_name: "n13-host".to_owned(),
+                host_os: DeviceOs::Windows,
+                capabilities: CodecCapabilities::default(),
+                displays: vec![test_descriptor(0, 1920, 1080)],
+                default_profile: StreamProfile::balanced(),
+            },
+            Arc::new(DefaultHostAuthVerifier),
+            Some(Arc::new(FakeVddPort {
+                next_display_id: old_virtual_id,
+            })),
+        )
+        .expect("构造 N13 测试编排器"),
+    );
+    let now = chrono::Utc::now();
+    let pin = orchestrator
+        .rotate_temporary_pin([3, 4, 5, 6, 7, 8, 9, 1], now, 600, false)
+        .expect("pin");
+    let host_ep = Arc::new(
+        IrohTransportEndpoint::bind(EndpointConfig::loopback())
+            .await
+            .expect("bind host endpoint"),
+    );
+    let viewer_ep = Arc::new(
+        IrohTransportEndpoint::bind(EndpointConfig::loopback())
+            .await
+            .expect("bind viewer endpoint"),
+    );
+    let target = host_ep.local_peer_address().expect("host addr");
+    let host_id = host_ep.local_endpoint_id();
+    let host_clone = Arc::clone(&orchestrator);
+    let host_ep_clone = Arc::clone(&host_ep);
+    let accept_task = tokio::spawn(async move {
+        let incoming = host_ep_clone.accept().await.expect("accept");
+        host_clone
+            .handle_incoming_peer(
+                incoming,
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(5)),
+            )
+            .await
+            .expect("host handshake")
+    });
+    let viewer = ViewerSessionOrchestrator::new(
+        viewer_ep.clone(),
+        host_id,
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer");
+    let _viewer_session = viewer
+        .connect(
+            ViewerConnectRequest {
+                target,
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::balanced(),
+                auth_method: AuthMethod::TemporaryPin,
+                credential: pin.code().as_bytes().to_vec(),
+                capabilities: CodecCapabilities::baseline(),
+                client_name: "viewer-n13".to_owned(),
+                client_os: DeviceOs::Windows,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .expect("viewer connect");
+    let record = accept_task.await.expect("accept task");
+    let sid = record.session_id;
+    let peers = loopback_peers().await;
+    let (webrtc_slot, _ctrl_rx, _dgram_rx) = crate::host_ext_handlers::WebRtcSessionSlot::new();
+    let selected = Arc::new(Mutex::new(Vec::new()));
+    let runner = spawn_boxed_runner(
+        Box::new(RenumberingCapturer::new(
+            Arc::clone(&selected),
+            Arc::new(Mutex::new(0u16)),
+        )),
+        Wave5Encoder {
+            codec: VideoCodecKind::H264,
+            hardware: false,
+            keyframe_pending: false,
+            keyframe_requests: Arc::new(AtomicUsize::new(0)),
+            configurations: Arc::new(Mutex::new(Vec::new())),
+        },
+        0,
+    );
+    let primary_runner = Arc::new(Mutex::new(Some(runner)));
+    let streams = SubordinateDisplayMap::new(
+        Arc::clone(&primary_runner),
+        Arc::new(Mutex::new(test_config(1500))),
+    );
+    let runner_op_lock = Arc::new(tokio::sync::Mutex::new(()));
+
+    let mut inj = NoopInputInjector;
+    orchestrator
+        .handle_control_message(
+            sid,
+            &ControlMessage::AttachVirtualDisplay {
+                slot: 0,
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+                mode: VirtualDisplayMode::Extend,
+            },
+            &mut inj,
+        )
+        .expect("attach virtual display");
+    assert_eq!(orchestrator.active_display_id(sid), Some(old_virtual_id));
+
+    let old_rev = orchestrator
+        .handle_switch_display_control(sid, old_virtual_id)
+        .expect("queue SwitchDisplay(old_virtual_id)");
+    assert!(
+        orchestrator
+            .runtime_recovery_baseline(sid)
+            .expect("baseline before remap")
+            .has_pending_explicit_selection
+    );
+
+    assert!(orchestrator.rebind_virtual_display_id(sid, old_virtual_id, new_virtual_id));
+    let after_remap = orchestrator
+        .runtime_recovery_baseline(sid)
+        .expect("baseline after remap");
+    assert_eq!(after_remap.active_display_id, new_virtual_id);
+    assert!(after_remap.explicit_selection_revision > old_rev);
+    assert!(!after_remap.has_pending_explicit_selection);
+
+    crate::session_control::run_locked_explicit_display_switch(
+        crate::session_control::ExplicitSwitchArgs {
+            runner_op_lock: &runner_op_lock,
+            orchestrator: &orchestrator,
+            session_id: sid,
+            subordinate_runners: &streams,
+            media_runner: &primary_runner,
+            capture_backend: "Stub",
+            webrtc_slot: &webrtc_slot,
+            peer: &peers.host,
+        },
+        old_virtual_id,
+        old_rev,
+    )
+    .await;
+    assert!(
+        selected
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty(),
+        "重映射后过期的 SwitchDisplay(old_virtual_id, old_rev) 必须直接跳过"
+    );
 
     let maybe_runner = primary_runner
         .lock()

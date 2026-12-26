@@ -26,6 +26,18 @@ pub(crate) use subordinate::{
     run_locked_abr_display_switch_confirm, run_locked_runtime_display_recovery_reconcile,
 };
 
+/// 待重试的运行期显示恢复协商状态：绑定运行器实例、恢复代次、设备身份、拓扑代际与显式切屏修订号，
+/// 防止发送失败后拓扑将同一数字 ID 改绑他屏时误发错误几何参数。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PendingRecoveryNegotiation {
+    pub(crate) runner_instance_id: u64,
+    pub(crate) recovery_generation: u64,
+    pub(crate) display_id: u16,
+    pub(crate) device_name: String,
+    pub(crate) validated_topology_gen: u64,
+    pub(crate) explicit_selection_revision: u64,
+}
+
 use std::{
     path::PathBuf,
     sync::{

@@ -502,6 +502,18 @@ pub(super) struct AbrTaskArgs {
     pub cancel: CancellationToken,
 }
 
+/// 待重试的运行期显示恢复协商状态：绑定运行器实例、恢复代次、设备身份、拓扑代际与显式切屏修订号，
+/// 防止发送失败后拓扑将同一数字 ID 改绑他屏时误发错误几何参数。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PendingRecoveryNegotiation {
+    pub(crate) runner_instance_id: u64,
+    pub(crate) recovery_generation: u64,
+    pub(crate) display_id: u16,
+    pub(crate) device_name: String,
+    pub(crate) validated_topology_gen: u64,
+    pub(crate) explicit_selection_revision: u64,
+}
+
 /// 运行期按设备名透明恢复产生合法重编号后，在 ABR 发纠偏切屏前完成拓扑、注入器、编排器、光标路由与观看端协商对账的参数包。
 pub(crate) struct RuntimeDisplayRecoveryReconcileArgs<'a> {
     pub(crate) runner_op_lock: &'a tokio::sync::Mutex<()>,
@@ -515,7 +527,7 @@ pub(crate) struct RuntimeDisplayRecoveryReconcileArgs<'a> {
     pub(crate) injector: &'a Arc<Mutex<Box<dyn InputInjector>>>,
     pub(crate) allow_live_enumerate: bool,
     pub(crate) cancel: &'a CancellationToken,
-    pub(crate) pending_recovery_negotiation: &'a mut Option<(u64, u64, u16)>,
+    pub(crate) pending_recovery_negotiation: &'a mut Option<PendingRecoveryNegotiation>,
 }
 
 /// 校验显示拓扑中是否已包含与恢复事件设备名及新显示 ID 同时匹配的条目。
@@ -613,53 +625,69 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
         }
     };
     let Some(event) = event else {
-        if let Some((pending_instance_id, pending_gen, pending_display_id)) =
-            *args.pending_recovery_negotiation
-        {
+        if let Some(mut pending) = args.pending_recovery_negotiation.clone() {
             let Some((live_instance_id, live_active_display_id, _, live_gen)) = runner_info else {
                 *args.pending_recovery_negotiation = None;
                 return false;
             };
             if (live_instance_id, live_gen, live_active_display_id)
-                != (pending_instance_id, pending_gen, pending_display_id)
+                != (
+                    pending.runner_instance_id,
+                    pending.recovery_generation,
+                    pending.display_id,
+                )
             {
                 *args.pending_recovery_negotiation = None;
                 return false;
             }
-            let Some(baseline) = args.orchestrator.runtime_recovery_baseline(args.session_id)
-            else {
-                *args.pending_recovery_negotiation = None;
-                return false;
-            };
-            if baseline.has_pending_explicit_selection {
-                *args.pending_recovery_negotiation = None;
-                return false;
-            }
-            let Some(neg) = args
-                .orchestrator
-                .session_negotiated_if_active_display(args.session_id, pending_display_id)
-            else {
-                *args.pending_recovery_negotiation = None;
-                return false;
-            };
-            let msg = ControlMessage::NegotiateStream(neg);
-            match args
-                .webrtc_slot
-                .send_control_prefer_p2p(args.peer, &msg)
-                .await
-            {
-                Ok(()) => {
-                    *args.pending_recovery_negotiation = None;
+            match args.orchestrator.validated_runtime_recovery_negotiation(
+                args.session_id,
+                pending.display_id,
+                &pending.device_name,
+                pending.explicit_selection_revision,
+                pending.validated_topology_gen,
+            ) {
+                nndesk_application::RuntimeRecoveryNegotiationOutcome::Ready {
+                    topology_generation,
+                    negotiation,
+                } => {
+                    let msg = ControlMessage::NegotiateStream(negotiation);
+                    match args
+                        .webrtc_slot
+                        .send_control_prefer_p2p(args.peer, &msg)
+                        .await
+                    {
+                        Ok(()) => {
+                            *args.pending_recovery_negotiation = None;
+                        }
+                        Err(err) => {
+                            pending.validated_topology_gen = topology_generation;
+                            *args.pending_recovery_negotiation = Some(pending.clone());
+                            tracing::warn!(
+                                session_id = %args.session_id,
+                                runner_instance_id = pending.runner_instance_id,
+                                display_id = pending.display_id,
+                                device_name = %pending.device_name,
+                                recovery_generation = pending.recovery_generation,
+                                topology_generation,
+                                error = %err,
+                                "无头被控端重试发送运行期显示恢复协商失败，保留待重试状态"
+                            );
+                        }
+                    }
                 }
-                Err(err) => {
+                nndesk_application::RuntimeRecoveryNegotiationOutcome::DeferTopologyMismatch => {
                     tracing::warn!(
                         session_id = %args.session_id,
-                        runner_instance_id = pending_instance_id,
-                        display_id = pending_display_id,
-                        recovery_generation = pending_gen,
-                        error = %err,
-                        "无头被控端重试发送运行期显示恢复协商失败，保留待重试状态"
+                        runner_instance_id = pending.runner_instance_id,
+                        display_id = pending.display_id,
+                        device_name = %pending.device_name,
+                        recovery_generation = pending.recovery_generation,
+                        "无头被控端待重试恢复协商的目标显示 ID 当前绑定了其他设备身份，暂缓发送并保留待重试状态"
                     );
+                }
+                nndesk_application::RuntimeRecoveryNegotiationOutcome::Superseded => {
+                    *args.pending_recovery_negotiation = None;
                 }
             }
         }
@@ -951,7 +979,7 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
     if args.cancel.is_cancelled() || !runner_matches_recovery_event(args.media_runner, &event) {
         return false;
     }
-    let current_neg = match args.orchestrator.confirm_runtime_display_recovery(
+    let _current_neg = match args.orchestrator.confirm_runtime_display_recovery(
         args.session_id,
         &event.prior_display_ids,
         expected_explicit_rev,
@@ -1003,14 +1031,66 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
             event.runner_instance_id,
             backend_label,
         );
-    let msg = ControlMessage::NegotiateStream(current_neg);
-    match args
-        .webrtc_slot
-        .send_control_prefer_p2p(args.peer, &msg)
-        .await
-    {
-        Ok(()) => {
-            *args.pending_recovery_negotiation = None;
+    match args.orchestrator.validated_runtime_recovery_negotiation(
+        args.session_id,
+        event.recovered_display_id,
+        &event.device_name,
+        expected_explicit_rev,
+        validated_topology_gen,
+    ) {
+        nndesk_application::RuntimeRecoveryNegotiationOutcome::Ready {
+            topology_generation,
+            negotiation,
+        } => {
+            let msg = ControlMessage::NegotiateStream(negotiation);
+            match args
+                .webrtc_slot
+                .send_control_prefer_p2p(args.peer, &msg)
+                .await
+            {
+                Ok(()) => {
+                    *args.pending_recovery_negotiation = None;
+                    tracing::warn!(
+                        session_id = %args.session_id,
+                        previous_display_id = event.previous_display_id,
+                        recovered_display_id = event.recovered_display_id,
+                        device_name = %event.device_name,
+                        recovery_generation = event.recovery_generation,
+                        cursor_reconciled,
+                        "无头被控端运行期按设备名透明恢复产生合法重编号，已对账拓扑、编排器、光标路由与观看端协商，避免误切回旧数字 ID"
+                    );
+                }
+                Err(err) => {
+                    *args.pending_recovery_negotiation = Some(PendingRecoveryNegotiation {
+                        runner_instance_id: event.runner_instance_id,
+                        recovery_generation: event.recovery_generation,
+                        display_id: event.recovered_display_id,
+                        device_name: event.device_name.clone(),
+                        validated_topology_gen: topology_generation,
+                        explicit_selection_revision: expected_explicit_rev,
+                    });
+                    tracing::warn!(
+                        session_id = %args.session_id,
+                        previous_display_id = event.previous_display_id,
+                        recovered_display_id = event.recovered_display_id,
+                        device_name = %event.device_name,
+                        recovery_generation = event.recovery_generation,
+                        cursor_reconciled,
+                        error = %err,
+                        "无头被控端运行期显示恢复发送 NegotiateStream 失败，已登记待重试协商"
+                    );
+                }
+            }
+        }
+        nndesk_application::RuntimeRecoveryNegotiationOutcome::DeferTopologyMismatch => {
+            *args.pending_recovery_negotiation = Some(PendingRecoveryNegotiation {
+                runner_instance_id: event.runner_instance_id,
+                recovery_generation: event.recovery_generation,
+                display_id: event.recovered_display_id,
+                device_name: event.device_name.clone(),
+                validated_topology_gen,
+                explicit_selection_revision: expected_explicit_rev,
+            });
             tracing::warn!(
                 session_id = %args.session_id,
                 previous_display_id = event.previous_display_id,
@@ -1018,25 +1098,11 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
                 device_name = %event.device_name,
                 recovery_generation = event.recovery_generation,
                 cursor_reconciled,
-                "无头被控端运行期按设备名透明恢复产生合法重编号，已对账拓扑、编排器、光标路由与观看端协商，避免误切回旧数字 ID"
+                "无头被控端运行期显示恢复发布协商前拓扑身份不再匹配，暂缓发送并保留待重试状态"
             );
         }
-        Err(err) => {
-            *args.pending_recovery_negotiation = Some((
-                event.runner_instance_id,
-                event.recovery_generation,
-                event.recovered_display_id,
-            ));
-            tracing::warn!(
-                session_id = %args.session_id,
-                previous_display_id = event.previous_display_id,
-                recovered_display_id = event.recovered_display_id,
-                device_name = %event.device_name,
-                recovery_generation = event.recovery_generation,
-                cursor_reconciled,
-                error = %err,
-                "无头被控端运行期显示恢复发送 NegotiateStream 失败，已登记待重试协商"
-            );
+        nndesk_application::RuntimeRecoveryNegotiationOutcome::Superseded => {
+            *args.pending_recovery_negotiation = None;
         }
     }
     true
@@ -1068,11 +1134,7 @@ pub(crate) async fn run_locked_abr_display_switch_confirm(
     observed_recovery_generation: u64,
 ) {
     let _runner_guard = args.runner_op_lock.lock().await;
-    if args
-        .orchestrator
-        .session_negotiated_if_active_display(args.session_id, target_display)
-        .is_none()
-    {
+    let Some(baseline) = args.orchestrator.runtime_recovery_baseline(args.session_id) else {
         if *pending_display_switch == Some(target_display) {
             *pending_display_switch = None;
             *display_switch_retries = 0;
@@ -1080,7 +1142,29 @@ pub(crate) async fn run_locked_abr_display_switch_confirm(
         debug!(
             session_id = %args.session_id,
             display_id = target_display,
-            "无头被控端 ABR 切屏获得 runner_op_lock 前已被取代或会话已结束，跳过物理切屏"
+            "无头被控端 ABR 切屏获得 runner_op_lock 前会话已结束，跳过物理切屏"
+        );
+        return;
+    };
+    if baseline.active_display_id != target_display {
+        if *pending_display_switch == Some(target_display) {
+            *pending_display_switch = None;
+            *display_switch_retries = 0;
+        }
+        debug!(
+            session_id = %args.session_id,
+            display_id = target_display,
+            active_display_id = baseline.active_display_id,
+            "无头被控端 ABR 切屏获得 runner_op_lock 前已被取代，跳过物理切屏"
+        );
+        return;
+    }
+    if baseline.has_pending_explicit_selection {
+        debug!(
+            session_id = %args.session_id,
+            display_id = target_display,
+            explicit_selection_revision = baseline.explicit_selection_revision,
+            "无头被控端 ABR 切屏检测到排队中的显式切屏请求，让出物理运行器且不触碰 pending 围栏"
         );
         return;
     }
@@ -1124,11 +1208,14 @@ pub(crate) async fn run_locked_abr_display_switch_confirm(
             pending_display_switch,
             display_switch_retries,
         );
-        if let Some(latest_neg) = args.orchestrator.confirm_active_display_if_matches(
-            args.session_id,
-            target_display,
-            target_display,
-        ) {
+        if let Some(latest_neg) = args
+            .orchestrator
+            .confirm_abr_display_if_no_pending_explicit(
+                args.session_id,
+                target_display,
+                target_display,
+            )
+        {
             let msg = ControlMessage::NegotiateStream(latest_neg);
             let _ = args
                 .webrtc_slot
@@ -1153,11 +1240,14 @@ pub(crate) async fn run_locked_abr_display_switch_confirm(
                 pending_display_switch,
                 display_switch_retries,
             );
-            if let Some(latest_neg) = args.orchestrator.confirm_active_display_if_matches(
-                args.session_id,
-                target_display,
-                actual_display_id,
-            ) {
+            if let Some(latest_neg) = args
+                .orchestrator
+                .confirm_abr_display_if_no_pending_explicit(
+                    args.session_id,
+                    target_display,
+                    actual_display_id,
+                )
+            {
                 let msg = ControlMessage::NegotiateStream(latest_neg);
                 let _ = args
                     .webrtc_slot
@@ -1218,7 +1308,7 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
         let mut display_switch_retries = 0u8;
         let mut last_runner_instance_id: Option<u64> = None;
         let mut request_primary_idr_next_tick = false;
-        let mut pending_recovery_negotiation: Option<(u64, u64, u16)> = None;
+        let mut pending_recovery_negotiation: Option<PendingRecoveryNegotiation> = None;
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -1355,7 +1445,7 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                         if let Some(actual_display_id) = actual_display_id
                             && let Some(latest_neg) = drift_sync
                                 .orchestrator
-                                .confirm_active_display_if_matches(
+                                .confirm_abr_display_if_no_pending_explicit(
                                     drift_sync.session_id,
                                     confirmed_display,
                                     actual_display_id,
@@ -1372,9 +1462,20 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                             .unwrap_or_else(|p| p.into_inner())
                             .as_ref()
                             .map_or(initial_actual_id, HostMediaRunner::active_display_id);
-                        if let Some(restored_neg) = drift_sync
+                        let has_pending_explicit = drift_sync
                             .orchestrator
-                            .reconcile_active_display_if_matches(
+                            .runtime_recovery_baseline(drift_sync.session_id)
+                            .is_some_and(|b| b.has_pending_explicit_selection);
+                        if has_pending_explicit {
+                            debug!(
+                                session_id = %drift_sync.session_id,
+                                display_id = target_display,
+                                actual_display_id,
+                                "无头被控端 ABR 切屏重试耗尽，但检测到排队中的显式切屏请求，跳过回退以保护 pending 围栏"
+                            );
+                        } else if let Some(restored_neg) = drift_sync
+                            .orchestrator
+                            .reconcile_abr_display_if_no_pending_explicit(
                                 drift_sync.session_id,
                                 target_display,
                                 actual_display_id,

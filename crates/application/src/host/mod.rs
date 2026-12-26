@@ -16,7 +16,10 @@ pub use auth::{
     negotiate_stream_for_display, negotiate_stream_parameters, resolve_color_and_hdr_exclusivity,
     resolve_h264_profile_hint,
 };
-pub use control_router::{RuntimeDisplayRecoveryBaseline, RuntimeDisplayRecoveryConfirmOutcome};
+pub use control_router::{
+    RuntimeDisplayRecoveryBaseline, RuntimeDisplayRecoveryConfirmOutcome,
+    RuntimeRecoveryNegotiationOutcome,
+};
 pub use display_slots::{AUTO_VIRTUAL_DISPLAY_SLOT, SessionVirtualDisplaySlots};
 pub use host_orchestrator::{
     AssistAuthMode, CommittedHostMediaProfile, EffectiveStreamConstraint,

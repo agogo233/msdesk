@@ -691,7 +691,15 @@ impl HostSessionOrchestrator {
                     .iter()
                     .find(|&&(old_id, _)| old_id == entry.record.active_display_id)
                 {
+                    let old_active = entry.record.active_display_id;
                     entry.record.remap_active_display(new_active);
+                    if new_active != old_active {
+                        // 虚拟屏重映射改变了逻辑活跃 ID，须同步推进显式切屏修订号并作废旧 ID 的排队标记，
+                        // 防止此前挂起的 SwitchDisplay(旧虚拟屏 ID) 误清或覆写重映射后的会话状态。
+                        entry.explicit_display_selection_revision =
+                            entry.explicit_display_selection_revision.wrapping_add(1);
+                        entry.pending_explicit_display_selection_revision = None;
+                    }
                 }
             }
             if displays
@@ -987,6 +995,13 @@ impl HostSessionOrchestrator {
             entry.record.subscribed_displays = entry.display_slots.subscribed_displays().clone();
             if entry.record.active_display_id == old_display_id {
                 entry.record.remap_active_display(new_display_id);
+                if new_display_id != old_display_id {
+                    // 独立重绑将逻辑活跃 ID 迁至新编号，同步推进修订号并清除旧编号排队显式切屏标记，
+                    // 避免过期的旧 ID 切屏任务继续持有或清除 pending 围栏。
+                    entry.explicit_display_selection_revision =
+                        entry.explicit_display_selection_revision.wrapping_add(1);
+                    entry.pending_explicit_display_selection_revision = None;
+                }
             }
         }
         rebound

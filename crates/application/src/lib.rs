@@ -30,9 +30,9 @@ pub use host::{
     DefaultHostAuthVerifier, EffectiveStreamConstraint, HostAuthVerifier,
     HostMediaProfileTransaction, HostSessionConfig, HostSessionOrchestrator, HostSessionRecord,
     PendingTopologyDelivery, RuntimeDisplayRecoveryBaseline, RuntimeDisplayRecoveryConfirmOutcome,
-    SessionTopologySyncState, SessionVirtualDisplaySlots, apply_software_codec_clamp,
-    negotiate_stream_for_display, negotiate_stream_parameters, resolve_color_and_hdr_exclusivity,
-    resolve_h264_profile_hint,
+    RuntimeRecoveryNegotiationOutcome, SessionTopologySyncState, SessionVirtualDisplaySlots,
+    apply_software_codec_clamp, negotiate_stream_for_display, negotiate_stream_parameters,
+    resolve_color_and_hdr_exclusivity, resolve_h264_profile_hint,
 };
 pub use nndesk_domain::{
     AiPromptRole, AudioDeviceBrief, CursorBackendCapabilities, CursorCaptureMode,

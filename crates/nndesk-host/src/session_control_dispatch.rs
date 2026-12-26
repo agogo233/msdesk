@@ -43,22 +43,28 @@ pub(crate) struct ExplicitSwitchArgs<'a> {
     pub(crate) peer: &'a Arc<nndesk_transport::IrohPeerTransport>,
 }
 
-/// 在持有 `runner_op_lock` 下执行显式主屏切屏：先复核编排器逻辑目标是否仍等于 `display_id`，
-/// 防止排队等待锁期间已被新目标取代的旧请求发起多余物理切屏；随后消费真实确认的 `actual_display_id`
-/// 原子提交编排器并推送权威 `NegotiateStream`。
+/// 在持有 `runner_op_lock` 下执行显式主屏切屏：先按 `(display_id, expected_revision)` 复核编排器逻辑目标，
+/// 防止排队等待锁期间已被新目标（含 `1 → 2 → 1` 同 ID 回切）取代的旧请求发起多余物理切屏、
+/// 误清更新请求的 pending 围栏或回滚新目标；随后消费真实确认的 `actual_display_id` 原子提交并推送权威 `NegotiateStream`。
 pub(crate) async fn run_locked_explicit_display_switch(
     args: ExplicitSwitchArgs<'_>,
     display_id: u16,
+    expected_revision: u64,
 ) {
     let _runner_guard = args.runner_op_lock.lock().await;
     if args
         .orchestrator
-        .session_negotiated_if_active_display(args.session_id, display_id)
+        .session_negotiated_if_explicit_display_selection(
+            args.session_id,
+            display_id,
+            expected_revision,
+        )
         .is_none()
     {
         tracing::debug!(
             session_id = %args.session_id,
             display_id,
+            expected_revision,
             "显式切屏获得 runner_op_lock 前已被更新目标取代或会话已结束，跳过物理切屏"
         );
         return;
@@ -69,12 +75,17 @@ pub(crate) async fn run_locked_explicit_display_switch(
     // 退订副屏的异步关闭窗口内可能已被更新切屏目标取代或会话结束，必须二次复核后再发起物理切屏。
     if args
         .orchestrator
-        .session_negotiated_if_active_display(args.session_id, display_id)
+        .session_negotiated_if_explicit_display_selection(
+            args.session_id,
+            display_id,
+            expected_revision,
+        )
         .is_none()
     {
         tracing::debug!(
             session_id = %args.session_id,
             display_id,
+            expected_revision,
             "显式切屏退订副屏后已被更新目标取代或会话已结束，跳过物理切屏"
         );
         return;
@@ -85,11 +96,15 @@ pub(crate) async fn run_locked_explicit_display_switch(
         .await
     {
         Ok(actual_display_id) => {
-            if let Some(latest_neg) = args.orchestrator.confirm_active_display_if_matches(
-                args.session_id,
-                display_id,
-                actual_display_id,
-            ) {
+            if let Some(latest_neg) = args
+                .orchestrator
+                .confirm_explicit_display_switch_if_matches(
+                    args.session_id,
+                    display_id,
+                    expected_revision,
+                    actual_display_id,
+                )
+            {
                 let msg = ControlMessage::NegotiateStream(latest_neg);
                 let _ = args
                     .webrtc_slot
@@ -105,23 +120,31 @@ pub(crate) async fn run_locked_explicit_display_switch(
                 .as_ref()
                 .map(|runner| runner.active_display_id());
             if actual_id.is_none() {
-                // 物理运行器在切屏失败结算前已消失，仅当逻辑目标仍为本次请求时清理排队标记。
+                // 物理运行器在切屏失败结算前已消失，仅当逻辑目标与修订号仍为本次请求时清理排队标记。
                 args.orchestrator
-                    .clear_pending_explicit_display_selection_if_matches(
+                    .clear_pending_explicit_display_selection_if_revision(
                         args.session_id,
                         display_id,
+                        expected_revision,
                     );
             }
             if let Some(actual_display_id) = actual_id
-                && let Some(restored_neg) = args.orchestrator.reconcile_active_display_if_matches(
-                    args.session_id,
-                    display_id,
-                    actual_display_id,
-                )
+                && let Some(restored_neg) = args
+                    .orchestrator
+                    .reconcile_explicit_display_switch_if_matches(
+                        args.session_id,
+                        display_id,
+                        expected_revision,
+                        actual_display_id,
+                    )
             {
                 if let Some(latest_neg) = args
                     .orchestrator
-                    .session_negotiated_if_active_display(args.session_id, restored_neg.display_id)
+                    .session_negotiated_if_explicit_display_selection(
+                        args.session_id,
+                        restored_neg.display_id,
+                        expected_revision,
+                    )
                 {
                     let msg = ControlMessage::NegotiateStream(latest_neg);
                     let _ = args
@@ -129,9 +152,9 @@ pub(crate) async fn run_locked_explicit_display_switch(
                         .send_control_prefer_p2p(args.peer, &msg)
                         .await;
                 }
-                tracing::warn!(%err, display_id, actual_display_id, "确认主屏切屏失败，已回退逻辑目标至实际采集屏");
+                tracing::warn!(%err, display_id, expected_revision, actual_display_id, "确认主屏切屏失败，已回退逻辑目标至实际采集屏");
             } else {
-                tracing::warn!(%err, display_id, actual_id = ?actual_id, "确认主屏切屏失败，跳过回退（可能已被更新切屏取代或无活跃运行器）");
+                tracing::warn!(%err, display_id, expected_revision, actual_id = ?actual_id, "确认主屏切屏失败，跳过回退（可能已被更新切屏取代或无活跃运行器）");
             }
         }
     }
@@ -144,6 +167,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
     clip_writer: Option<&HostLatestClipboardWriter>,
     msg: ControlMessage,
     media_profile_transaction: Option<HostMediaProfileTransaction>,
+    explicit_display_switch_revision: Option<u64>,
 ) {
     if let ControlMessage::PeerCapabilitiesExt { feature_bits, .. } = &msg {
         ctx.subordinate_runners
@@ -209,6 +233,10 @@ pub(super) fn dispatch_authorized_control_side_effects(
             spawn_hot_profile_update_op(Arc::clone(ctx), tx);
         }
         ControlMessage::SwitchDisplay { display_id } if !ctx.video_free => {
+            let Some(expected_revision) = explicit_display_switch_revision else {
+                tracing::error!(session_id = %ctx.session_id, display_id, "SwitchDisplay 缺少显式切屏修订号");
+                return;
+            };
             let c_switch = Arc::clone(ctx);
             tokio::spawn(async move {
                 run_locked_explicit_display_switch(
@@ -223,6 +251,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
                         peer: &c_switch.peer,
                     },
                     display_id,
+                    expected_revision,
                 )
                 .await;
             });
