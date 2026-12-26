@@ -432,13 +432,17 @@ fn merge_requested_resolution_transform(
 }
 
 /// 纯转换：对 `<resolutions>` 内的 `<resolution>` 条目执行全量去重，并在超出 `max_resolutions` 时
-/// 从尾部裁剪旧条目，始终保护首位默认项（`1920x1080@60Hz`）与本次请求的 `protected_mode`。
+/// 从尾部裁剪旧条目，始终保护首位默认项（`1920x1080@60Hz`）、本次请求的 `requested_mode` 与
+/// `protected_modes` 中的其他活跃槽位模式。
 ///
-/// 设计原因：保留原模板注释、缩进与 GPU/EDID 等配置；未超限且无重复项时返回原文本零修改。
+/// 设计原因：多槽位 MttVDD 共用同一 `vdd_settings.xml`，附加新槽位时必须保护其他已激活槽位
+/// 的当前模式以免被尾部裁剪误淘汰；若仅受保护条目本身已超过 `max_resolutions`，全部保留是有意取舍，
+/// 优先防止活跃显示器掉线。未超限且无重复项时返回原文本零修改。
 fn dedup_and_cap_resolutions_transform(
     xml: &str,
     max_resolutions: usize,
-    protected_mode: Option<(u32, u32, u16)>,
+    requested_mode: Option<(u32, u32, u16)>,
+    protected_modes: &[(u32, u32, u16)],
 ) -> Result<String, InfraError> {
     use std::collections::HashSet;
 
@@ -474,8 +478,16 @@ fn dedup_and_cap_resolutions_transform(
         kept_count += 1;
     }
 
-    // 第二遍：若去重后仍超出上限，从尾部淘汰非保护条目（保护首项默认分辨率与本次请求模式）。
+    // 第二遍：若去重后仍超出上限，从尾部淘汰非保护条目（保护首项默认分辨率、本次请求模式与活跃兄弟槽位模式）。
     if kept_count > max_resolutions {
+        let mut protected: HashSet<(u32, u32, u16)> =
+            HashSet::with_capacity(protected_modes.len().saturating_add(2));
+        protected.insert(MTT_VDD_DEFAULT_RESOLUTION);
+        if let Some(mode) = requested_mode {
+            protected.insert(mode);
+        }
+        protected.extend(protected_modes.iter().copied());
+
         for idx in (0..resolution_nodes.len()).rev() {
             if kept_count <= max_resolutions {
                 break;
@@ -484,9 +496,7 @@ fn dedup_and_cap_resolutions_transform(
                 continue;
             }
             let mode = parse_resolution_node(resolution_nodes[idx]);
-            let is_protected = idx == 0
-                || mode == Some(MTT_VDD_DEFAULT_RESOLUTION)
-                || (protected_mode.is_some() && mode == protected_mode);
+            let is_protected = idx == 0 || mode.is_some_and(|item| protected.contains(&item));
             if is_protected {
                 continue;
             }
@@ -512,11 +522,16 @@ fn dedup_and_cap_resolutions_transform(
     Ok(apply_text_edits(xml, removals))
 }
 
-/// 仅修改唯一 `vdd_settings/monitors/count` 数值、把默认分辨率置顶，并按需合并请求的自定义模式与裁剪超限条目。
-pub fn patch_mtt_vdd_settings_xml_with_mode(
+/// 仅修改唯一 `vdd_settings/monitors/count` 数值、把默认分辨率置顶，并按需合并请求的自定义模式与裁剪超限条目，
+/// 同时保护 `protected_modes` 中列出的其他活跃槽位模式不被尾部裁剪淘汰。
+///
+/// 设计原因：所有 MttVDD 虚拟输出共享同一份 `<resolutions>` 列表；若仅受保护条目本身超过
+/// `MTT_VDD_MAX_RESOLUTIONS`，保留全部受保护条目是有意取舍，避免已激活的兄弟槽位在 PnP 重启后丢失当前模式。
+pub fn patch_mtt_vdd_settings_xml_with_protected_modes(
     xml: &str,
     monitor_count: u8,
     requested_mode: Option<(u32, u32, u16)>,
+    protected_modes: &[(u32, u32, u16)],
 ) -> Result<String, InfraError> {
     ensure_xml_within_limit(xml)?;
     let updated_count = {
@@ -539,10 +554,23 @@ pub fn patch_mtt_vdd_settings_xml_with_mode(
     ensure_xml_within_limit(&updated_count)?;
     let with_default_head = ensure_default_resolution_head_transform(&updated_count)?;
     let merged = merge_requested_resolution_transform(&with_default_head, requested_mode)?;
-    let bounded =
-        dedup_and_cap_resolutions_transform(&merged, MTT_VDD_MAX_RESOLUTIONS, requested_mode)?;
+    let bounded = dedup_and_cap_resolutions_transform(
+        &merged,
+        MTT_VDD_MAX_RESOLUTIONS,
+        requested_mode,
+        protected_modes,
+    )?;
     ensure_xml_within_limit(&bounded)?;
     Ok(bounded)
+}
+
+/// 仅修改唯一 `vdd_settings/monitors/count` 数值、把默认分辨率置顶，并按需合并请求的自定义模式与裁剪超限条目。
+pub fn patch_mtt_vdd_settings_xml_with_mode(
+    xml: &str,
+    monitor_count: u8,
+    requested_mode: Option<(u32, u32, u16)>,
+) -> Result<String, InfraError> {
+    patch_mtt_vdd_settings_xml_with_protected_modes(xml, monitor_count, requested_mode, &[])
 }
 
 /// 仅修改唯一 `vdd_settings/monitors/count` 数值并把默认分辨率置顶，保留模板注释、缩进与所有其它配置。

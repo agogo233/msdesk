@@ -114,6 +114,7 @@ struct FakeState {
     physical: Mutex<Vec<DisplayAdapterInfo>>,
     mtt: Mutex<Vec<DisplayAdapterInfo>>,
     supported: Mutex<HashMap<String, Vec<DisplayModeCandidate>>>,
+    current_modes: Mutex<HashMap<String, (u32, u32, u16)>>,
     enable_script: Mutex<VecDeque<Vec<String>>>,
     events: Mutex<Vec<String>>,
     fail_enable: AtomicBool,
@@ -138,6 +139,7 @@ impl FakeState {
             physical: Mutex::new(physical),
             mtt: Mutex::new(mtt),
             supported: Mutex::new(HashMap::new()),
+            current_modes: Mutex::new(HashMap::new()),
             enable_script: Mutex::new(VecDeque::new()),
             events: Mutex::new(Vec::new()),
             fail_enable: AtomicBool::new(false),
@@ -171,6 +173,13 @@ impl FakeState {
                 .map(|(width, height, refresh)| mode_candidate(*width, *height, *refresh))
                 .collect(),
         );
+    }
+
+    fn set_current_mode(&self, device: &str, mode: (u32, u32, u16)) {
+        self.current_modes
+            .lock()
+            .unwrap()
+            .insert(device.to_owned(), mode);
     }
 
     fn events(&self) -> Vec<String> {
@@ -283,6 +292,15 @@ impl MttVddDisplayEnumeratorPort for FakeDisplays {
             mode_candidate(1920, 1080, 60),
             mode_candidate(2560, 1440, 60),
         ])
+    }
+
+    fn current_mode(&self, device_name: &str) -> Option<(u32, u32, u16)> {
+        self.0
+            .current_modes
+            .lock()
+            .unwrap()
+            .get(device_name)
+            .copied()
     }
 }
 
@@ -1185,5 +1203,122 @@ fn targeted_detach_failure_rolls_back_journal_and_preserves_snapshot() -> TestRe
         events.iter().any(|event| event == "pnp:enable"),
         "目标分离失败回滚必须重启 PnP 还原显示：{events:?}"
     );
+    Ok(())
+}
+
+/// 解析 XML `<resolutions>` 为完整 `(width, height, refresh_rate)` 元组列表并验证结构合法。
+fn parse_xml_resolutions(xml: &str) -> Result<Vec<(u32, u32, u16)>, Box<dyn Error>> {
+    let parse_input = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let doc = roxmltree::Document::parse(parse_input)?;
+    let root = doc.root_element();
+    assert_eq!(root.tag_name().name(), "vdd_settings");
+    let resolutions = root
+        .children()
+        .find(|node| node.is_element() && node.tag_name().name() == "resolutions")
+        .ok_or("缺少 <resolutions>")?;
+    let mut modes = Vec::new();
+    for node in resolutions
+        .children()
+        .filter(|node| node.is_element() && node.tag_name().name() == "resolution")
+    {
+        let field = |name: &str| -> Result<&str, Box<dyn Error>> {
+            node.children()
+                .find(|child| child.is_element() && child.tag_name().name() == name)
+                .and_then(|child| child.children().find(|grand| grand.is_text()))
+                .and_then(|text| text.text())
+                .map(str::trim)
+                .ok_or_else(|| format!("缺少 {name}").into())
+        };
+        modes.push((
+            field("width")?.parse::<u32>()?,
+            field("height")?.parse::<u32>()?,
+            field("refresh_rate")?.parse::<u16>()?,
+        ));
+    }
+    Ok(modes)
+}
+
+/// 多槽位 MttVDD 扩容与缩容保护：槽位 A 正在使用满 16 条 XML 尾部的自定义模式时，
+/// 槽位 B 附加新自定义模式必须同时保留默认 `1920x1080@60`、槽位 A 模式与槽位 B 请求模式且总数封顶 16；
+/// 空白 tracked 项不得干扰保护收集；随后从 2 缩容回 1（分离槽位 B）时仍保护槽位 A 模式。
+#[test]
+fn multi_slot_attach_and_detach_protect_sibling_active_custom_mode() -> TestResult {
+    let slot_a_mode = (3008, 1692, 90);
+    let slot_b_mode = (1728, 1080, 120);
+    let mut modes: Vec<(u32, u32, u16)> = vec![(1920, 1080, 60)];
+    for idx in 0..14u32 {
+        modes.push((1200 + idx * 32, 700 + idx * 20, 60));
+    }
+    modes.push(slot_a_mode);
+    assert_eq!(modes.len(), 16);
+    let evicted_candidate = modes[14];
+    let mut entries = String::new();
+    for (w, h, hz) in &modes {
+        entries.push_str(&format!(
+            "    <resolution>\n      <width>{w}</width>\n      <height>{h}</height>\n      <refresh_rate>{hz}</refresh_rate>\n    </resolution>\n"
+        ));
+    }
+    let full_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<vdd_settings>\n  <monitors>\n    <count>1</count>\n  </monitors>\n  <resolutions>\n{entries}  </resolutions>\n</vdd_settings>\n"
+    );
+
+    let fixture = Fixture::new(
+        Some(&full_xml),
+        MttVddPnpState::Enabled,
+        vec![physical_adapter(DISPLAY1, true)],
+        vec![mtt_adapter(DISPLAY2, true)],
+    )?;
+    fixture.state.set_current_mode(DISPLAY2, slot_a_mode);
+    fixture.state.push_enable_script(&[DISPLAY3, DISPLAY4]);
+
+    let attached = fixture.pool.attach_display(
+        2,
+        None,
+        Some(slot_b_mode),
+        VirtualDisplayMountMode::Extended,
+        &[DISPLAY2.to_owned(), String::new()],
+    )?;
+    assert_eq!(attached.applied_count, 2);
+    assert_eq!(attached.activated_device.as_deref(), Some(DISPLAY4));
+    assert_eq!(
+        attached.rebound,
+        vec![(DISPLAY2.to_owned(), DISPLAY3.to_owned())]
+    );
+
+    let written_after_attach = fixture.xml();
+    assert_eq!(parse_mtt_vdd_settings_count(&written_after_attach)?, 2);
+    let mut expected_after_attach = vec![(1920, 1080, 60), slot_b_mode];
+    expected_after_attach.extend_from_slice(&modes[1..14]);
+    expected_after_attach.push(slot_a_mode);
+    let parsed_after_attach = parse_xml_resolutions(&written_after_attach)?;
+    assert_eq!(parsed_after_attach, expected_after_attach);
+    assert!(!parsed_after_attach.contains(&evicted_candidate));
+
+    // 缩容 2 -> 1（分离槽位 B）时把新非保护项插在尾部槽位 A 之前，确保槽位 A 仍居最末位（17 条），
+    // 验证缩容重写入同样保护仍在线的槽位 A 模式而不误淘汰尾部。
+    fixture.state.set_current_mode(DISPLAY3, slot_a_mode);
+    fixture.state.set_current_mode(DISPLAY4, slot_b_mode);
+    let slot_a_block = "    <resolution>\n      <width>3008</width>\n      <height>1692</height>\n      <refresh_rate>90</refresh_rate>\n    </resolution>";
+    let extra_before_slot_a = "    <resolution>\n      <width>2220</width>\n      <height>1080</height>\n      <refresh_rate>60</refresh_rate>\n    </resolution>\n";
+    let bloated_after = written_after_attach.replacen(
+        slot_a_block,
+        &format!("{extra_before_slot_a}{slot_a_block}"),
+        1,
+    );
+    assert_eq!(parse_xml_resolutions(&bloated_after)?.len(), 17);
+    fs::write(&fixture.xml_path, &bloated_after)?;
+    fixture.state.push_enable_script(&[DISPLAY5]);
+    let detached = fixture.pool.detach_display(
+        1,
+        None,
+        &[DISPLAY3.to_owned(), DISPLAY4.to_owned()],
+        Some(DISPLAY4),
+    )?;
+    assert_eq!(detached.applied_count, 1);
+    let written_after_detach = fixture.xml();
+    assert_eq!(parse_mtt_vdd_settings_count(&written_after_detach)?, 1);
+    let parsed_after_detach = parse_xml_resolutions(&written_after_detach)?;
+    assert_eq!(parsed_after_detach, expected_after_attach);
+    assert!(!parsed_after_detach.contains(&(2220, 1080, 60)));
     Ok(())
 }

@@ -132,7 +132,8 @@ impl MttVddPool {
             return Err(tx.abort(err));
         }
         let previous_xml = snapshot.previous_xml.clone();
-        let new_xml = match self.write_target_xml(count, gpu, requested_mode) {
+        let protected_modes = self.collect_protected_modes(tracked_outputs);
+        let new_xml = match self.write_target_xml(count, gpu, requested_mode, &protected_modes) {
             Ok(xml) => xml,
             Err(err) => return Err(self.fail_and_rollback(tx, &snapshot, err)),
         };
@@ -268,7 +269,7 @@ impl MttVddPool {
             {
                 return Err(self.fail_and_rollback(tx, &snapshot, err));
             }
-            if let Err(err) = self.write_target_xml(0, gpu, None) {
+            if let Err(err) = self.write_target_xml(0, gpu, None, &[]) {
                 return Err(self.fail_and_rollback(tx, &snapshot, err));
             }
             if let Err(err) = self.pnp.set_enabled(&self.config.hardware_id, false) {
@@ -317,7 +318,16 @@ impl MttVddPool {
             return Err(self.fail_and_rollback(tx, &snapshot, err));
         }
         let previous_xml = snapshot.previous_xml.clone();
-        let new_xml = match self.write_target_xml(remaining_count, gpu, None) {
+        // 仅保留未被分离的已跟踪槽位模式，避免缩容重写入时裁剪仍在线兄弟槽位的当前分辨率。
+        let surviving_outputs: Vec<String> = tracked_outputs
+            .iter()
+            .filter(|name| {
+                target_device.is_none_or(|detached| !name.eq_ignore_ascii_case(detached))
+            })
+            .cloned()
+            .collect();
+        let protected_modes = self.collect_protected_modes(&surviving_outputs);
+        let new_xml = match self.write_target_xml(remaining_count, gpu, None, &protected_modes) {
             Ok(xml) => xml,
             Err(err) => return Err(self.fail_and_rollback(tx, &snapshot, err)),
         };
@@ -425,7 +435,7 @@ impl MttVddPool {
                 return Err(self.fail_and_rollback(tx, &snapshot, err));
             }
         }
-        if let Err(err) = self.write_target_xml(0, None, None) {
+        if let Err(err) = self.write_target_xml(0, None, None, &[]) {
             return Err(self.fail_and_rollback(tx, &snapshot, err));
         }
         if let Err(err) = self.pnp.set_enabled(&self.config.hardware_id, false) {

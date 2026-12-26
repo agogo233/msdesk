@@ -25,6 +25,7 @@ pub use super::win_mtt_xml::{
     MTT_VDD_MAX_RESOLUTIONS, MTT_VDD_MAX_XML_BYTES, MTT_VDD_RECOVERY_MAX_BYTES,
     ensure_mtt_vdd_default_resolution_head, parse_mtt_vdd_settings_count,
     patch_mtt_vdd_settings_xml, patch_mtt_vdd_settings_xml_with_mode,
+    patch_mtt_vdd_settings_xml_with_protected_modes,
 };
 
 /// 判断文件元数据是否为符号链接或 Windows 重解析点（含目录联接）。

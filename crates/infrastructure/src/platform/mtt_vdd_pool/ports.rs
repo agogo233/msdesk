@@ -20,6 +20,11 @@ pub trait MttVddDisplayEnumeratorPort: Send + Sync {
         &self,
         device_name: &str,
     ) -> Result<Vec<DisplayModeCandidate>, MttVddOpError>;
+
+    /// 查询指定显示输出当前激活的分辨率与刷新率，供 MttVDD XML 裁剪保护其他活跃槽位。
+    fn current_mode(&self, _device_name: &str) -> Option<(u32, u32, u16)> {
+        None
+    }
 }
 
 /// MttVDD 桌面路径激活/分离端口（CCD 操作，可注入替身）。
@@ -71,6 +76,21 @@ impl MttVddDisplayEnumeratorPort for SystemMttVddDisplayEnumerator {
             Err(MttVddOpError::IoFailure(format!(
                 "非 Windows 平台无法枚举 {device_name} 的显示模式"
             )))
+        }
+    }
+
+    /// 读取指定显示输出当前激活的 `(width, height, refresh_hz)`，忽略零值无效模式。
+    fn current_mode(&self, device_name: &str) -> Option<(u32, u32, u16)> {
+        #[cfg(windows)]
+        {
+            let (_, _, width, height, refresh_hz, _) =
+                crate::platform::virtual_display_win::read_current_display_mode(device_name)?;
+            (width > 0 && height > 0 && refresh_hz > 0).then_some((width, height, refresh_hz))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = device_name;
+            None
         }
     }
 }

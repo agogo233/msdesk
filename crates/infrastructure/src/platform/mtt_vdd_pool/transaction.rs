@@ -11,7 +11,8 @@ use crate::platform::{
     win_mtt_pnp::MttVddPnpState,
     win_mtt_settings::{
         atomic_write_mtt_vdd_settings_xml, map_mtt_settings_io_error, parse_mtt_vdd_settings_count,
-        patch_mtt_vdd_settings_xml_with_mode, read_mtt_vdd_settings_xml,
+        patch_mtt_vdd_settings_xml_with_mode, patch_mtt_vdd_settings_xml_with_protected_modes,
+        read_mtt_vdd_settings_xml,
     },
 };
 
@@ -84,24 +85,56 @@ impl MttVddPool {
         Ok(())
     }
 
-    /// 写入目标屏数对应的 XML：既有模板精确补丁保留内容并按需合并请求模式，缺失时生成新配置。
+    /// 收集已跟踪槽位当前激活的 `(width, height, refresh_hz)` 模式（按输入顺序去重，跳过空名与无模式输出）。
+    ///
+    /// 设计原因：写入共享 `vdd_settings.xml` 前收集兄弟槽位正在使用的模式，确保裁剪至上限时不会误淘汰活跃显示模式。
+    pub(super) fn collect_protected_modes(
+        &self,
+        tracked_outputs: &[String],
+    ) -> Vec<(u32, u32, u16)> {
+        let mut protected = Vec::new();
+        let mut seen = HashSet::new();
+        for name in tracked_outputs {
+            if name.trim().is_empty() {
+                continue;
+            }
+            if let Some(mode) = self.displays.current_mode(name)
+                && seen.insert(mode)
+            {
+                protected.push(mode);
+            }
+        }
+        protected
+    }
+
+    /// 写入目标屏数对应的 XML：既有模板精确补丁保留内容并按需合并请求模式，
+    /// 同时保护 `protected_modes` 中的活跃槽位模式不被上限裁剪淘汰；缺失时生成新配置。
     pub(super) fn write_target_xml(
         &self,
         count: u8,
         gpu: Option<&HardwareEncodeGpuBinding>,
         requested_mode: Option<(u32, u32, u16)>,
+        protected_modes: &[(u32, u32, u16)],
     ) -> Result<String, MttVddOpError> {
         let prepared = match read_mtt_vdd_settings_xml(&self.config.xml_path)
             .map_err(|err| map_mtt_settings_io_error(&self.config.xml_path, err))?
         {
-            Some(existing) => {
-                patch_mtt_vdd_settings_xml_with_mode(&existing, count, requested_mode)
-                    .map_err(|err| map_mtt_settings_io_error(&self.config.xml_path, err))?
-            }
+            Some(existing) => patch_mtt_vdd_settings_xml_with_protected_modes(
+                &existing,
+                count,
+                requested_mode,
+                protected_modes,
+            )
+            .map_err(|err| map_mtt_settings_io_error(&self.config.xml_path, err))?,
             None => {
                 let rendered = render_mtt_vdd_settings_xml(count, gpu, requested_mode);
-                patch_mtt_vdd_settings_xml_with_mode(&rendered, count, requested_mode)
-                    .map_err(|err| map_mtt_settings_io_error(&self.config.xml_path, err))?
+                patch_mtt_vdd_settings_xml_with_protected_modes(
+                    &rendered,
+                    count,
+                    requested_mode,
+                    protected_modes,
+                )
+                .map_err(|err| map_mtt_settings_io_error(&self.config.xml_path, err))?
             }
         };
         atomic_write_mtt_vdd_settings_xml(&self.config.xml_path, &prepared)?;

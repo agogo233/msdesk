@@ -7,12 +7,14 @@
 use std::{error::Error, fs};
 
 use nndesk_infrastructure::{
-    DisplayAdapterInfo, DriverHealthProbeInputs, MttVddPnpState, OnlineIddInterfaces,
-    VirtualDisplayDriverHealth, classify_mtt_devnode_status, evaluate_virtual_display_capability,
-    initialize_mtt_vdd_settings_idle, is_mtt_pnp_elevation_code, is_mtt_vdd_adapter_device_id,
-    parse_mtt_vdd_settings_count, patch_mtt_vdd_settings_xml, patch_mtt_vdd_settings_xml_with_mode,
-    read_mtt_vdd_settings_xml, render_mtt_vdd_settings_xml, should_disable_idle_mtt_for_setup,
-    summarize_driver_health, write_mtt_vdd_settings_xml,
+    DisplayAdapterInfo, DriverHealthProbeInputs, MTT_VDD_MAX_RESOLUTIONS, MTT_VDD_MAX_XML_BYTES,
+    MttVddPnpState, OnlineIddInterfaces, VirtualDisplayDriverHealth, classify_mtt_devnode_status,
+    evaluate_virtual_display_capability, initialize_mtt_vdd_settings_idle,
+    is_mtt_pnp_elevation_code, is_mtt_vdd_adapter_device_id, parse_mtt_vdd_settings_count,
+    patch_mtt_vdd_settings_xml, patch_mtt_vdd_settings_xml_with_mode,
+    patch_mtt_vdd_settings_xml_with_protected_modes, read_mtt_vdd_settings_xml,
+    render_mtt_vdd_settings_xml, should_disable_idle_mtt_for_setup, summarize_driver_health,
+    write_mtt_vdd_settings_xml,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -714,5 +716,253 @@ fn xml_patch_deduplicates_and_caps_bloated_resolutions_preserving_default_and_re
         inline_patched.contains("\n  </resolutions>\n"),
         "同行内联去重不得粘连 </resolutions>：{inline_patched}"
     );
+    Ok(())
+}
+
+/// 解析 `<resolutions>` 下的全部 `(width, height, refresh_rate)` 三元组并校验 XML 结构合法。
+fn parse_resolutions(xml: &str) -> Result<Vec<(u32, u32, u16)>, Box<dyn Error>> {
+    let parse_input = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let doc = roxmltree::Document::parse(parse_input)?;
+    let root = doc.root_element();
+    assert_eq!(root.tag_name().name(), "vdd_settings");
+    let resolutions = root
+        .children()
+        .find(|node| node.is_element() && node.tag_name().name() == "resolutions")
+        .ok_or("缺少 <resolutions>")?;
+    let mut modes = Vec::new();
+    for node in resolutions
+        .children()
+        .filter(|node| node.is_element() && node.tag_name().name() == "resolution")
+    {
+        let field = |name: &str| -> Result<&str, Box<dyn Error>> {
+            node.children()
+                .find(|child| child.is_element() && child.tag_name().name() == name)
+                .and_then(|child| child.children().find(|grand| grand.is_text()))
+                .and_then(|text| text.text())
+                .map(str::trim)
+                .ok_or_else(|| format!("缺少 {name}").into())
+        };
+        modes.push((
+            field("width")?.parse::<u32>()?,
+            field("height")?.parse::<u32>()?,
+            field("refresh_rate")?.parse::<u16>()?,
+        ));
+    }
+    Ok(modes)
+}
+
+/// 构造包含指定分辨率列表的标准 XML 测试夹具（支持可选注释填充以测试 1 MiB 边界）。
+fn build_resolutions_xml(count: u8, modes: &[(u32, u32, u16)], comment: &str) -> String {
+    let mut entries = String::new();
+    for (w, h, hz) in modes {
+        entries.push_str(&format!(
+            "    <resolution>\n      <width>{w}</width>\n      <height>{h}</height>\n      <refresh_rate>{hz}</refresh_rate>\n    </resolution>\n"
+        ));
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<vdd_settings>\n  <monitors>\n    <count>{count}</count>\n  </monitors>\n  <!--{comment}-->\n  <resolutions>\n{entries}  </resolutions>\n</vdd_settings>\n"
+    )
+}
+
+/// UTF-8 BOM + CRLF + 同行重复 `<resolution>` 兄弟节点 + 相邻重复默认项必须产出合法 XML、完成去重并严格封顶。
+#[test]
+fn xml_patch_bom_crlf_inline_siblings_and_adjacent_duplicate_defaults() -> TestResult {
+    let inline = |w: u32, h: u32, hz: u16| {
+        format!(
+            "<resolution><width>{w}</width><height>{h}</height><refresh_rate>{hz}</refresh_rate></resolution>"
+        )
+    };
+    let mut res_lines = String::new();
+    // 首位非默认，紧随两个相邻重复默认项，且同一行内夹带重复兄弟条目。
+    res_lines.push_str(&format!(
+        "    {} {} {}\r\n",
+        inline(2560, 1440, 120),
+        inline(1920, 1080, 60),
+        inline(1920, 1080, 60),
+    ));
+    for idx in 0..17u32 {
+        let w = 1200 + idx * 32;
+        let h = 700 + idx * 20;
+        res_lines.push_str(&format!(
+            "    {} {}\r\n",
+            inline(w, h, 60),
+            inline(w, h, 60),
+        ));
+    }
+    let input = format!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<vdd_settings>\r\n  <monitors>\r\n    <count>0</count>\r\n  </monitors>\r\n  <resolutions>\r\n{res_lines}  </resolutions>\r\n</vdd_settings>\r\n"
+    );
+
+    let patched = patch_mtt_vdd_settings_xml(&input, 2)?;
+    assert!(patched.starts_with('\u{feff}'), "UTF-8 BOM 必须保留");
+    assert!(
+        !patched.replace("\r\n", "").contains('\n'),
+        "CRLF 文档不得混入裸 LF"
+    );
+    assert_eq!(parse_mtt_vdd_settings_count(&patched)?, 2);
+
+    let modes = parse_resolutions(&patched)?;
+    assert_eq!(modes.len(), MTT_VDD_MAX_RESOLUTIONS);
+    assert_eq!(modes[0], (1920, 1080, 60));
+    let unique: std::collections::HashSet<_> = modes.iter().copied().collect();
+    assert_eq!(unique.len(), modes.len(), "去重后不得存在重复三元组");
+    assert!(modes.contains(&(2560, 1440, 120)));
+    assert_eq!(
+        patched,
+        patch_mtt_vdd_settings_xml(&patched, 2)?,
+        "BOM+CRLF+内联节点补丁结果必须幂等"
+    );
+    Ok(())
+}
+
+/// 恰好 16、17 与 >16 条唯一模式时，同分辨率不同刷新率（如 2560x1440@60 与 @120）必须作为独立元组处理。
+#[test]
+fn xml_patch_caps_16_17_and_more_distinguishing_refresh_rates() -> TestResult {
+    let mut base: Vec<(u32, u32, u16)> =
+        vec![(1920, 1080, 60), (2560, 1440, 60), (2560, 1440, 120)];
+    for idx in 0..17u32 {
+        base.push((1200 + idx * 32, 700 + idx * 20, 60));
+    }
+
+    // 恰好 16 条唯一模式（包含 2560x1440@60 与 @120）：零改动保留。
+    let exact_16 = build_resolutions_xml(1, &base[..16], "");
+    let patched_16 = patch_mtt_vdd_settings_xml(&exact_16, 1)?;
+    assert_eq!(patched_16, exact_16);
+    assert_eq!(parse_resolutions(&patched_16)?, base[..16]);
+
+    // 恰好 17 条唯一模式：裁剪到 16 并淘汰第 17 条，同宽高双刷新率均保留。
+    let exact_17 = build_resolutions_xml(1, &base[..17], "");
+    let patched_17 = patch_mtt_vdd_settings_xml(&exact_17, 1)?;
+    let parsed_17 = parse_resolutions(&patched_17)?;
+    assert_eq!(parsed_17, base[..16]);
+    assert!(!parsed_17.contains(&base[16]));
+
+    // 20 条唯一模式且高刷版 `2560x1440@120` 位于尾部：作为 requested_mode 时必须与 `@60` 共存。
+    let mut over_16 = vec![(1920, 1080, 60), (2560, 1440, 60)];
+    for idx in 0..17u32 {
+        over_16.push((1200 + idx * 32, 700 + idx * 20, 60));
+    }
+    over_16.push((2560, 1440, 120));
+    assert_eq!(over_16.len(), 20);
+    let over_xml = build_resolutions_xml(1, &over_16, "");
+    let patched_over = patch_mtt_vdd_settings_xml_with_mode(&over_xml, 1, Some((2560, 1440, 120)))?;
+    let parsed_over = parse_resolutions(&patched_over)?;
+    assert_eq!(parsed_over.len(), 16);
+    assert_eq!(parsed_over[0], (1920, 1080, 60));
+    assert_eq!(
+        parsed_over
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        16
+    );
+    assert!(parsed_over.contains(&(2560, 1440, 60)));
+    assert!(parsed_over.contains(&(2560, 1440, 120)));
+    Ok(())
+}
+
+/// 接近 1 MiB 的 XML 在插入默认项与请求模式后瞬时超过 1 MiB，但去重裁剪回 16 条后降回上限内，必须成功返回。
+#[test]
+fn xml_patch_near_1mib_transient_overflow_shrinks_under_limit() -> TestResult {
+    let modes: Vec<(u32, u32, u16)> = (0..20u32)
+        .map(|idx| (1200 + idx * 32, 700 + idx * 20, 60))
+        .collect();
+    let sample = build_resolutions_xml(0, &modes, "");
+    let mut with_two_inserted = vec![(1920, 1080, 60), (1728, 1080, 120)];
+    with_two_inserted.extend_from_slice(&modes);
+    let inserted_bytes = build_resolutions_xml(1, &with_two_inserted, "").len() - sample.len();
+    // 预留 64 字节余量，并显式断言插入默认项与请求模式后的瞬时长度必定超出 1 MiB。
+    let target_len = MTT_VDD_MAX_XML_BYTES as usize - 64;
+    assert!(
+        target_len + inserted_bytes > MTT_VDD_MAX_XML_BYTES as usize,
+        "测试夹具必须真实触发瞬时超 1 MiB"
+    );
+    let pad_len = target_len - sample.len();
+    let near = build_resolutions_xml(0, &modes, &"x".repeat(pad_len));
+    assert_eq!(near.len(), target_len);
+    assert!(!modes.contains(&(1920, 1080, 60)));
+    assert!(!modes.contains(&(1728, 1080, 120)));
+
+    let patched = patch_mtt_vdd_settings_xml_with_mode(&near, 1, Some((1728, 1080, 120)))?;
+    assert!(patched.len() as u64 <= MTT_VDD_MAX_XML_BYTES);
+    let parsed = parse_resolutions(&patched)?;
+    assert_eq!(parsed.len(), MTT_VDD_MAX_RESOLUTIONS);
+    assert_eq!(parsed[0], (1920, 1080, 60));
+    assert!(parsed.contains(&(1728, 1080, 120)));
+    assert_eq!(parse_mtt_vdd_settings_count(&patched)?, 1);
+    Ok(())
+}
+
+/// 直接验证 `patch_mtt_vdd_settings_xml_with_protected_modes`：
+/// - 尾部受保护模式在插入新请求模式触发裁剪时必须存活，改由其前面的非保护条目让位；
+/// - `protected_modes` 自身含重复项或与 `requested_mode` 重合时均保持唯一无冲突；
+/// - 当默认项 + 请求项 + 受保护项本身已超过上限时，有意全部保留以免误淘汰活跃槽位。
+#[test]
+fn xml_patch_with_protected_modes_survives_eviction_and_keeps_over_cap_protected() -> TestResult {
+    let mut modes: Vec<(u32, u32, u16)> = vec![(1920, 1080, 60)];
+    for idx in 0..13u32 {
+        modes.push((1200 + idx * 32, 700 + idx * 20, 60));
+    }
+    let tail_a = (3008, 1692, 90);
+    let tail_b = (3840, 2160, 120);
+    modes.push(tail_a);
+    modes.push(tail_b);
+    assert_eq!(modes.len(), MTT_VDD_MAX_RESOLUTIONS);
+    let evicted_candidate = modes[13];
+
+    let xml = build_resolutions_xml(1, &modes, "");
+    let patched = patch_mtt_vdd_settings_xml_with_protected_modes(
+        &xml,
+        2,
+        Some((1728, 1080, 120)),
+        &[tail_a, tail_a, tail_b],
+    )?;
+    let parsed = parse_resolutions(&patched)?;
+    assert_eq!(parsed.len(), MTT_VDD_MAX_RESOLUTIONS);
+    assert_eq!(parsed[0], (1920, 1080, 60));
+    assert_eq!(parsed[1], (1728, 1080, 120));
+    assert!(parsed.contains(&tail_a));
+    assert!(parsed.contains(&tail_b));
+    assert!(!parsed.contains(&evicted_candidate));
+
+    // requested_mode 与某个受保护模式相同时保持零改动幂等（无重复插入）。
+    let same_mode_patched =
+        patch_mtt_vdd_settings_xml_with_protected_modes(&xml, 2, Some(tail_a), &[tail_a, tail_b])?;
+    let same_mode_parsed = parse_resolutions(&same_mode_patched)?;
+    assert_eq!(same_mode_parsed, modes);
+
+    // 受保护模式自身存在重复时仍只保留首项。
+    let mut with_dup = modes.clone();
+    with_dup.push(tail_a);
+    let dup_xml = build_resolutions_xml(1, &with_dup, "");
+    let dup_patched = patch_mtt_vdd_settings_xml_with_protected_modes(
+        &dup_xml,
+        2,
+        Some((1728, 1080, 120)),
+        &[tail_a, tail_b],
+    )?;
+    let dup_parsed = parse_resolutions(&dup_patched)?;
+    assert_eq!(dup_parsed.len(), MTT_VDD_MAX_RESOLUTIONS);
+    assert_eq!(dup_parsed.iter().filter(|&&m| m == tail_a).count(), 1);
+
+    // 若默认项 + 请求项 + 受保护项全部互异且本身已超 16 条，有意全部保留以免误淘汰活跃槽位。
+    let extra_protected: Vec<(u32, u32, u16)> = (0..16u32)
+        .map(|idx| (1600 + idx * 40, 900 + idx * 20, 75))
+        .collect();
+    let mut all_protected = vec![(1920, 1080, 60)];
+    all_protected.extend_from_slice(&extra_protected);
+    let over_xml = build_resolutions_xml(16, &all_protected, "");
+    let over_patched = patch_mtt_vdd_settings_xml_with_protected_modes(
+        &over_xml,
+        17,
+        Some((2220, 1080, 120)),
+        &extra_protected,
+    )?;
+    let over_parsed = parse_resolutions(&over_patched)?;
+    assert_eq!(over_parsed.len(), 18);
+    assert_eq!(over_parsed[0], (1920, 1080, 60));
+    assert_eq!(over_parsed[1], (2220, 1080, 120));
+    assert_eq!(&over_parsed[2..], extra_protected.as_slice());
     Ok(())
 }
