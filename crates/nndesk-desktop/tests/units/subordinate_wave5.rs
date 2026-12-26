@@ -8216,3 +8216,443 @@ async fn n13_virtual_display_remap_retires_stale_pending_explicit_selection() {
     drop(viewer_ep);
     drop(host_ep);
 }
+
+/// B8.8 回归：ABR `Confirmed` 与 `Exhausted` 终态结算在等待 `runner_op_lock` 期间
+/// 若遇到运行期恢复重编号推进或运行器实例替换，必须放弃发布/回退并保留恢复事件 intact。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b8_8_abr_terminal_settlement_skips_when_runtime_recovery_or_runner_advances_behind_lock() {
+    use nndesk_application::ControlMessage;
+
+    struct FixedDisplayCapturer(u16);
+    impl ScreenCapturer for FixedDisplayCapturer {
+        fn displays(&self) -> Result<Vec<DisplayInfo>, AppError> {
+            Ok(vec![
+                desktop_make_named_display_info(0, r"\\.\DISPLAY1", 1920, 1080, 0),
+                desktop_make_named_display_info(1, r"\\.\DISPLAY2", 1280, 720, 1920),
+            ])
+        }
+        fn select_display(&mut self, display_id: u16) -> Result<(), AppError> {
+            self.0 = display_id;
+            Ok(())
+        }
+        fn capture_next(&mut self, _timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
+            let width = 64u32;
+            let height = 64u32;
+            let stride = width * 4;
+            Ok(CaptureOutcome::Frame(CapturedFrame {
+                display_id: self.0,
+                width,
+                height,
+                stride,
+                pixel_format: PixelFormat::Bgra8,
+                capture_timestamp_us: 1_000,
+                dirty_rects: Vec::new(),
+                data: vec![64; (stride * height) as usize],
+                cursor: None,
+            }))
+        }
+    }
+
+    // 子用例 A：Confirmed + 锁内并发推进恢复 0 -> 1（A 从 0 变为 1，C 在 0）。
+    {
+        let (
+            orchestrator,
+            sid,
+            host_ep,
+            viewer_ep,
+            peers,
+            webrtc_slot,
+            primary_runner,
+            streams,
+            _selected,
+            actual_frame_display_id,
+        ) = setup_desktop_b8_session(
+            vec![
+                desktop_make_named_descriptor(0, r"\\.\DISPLAY1", 1920, 1080, 0),
+                desktop_make_named_descriptor(1, r"\\.\DISPLAY2", 2560, 1440, 1920),
+            ],
+            0,
+            Some(Arc::new(|| {
+                vec![
+                    desktop_make_named_display_info(0, r"\\.\DISPLAY2", 2560, 1440, 1920),
+                    desktop_make_named_display_info(1, r"\\.\DISPLAY1", 1920, 1080, 0),
+                ]
+            })),
+        )
+        .await;
+        let (observed_instance_id, observed_gen) = {
+            let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
+            let r = guard.as_ref().expect("runner");
+            (r.instance_id(), r.runtime_recovery_generation())
+        };
+        assert_eq!(observed_gen, 0);
+        let baseline = orchestrator
+            .runtime_recovery_baseline(sid)
+            .expect("baseline");
+        assert_eq!(baseline.active_display_id, 0);
+        assert!(!baseline.has_pending_explicit_selection);
+
+        let runner_op_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let barrier = runner_op_lock.lock().await;
+        let lock_bg = Arc::clone(&runner_op_lock);
+        let orch_bg = Arc::clone(&orchestrator);
+        let runner_bg = Arc::clone(&primary_runner);
+        let streams_bg = streams.clone();
+        let slot_bg = webrtc_slot.clone();
+        let peer_bg = Arc::clone(&peers.host);
+        let confirm_task = tokio::spawn(async move {
+            crate::host_pumps::run_locked_abr_display_switch_confirmed(
+                crate::host_pumps::AbrSwitchConfirmArgs {
+                    runner_op_lock: &lock_bg,
+                    orchestrator: &orch_bg,
+                    session_id: sid,
+                    media_runner: &runner_bg,
+                    streams: &streams_bg,
+                    webrtc_slot: &slot_bg,
+                    peer: &peer_bg,
+                },
+                0,
+                observed_instance_id,
+                observed_gen,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !confirm_task.is_finished(),
+            "Confirmed 结算必须阻塞等待 runner_op_lock"
+        );
+
+        *actual_frame_display_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = 1;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while primary_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .expect("runner")
+            .active_display_id()
+            != 1
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let bumped_gen = primary_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .expect("runner")
+            .publish_runtime_display_recovery(0, 1, r"\\.\DISPLAY1");
+        assert_eq!(bumped_gen, 1);
+
+        drop(barrier);
+        let settled = confirm_task.await.expect("confirm_task joined");
+        assert!(!settled, "锁内恢复推进后 Confirmed 结算必须返回 false");
+        assert_eq!(orchestrator.active_display_id(sid), Some(0));
+        assert!(
+            primary_runner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .expect("runner")
+                .peek_runtime_display_recovery()
+                .is_some(),
+            "A 的恢复事件 0 -> 1 必须保持 intact"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), peers.viewer.recv_control())
+                .await
+                .is_err(),
+            "过期 Confirmed 结算不得向观看端发送 NegotiateStream"
+        );
+
+        let injector_updates = Arc::new(Mutex::new(Vec::new()));
+        let injector: Arc<Mutex<Box<dyn nndesk_application::ports::media::InputInjector>>> =
+            Arc::new(Mutex::new(Box::new(DesktopRecordingTopologyInjector {
+                updates: Arc::clone(&injector_updates),
+            })));
+        let (init_gen, _) = orchestrator.displays_with_generation();
+        let mut sync_state = nndesk_application::SessionTopologySyncState::new(init_gen);
+        let cancel = CancellationToken::new();
+        let mut pending_neg = None;
+        let mut last_active = orchestrator.active_display_id(sid);
+        let mut pending = Some(0u16);
+        let mut retries = 0u8;
+        let reconciled = crate::host_pumps::run_locked_runtime_display_recovery_reconcile(
+            crate::host_pumps::RuntimeDisplayRecoveryReconcileArgs {
+                runner_op_lock: &runner_op_lock,
+                orchestrator: &orchestrator,
+                session_id: sid,
+                media_runner: &primary_runner,
+                streams: &streams,
+                webrtc_slot: &webrtc_slot,
+                peer: &peers.host,
+                sync_state: &mut sync_state,
+                injector: &injector,
+                allow_live_enumerate: false,
+                cancel: &cancel,
+                pending_recovery_negotiation: &mut pending_neg,
+            },
+            &mut last_active,
+            &mut pending,
+            &mut retries,
+        )
+        .await;
+        assert!(reconciled);
+        assert_eq!(orchestrator.active_display_id(sid), Some(1));
+        assert!(
+            primary_runner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .expect("runner")
+                .peek_runtime_display_recovery()
+                .is_none(),
+            "对账完成后恢复事件必须被清空"
+        );
+        assert!(
+            !streams.primary_cursor_route_needs_recovery(1),
+            "光标路由必须已收敛至 A(1)"
+        );
+        {
+            let updates = injector_updates.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(updates.len(), 1);
+            let d1 = updates[0].iter().find(|d| d.id == 1).expect("inj d1");
+            assert_eq!(d1.name, r"\\.\DISPLAY1");
+            assert_eq!((d1.width, d1.height), (1920, 1080));
+        }
+        let mut saw_topo = false;
+        let mut saw_neg = None;
+        for _ in 0..2 {
+            match tokio::time::timeout(Duration::from_secs(2), peers.viewer.recv_control())
+                .await
+                .expect("recv control timeout")
+                .expect("recv control err")
+            {
+                Some(ControlMessage::DisplayTopology(list)) => {
+                    let d1 = list.iter().find(|d| d.id == 1).expect("topo d1");
+                    assert_eq!(d1.name, r"\\.\DISPLAY1");
+                    assert_eq!((d1.width, d1.height), (1920, 1080));
+                    saw_topo = true;
+                }
+                Some(ControlMessage::NegotiateStream(neg)) => {
+                    saw_neg = Some(neg);
+                }
+                other => panic!("意外控制消息：{other:?}"),
+            }
+        }
+        assert!(saw_topo);
+        let neg = saw_neg.expect("expected NegotiateStream for A(1)");
+        assert_eq!((neg.display_id, neg.width, neg.height), (1, 1920, 1080));
+
+        let maybe_runner = primary_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(r) = maybe_runner {
+            stop_runner(r).await;
+        }
+        peers.close().await;
+        let _ = orchestrator
+            .disconnect_session(
+                sid,
+                "done",
+                ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+            )
+            .await;
+        drop(viewer_ep);
+        drop(host_ep);
+    }
+
+    // 子用例 B：Exhausted + 锁内并发推进恢复 1 -> 2 以及运行器实例替换。
+    {
+        let (
+            orchestrator,
+            sid,
+            host_ep,
+            viewer_ep,
+            peers,
+            webrtc_slot,
+            primary_runner,
+            streams,
+            _selected,
+            actual_frame_display_id,
+        ) = setup_desktop_b8_session(
+            vec![
+                desktop_make_named_descriptor(0, r"\\.\DISPLAY1", 1920, 1080, 0),
+                desktop_make_named_descriptor(1, r"\\.\DISPLAY2", 1280, 720, 1920),
+                desktop_make_named_descriptor(2, r"\\.\DISPLAY3", 2560, 1440, 3200),
+            ],
+            1,
+            None,
+        )
+        .await;
+        let (old_instance_id, initial_gen) = {
+            let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
+            let r = guard.as_ref().expect("runner1");
+            (r.instance_id(), r.runtime_recovery_generation())
+        };
+        let baseline = orchestrator
+            .runtime_recovery_baseline(sid)
+            .expect("baseline");
+        assert_eq!(baseline.active_display_id, 0);
+        assert!(!baseline.has_pending_explicit_selection);
+
+        let runner_op_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let barrier = runner_op_lock.lock().await;
+        let lock_bg = Arc::clone(&runner_op_lock);
+        let orch_bg = Arc::clone(&orchestrator);
+        let runner_bg = Arc::clone(&primary_runner);
+        let streams_bg = streams.clone();
+        let slot_bg = webrtc_slot.clone();
+        let peer_bg = Arc::clone(&peers.host);
+        let exhaust_task = tokio::spawn(async move {
+            crate::host_pumps::run_locked_abr_display_switch_exhausted(
+                crate::host_pumps::AbrSwitchConfirmArgs {
+                    runner_op_lock: &lock_bg,
+                    orchestrator: &orch_bg,
+                    session_id: sid,
+                    media_runner: &runner_bg,
+                    streams: &streams_bg,
+                    webrtc_slot: &slot_bg,
+                    peer: &peer_bg,
+                },
+                0,
+                old_instance_id,
+                initial_gen,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !exhaust_task.is_finished(),
+            "Exhausted 回退必须阻塞等待 runner_op_lock"
+        );
+
+        *actual_frame_display_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = 2;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while primary_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .expect("runner1")
+            .active_display_id()
+            != 2
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let bumped_gen = primary_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .expect("runner1")
+            .publish_runtime_display_recovery(1, 2, r"\\.\DISPLAY2");
+        assert_eq!(bumped_gen, initial_gen + 1);
+
+        drop(barrier);
+        let rolled_back = exhaust_task.await.expect("exhaust_task joined");
+        assert!(!rolled_back, "锁内恢复推进后 Exhausted 回退必须返回 false");
+        assert_eq!(orchestrator.active_display_id(sid), Some(0));
+        assert!(
+            primary_runner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .expect("runner1")
+                .peek_runtime_display_recovery()
+                .is_some(),
+            "恢复事件 1 -> 2 必须保持 intact"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), peers.viewer.recv_control())
+                .await
+                .is_err(),
+            "过期 Exhausted 回退不得向观看端发送 NegotiateStream"
+        );
+
+        let current_gen = {
+            let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
+            let r = guard.as_ref().expect("runner1");
+            assert!(r.clear_runtime_display_recovery_if_generation(bumped_gen));
+            r.runtime_recovery_generation()
+        };
+        let replace_guard = runner_op_lock.lock().await;
+        let runner2 = spawn_boxed_runner(
+            Box::new(FixedDisplayCapturer(1)),
+            Wave5Encoder {
+                codec: VideoCodecKind::H264,
+                hardware: false,
+                keyframe_pending: false,
+                keyframe_requests: Arc::new(AtomicUsize::new(0)),
+                configurations: Arc::new(Mutex::new(Vec::new())),
+            },
+            1,
+        );
+        assert_ne!(runner2.instance_id(), old_instance_id);
+        let old_runner = primary_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replace(runner2);
+        {
+            let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
+            streams
+                .attach_primary_runner(guard.as_ref().expect("runner2"), 0)
+                .expect("attach runner2");
+        }
+        drop(replace_guard);
+        if let Some(r) = old_runner {
+            stop_runner(r).await;
+        }
+
+        let rolled_back_after_replace = crate::host_pumps::run_locked_abr_display_switch_exhausted(
+            crate::host_pumps::AbrSwitchConfirmArgs {
+                runner_op_lock: &runner_op_lock,
+                orchestrator: &orchestrator,
+                session_id: sid,
+                media_runner: &primary_runner,
+                streams: &streams,
+                webrtc_slot: &webrtc_slot,
+                peer: &peers.host,
+            },
+            0,
+            old_instance_id,
+            current_gen,
+        )
+        .await;
+        assert!(
+            !rolled_back_after_replace,
+            "运行器实例替换后旧实例 Exhausted 回退必须返回 false"
+        );
+        assert_eq!(orchestrator.active_display_id(sid), Some(0));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), peers.viewer.recv_control())
+                .await
+                .is_err(),
+            "运行器实例替换后不得向观看端发送过期 NegotiateStream"
+        );
+
+        let maybe_runner = primary_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(r) = maybe_runner {
+            stop_runner(r).await;
+        }
+        peers.close().await;
+        let _ = orchestrator
+            .disconnect_session(
+                sid,
+                "done",
+                ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+            )
+            .await;
+        drop(viewer_ep);
+        drop(host_ep);
+    }
+}

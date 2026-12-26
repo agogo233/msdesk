@@ -23,7 +23,8 @@ pub use running::{
 #[cfg(test)]
 pub(crate) use subordinate::{
     AbrSwitchConfirmArgs, RuntimeDisplayRecoveryReconcileArgs,
-    run_locked_abr_display_switch_confirm, run_locked_runtime_display_recovery_reconcile,
+    run_locked_abr_display_switch_confirm, run_locked_abr_display_switch_confirmed,
+    run_locked_abr_display_switch_exhausted, run_locked_runtime_display_recovery_reconcile,
 };
 
 /// 待重试的运行期显示恢复协商状态：绑定运行器实例、恢复代次、设备身份、拓扑代际与显式切屏修订号，

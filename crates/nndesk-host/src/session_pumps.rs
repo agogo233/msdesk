@@ -21,7 +21,8 @@ pub(crate) use fatal::spawn_host_media_fatal_watcher;
 #[cfg(test)]
 pub(crate) use media::{
     AbrSwitchConfirmArgs, PendingRecoveryNegotiation, RuntimeDisplayRecoveryReconcileArgs,
-    run_locked_abr_display_switch_confirm, run_locked_runtime_display_recovery_reconcile,
+    run_locked_abr_display_switch_confirm, run_locked_abr_display_switch_confirmed,
+    run_locked_abr_display_switch_exhausted, run_locked_runtime_display_recovery_reconcile,
 };
 use media::{
     AbrTaskArgs, TopologyDriftSync, spawn_abr_task, spawn_audio_tx_task, spawn_cursor_publisher,

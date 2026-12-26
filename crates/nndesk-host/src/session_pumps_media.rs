@@ -1265,6 +1265,208 @@ pub(crate) async fn run_locked_abr_display_switch_confirm(
     }
 }
 
+/// 在持有 `runner_op_lock` 下复核运行器实例、运行期恢复代次、无待消费恢复事件、
+/// 实时采集显示 ID 与显式切屏围栏后，才发布 ABR `Confirmed` 终态结算。
+///
+/// 约束：获取锁后若运行器已替换、恢复事件待消费、恢复代次已推进、实时显示 ID 已偏离或编排器已出现
+/// 显式切屏排队/目标切换，立即放弃结算且不触碰编排器、恢复事件或向观看端发送过期 `NegotiateStream`。
+pub(crate) async fn run_locked_abr_display_switch_confirmed(
+    args: AbrSwitchConfirmArgs<'_>,
+    confirmed_display: u16,
+    observed_runner_instance_id: u64,
+    observed_recovery_generation: u64,
+) -> bool {
+    let _runner_guard = args.runner_op_lock.lock().await;
+    let snapshot = {
+        let guard = args.media_runner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.as_ref().map(|runner| {
+            let (event, live_gen, live_active_id) = runner.snapshot_runtime_display_recovery();
+            (
+                runner.instance_id(),
+                event.is_some(),
+                live_gen,
+                live_active_id,
+            )
+        })
+    };
+    let Some((live_instance_id, has_pending_recovery, live_gen, live_active_id)) = snapshot else {
+        debug!(
+            session_id = %args.session_id,
+            confirmed_display,
+            observed_runner_instance_id,
+            observed_recovery_generation,
+            "无头被控端 ABR Confirmed 终态结算获得 runner_op_lock 后运行器已缺失，跳过发布"
+        );
+        return false;
+    };
+    if live_instance_id != observed_runner_instance_id
+        || has_pending_recovery
+        || live_gen != observed_recovery_generation
+        || live_active_id != confirmed_display
+    {
+        debug!(
+            session_id = %args.session_id,
+            confirmed_display,
+            observed_runner_instance_id,
+            live_instance_id,
+            observed_recovery_generation,
+            live_gen,
+            has_pending_recovery,
+            live_active_id,
+            "无头被控端 ABR Confirmed 终态结算检测到运行器实例、恢复代次或实时显示 ID 变化，跳过发布"
+        );
+        return false;
+    }
+    let Some(baseline) = args.orchestrator.runtime_recovery_baseline(args.session_id) else {
+        debug!(
+            session_id = %args.session_id,
+            confirmed_display,
+            "无头被控端 ABR Confirmed 终态结算获得 runner_op_lock 前会话已结束，跳过发布"
+        );
+        return false;
+    };
+    if baseline.has_pending_explicit_selection || baseline.active_display_id != confirmed_display {
+        debug!(
+            session_id = %args.session_id,
+            confirmed_display,
+            active_display_id = baseline.active_display_id,
+            has_pending_explicit_selection = baseline.has_pending_explicit_selection,
+            "无头被控端 ABR Confirmed 终态结算受显式切屏围栏或目标变更阻断，跳过发布"
+        );
+        return false;
+    }
+    if let Some(latest_neg) = args
+        .orchestrator
+        .confirm_abr_display_if_no_pending_explicit(
+            args.session_id,
+            confirmed_display,
+            confirmed_display,
+        )
+    {
+        let msg = ControlMessage::NegotiateStream(latest_neg);
+        let _ = args
+            .webrtc_slot
+            .send_control_prefer_p2p(args.peer, &msg)
+            .await;
+        true
+    } else {
+        false
+    }
+}
+
+/// 在持有 `runner_op_lock` 下复核运行器实例、运行期恢复代次、无待消费恢复事件
+/// 与显式切屏围栏后，才执行 ABR `Exhausted` 逻辑回退，避免覆盖并发推进的恢复事件。
+///
+/// 约束：获取锁后必须复用同一 `runner` 锁内快照复核实例 ID、无待消费恢复事件与恢复代次，
+/// 任一推进即放弃回退且不触碰恢复事件；发回退 `NegotiateStream` 前再次确认编排器未出现显式切屏排队。
+pub(crate) async fn run_locked_abr_display_switch_exhausted(
+    args: AbrSwitchConfirmArgs<'_>,
+    target_display: u16,
+    observed_runner_instance_id: u64,
+    observed_recovery_generation: u64,
+) -> bool {
+    let _runner_guard = args.runner_op_lock.lock().await;
+    let snapshot = {
+        let guard = args.media_runner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.as_ref().map(|runner| {
+            let (event, live_gen, live_active_id) = runner.snapshot_runtime_display_recovery();
+            (
+                runner.instance_id(),
+                event.is_some(),
+                live_gen,
+                live_active_id,
+            )
+        })
+    };
+    let Some((live_instance_id, has_pending_recovery, live_gen, live_active_id)) = snapshot else {
+        debug!(
+            session_id = %args.session_id,
+            display_id = target_display,
+            observed_runner_instance_id,
+            observed_recovery_generation,
+            "无头被控端 ABR Exhausted 终态回退获得 runner_op_lock 后运行器已缺失，跳过回退"
+        );
+        return false;
+    };
+    if live_instance_id != observed_runner_instance_id
+        || has_pending_recovery
+        || live_gen != observed_recovery_generation
+    {
+        debug!(
+            session_id = %args.session_id,
+            display_id = target_display,
+            observed_runner_instance_id,
+            live_instance_id,
+            observed_recovery_generation,
+            live_gen,
+            has_pending_recovery,
+            live_active_id,
+            "无头被控端 ABR Exhausted 终态回退检测到运行器实例或恢复代次变化，跳过回退"
+        );
+        return false;
+    }
+    let Some(baseline) = args.orchestrator.runtime_recovery_baseline(args.session_id) else {
+        debug!(
+            session_id = %args.session_id,
+            display_id = target_display,
+            "无头被控端 ABR Exhausted 终态回退获得 runner_op_lock 前会话已结束，跳过回退"
+        );
+        return false;
+    };
+    if baseline.has_pending_explicit_selection || baseline.active_display_id != target_display {
+        debug!(
+            session_id = %args.session_id,
+            display_id = target_display,
+            active_display_id = baseline.active_display_id,
+            has_pending_explicit_selection = baseline.has_pending_explicit_selection,
+            "无头被控端 ABR Exhausted 终态回退受显式切屏围栏或目标变更阻断，跳过回退"
+        );
+        return false;
+    }
+    if let Some(restored_neg) = args
+        .orchestrator
+        .reconcile_abr_display_if_no_pending_explicit(
+            args.session_id,
+            target_display,
+            live_active_id,
+        )
+    {
+        if args
+            .orchestrator
+            .runtime_recovery_baseline(args.session_id)
+            .is_some_and(|b| {
+                !b.has_pending_explicit_selection && b.active_display_id == restored_neg.display_id
+            })
+            && let Some(latest_neg) = args
+                .orchestrator
+                .session_negotiated_if_active_display(args.session_id, restored_neg.display_id)
+        {
+            let msg = ControlMessage::NegotiateStream(latest_neg);
+            let _ = args
+                .webrtc_slot
+                .send_control_prefer_p2p(args.peer, &msg)
+                .await;
+        }
+        tracing::warn!(
+            session_id = %args.session_id,
+            display_id = target_display,
+            actual_display_id = live_active_id,
+            max_retries = MAX_DISPLAY_SWITCH_RETRIES,
+            "无头被控端切屏重试耗尽仍未确认，已回退逻辑目标至实际主屏并停止重发"
+        );
+        true
+    } else {
+        tracing::warn!(
+            session_id = %args.session_id,
+            display_id = target_display,
+            actual_display_id = live_active_id,
+            max_retries = MAX_DISPLAY_SWITCH_RETRIES,
+            "无头被控端切屏重试耗尽仍未确认，跳过回退（可能已被更新切屏取代）"
+        );
+        false
+    }
+}
+
 /// 复用 250ms ABR 循环重试拓扑探测，保留漂移设备身份，避免旧帧阻塞拔屏后的输入恢复。
 ///
 /// 设计约束：启动、切屏及每次码率决策落地后，均通过 `rebalance_with_peer` 将编码端
@@ -1380,7 +1582,8 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                                 pending_display_switch = Some(target);
                             }
                             if let Some(target_display) = pending_display_switch
-                                && let Some(runner) = runner_guard.as_ref()
+                                && let (Some((runner_instance_id, live_active_display_id)), Some(runner)) =
+                                    (current_runner, runner_guard.as_ref())
                             {
                                 let action = if cursor_route_diverged
                                     && display_switch_retries < MAX_DISPLAY_SWITCH_RETRIES
@@ -1390,7 +1593,7 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                                     DisplaySwitchAction::Send
                                 } else {
                                     display_switch_action(
-                                        runner.active_display_id(),
+                                        live_active_display_id,
                                         target_display,
                                         display_switch_retries,
                                     )
@@ -1398,11 +1601,12 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                                 match action {
                                     DisplaySwitchAction::Confirmed => {
                                         runner.request_idr();
-                                        confirmed_display_to_publish = Some(target_display);
+                                        confirmed_display_to_publish =
+                                            Some((target_display, runner_instance_id));
                                     }
                                     DisplaySwitchAction::Exhausted => {
                                         rollback_target =
-                                            Some((target_display, runner.active_display_id()));
+                                            Some((target_display, runner_instance_id));
                                     }
                                     DisplaySwitchAction::Send => {
                                         switch_to_confirm = Some(target_display);
@@ -1421,9 +1625,9 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                             }
                             request_primary_idr_next_tick = false;
                         }
-                        let effective_primary_id = runner_guard.as_ref().map_or_else(
+                        let effective_primary_id = current_runner.map_or_else(
                             || current_active.unwrap_or(0),
-                            HostMediaRunner::active_display_id,
+                            |(_, live_active_display_id)| live_active_display_id,
                         );
                         let (is_deferred_recovery, captured_dims) = runner_guard
                             .as_ref()
@@ -1435,78 +1639,41 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                             });
                         (is_deferred_recovery, captured_dims, effective_primary_id)
                     };
-                    if let Some(confirmed_display) = confirmed_display_to_publish {
-                        let _runner_guard = runner_op_lock.lock().await;
-                        let actual_display_id = media_runner
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .as_ref()
-                            .map(HostMediaRunner::active_display_id);
-                        if let Some(actual_display_id) = actual_display_id
-                            && let Some(latest_neg) = drift_sync
-                                .orchestrator
-                                .confirm_abr_display_if_no_pending_explicit(
-                                    drift_sync.session_id,
-                                    confirmed_display,
-                                    actual_display_id,
-                                )
-                        {
-                            let msg = ControlMessage::NegotiateStream(latest_neg);
-                            let _ = webrtc_slot.send_control_prefer_p2p(&peer, &msg).await;
-                        }
+                    if let Some((confirmed_display, observed_runner_instance_id)) =
+                        confirmed_display_to_publish
+                    {
+                        let _ = run_locked_abr_display_switch_confirmed(
+                            AbrSwitchConfirmArgs {
+                                runner_op_lock: &runner_op_lock,
+                                orchestrator: &drift_sync.orchestrator,
+                                session_id: drift_sync.session_id,
+                                media_runner: &media_runner,
+                                streams: &streams,
+                                webrtc_slot: &webrtc_slot,
+                                peer: &peer,
+                            },
+                            confirmed_display,
+                            observed_runner_instance_id,
+                            observed_recovery_generation,
+                        )
+                        .await;
                     }
-                    if let Some((target_display, initial_actual_id)) = rollback_target {
-                        let _runner_guard = runner_op_lock.lock().await;
-                        let actual_display_id = media_runner
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .as_ref()
-                            .map_or(initial_actual_id, HostMediaRunner::active_display_id);
-                        let has_pending_explicit = drift_sync
-                            .orchestrator
-                            .runtime_recovery_baseline(drift_sync.session_id)
-                            .is_some_and(|b| b.has_pending_explicit_selection);
-                        if has_pending_explicit {
-                            debug!(
-                                session_id = %drift_sync.session_id,
-                                display_id = target_display,
-                                actual_display_id,
-                                "无头被控端 ABR 切屏重试耗尽，但检测到排队中的显式切屏请求，跳过回退以保护 pending 围栏"
-                            );
-                        } else if let Some(restored_neg) = drift_sync
-                            .orchestrator
-                            .reconcile_abr_display_if_no_pending_explicit(
-                                drift_sync.session_id,
-                                target_display,
-                                actual_display_id,
-                            )
-                        {
-                            if let Some(latest_neg) = drift_sync
-                                .orchestrator
-                                .session_negotiated_if_active_display(
-                                    drift_sync.session_id,
-                                    restored_neg.display_id,
-                                )
-                            {
-                                let msg = ControlMessage::NegotiateStream(latest_neg);
-                                let _ = webrtc_slot.send_control_prefer_p2p(&peer, &msg).await;
-                            }
-                            tracing::warn!(
-                                session_id = %drift_sync.session_id,
-                                display_id = target_display,
-                                actual_display_id,
-                                max_retries = MAX_DISPLAY_SWITCH_RETRIES,
-                                "无头被控端切屏重试耗尽仍未确认，已回退逻辑目标至实际主屏并停止重发"
-                            );
-                        } else {
-                            tracing::warn!(
-                                session_id = %drift_sync.session_id,
-                                display_id = target_display,
-                                actual_display_id,
-                                max_retries = MAX_DISPLAY_SWITCH_RETRIES,
-                                "无头被控端切屏重试耗尽仍未确认，跳过回退（可能已被更新切屏取代）"
-                            );
-                        }
+                    if let Some((target_display, observed_runner_instance_id)) = rollback_target {
+                        let _ = run_locked_abr_display_switch_exhausted(
+                            AbrSwitchConfirmArgs {
+                                runner_op_lock: &runner_op_lock,
+                                orchestrator: &drift_sync.orchestrator,
+                                session_id: drift_sync.session_id,
+                                media_runner: &media_runner,
+                                streams: &streams,
+                                webrtc_slot: &webrtc_slot,
+                                peer: &peer,
+                            },
+                            target_display,
+                            observed_runner_instance_id,
+                            observed_recovery_generation,
+                        )
+                        .await;
                     }
                     if let Some(target_display) = switch_to_confirm {
                         run_locked_abr_display_switch_confirm(
