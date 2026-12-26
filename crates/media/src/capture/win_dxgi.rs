@@ -98,6 +98,50 @@ enum AcquiredStep<T> {
 /// 连续 `AccessLost` / 桌面切换期间触发显示器唤醒脉冲的最小冷却间隔，防高频重复注入。
 const RUNTIME_WAKE_COOLDOWN: Duration = Duration::from_secs(1);
 
+/// DXGI 重开输出时遇两次工厂枚举间拓扑漂移的最大重试次数。
+pub const MAX_DXGI_REOPEN_ATTEMPTS: usize = 3;
+
+/// 校验重新打开的 `IDXGIOutput::GetDesc()` 是否仍对应期望设备且附着于桌面。
+///
+/// 约束：防止 `collect_canonical_windows_displays` 与二次 `CreateDXGIFactory1` 打开之间
+/// 发生热插拔/PnP 槽位重排时，误将他屏或已脱离桌面的输出提交为当前复制会话。
+pub fn validate_reopened_dxgi_output_desc(
+    expected_name: &str,
+    actual_name: &str,
+    attached_to_desktop: bool,
+) -> Result<(), AppError> {
+    if !attached_to_desktop {
+        return Err(AppError::NotFound(format!(
+            "DXGI 输出 {expected_name} 已脱离桌面"
+        )));
+    }
+    let expected = expected_name.trim();
+    let actual = actual_name.trim();
+    if expected.is_empty() || actual.is_empty() || !expected.eq_ignore_ascii_case(actual) {
+        return Err(AppError::InvalidState(format!(
+            "DXGI 重开输出身份不匹配：期望 {expected}，实际 {actual}"
+        )));
+    }
+    Ok(())
+}
+
+/// 对 DXGI 输出重开流程执行有界重试：仅当单次尝试返回 `(err, true)` 时重新枚举，
+/// 非可重试错误或预算耗尽时立即原样返回错误，确保外层得以保留既有会话不破坏。
+pub fn resolve_reopened_dxgi_binding_with_retry<T, E>(
+    max_attempts: usize,
+    mut attempt: impl FnMut(usize) -> Result<T, (E, bool)>,
+) -> Result<T, E> {
+    let attempts = max_attempts.max(1);
+    for idx in 0..attempts {
+        match attempt(idx) {
+            Ok(value) => return Ok(value),
+            Err((_err, true)) if idx + 1 < attempts => continue,
+            Err((err, _)) => return Err(err),
+        }
+    }
+    unreachable!("max_attempts.max(1) guarantees at least one attempt")
+}
+
 /// 内部初始化失败包装，携带底层 `HRESULT` 与是否属于可唤醒重试的瞬态错误标志。
 struct DuplicationInitError {
     error: AppError,
@@ -746,79 +790,174 @@ impl DxgiScreenCapturer {
         let stored_device_name = (!explicit_switch && self.output_device_name[0] != 0)
             .then(|| utf16_null_terminated(&self.output_device_name));
         let active_desktop = sync_current_thread_to_input_desktop();
-        let canonical = collect_canonical_windows_displays().map_err(DuplicationInitError::from)?;
-        let bindings: Vec<_> = canonical
-            .iter()
-            .filter_map(|entry| entry.dxgi_binding.clone())
-            .collect();
-        if bindings.is_empty() && canonical.is_empty() {
-            return Err(DuplicationInitError {
-                error: AppError::Media("无可用活跃 DXGI 显示输出".to_owned()),
-                hresult: None,
-                recoverable: true,
-            });
-        }
-        let binding_index = if let Some(device_name) = explicit_device_name {
-            select_dxgi_binding_index_for_device(
-                &bindings,
-                |binding| binding.info.name.as_str(),
-                |binding| binding.info.id,
-                display_id,
-                device_name,
-            )
-            .ok_or_else(|| DuplicationInitError {
-                error: classify_missing_dxgi_binding(
-                    &canonical,
-                    Some(device_name),
-                    Some(display_id),
-                ),
-                hresult: None,
-                recoverable: false,
-            })?
-        } else {
-            select_output_index_by_identity(
-                &bindings,
-                |binding| binding.info.name.as_str(),
-                |binding| binding.info.id,
-                |binding| binding.info.is_primary,
-                stored_device_name.as_deref(),
-                Some(display_id),
-            )
-            .ok_or_else(|| DuplicationInitError {
-                error: classify_missing_dxgi_binding(
-                    &canonical,
-                    stored_device_name.as_deref(),
-                    Some(display_id),
-                ),
-                hresult: None,
-                recoverable: false,
-            })?
-        };
-        let binding = &bindings[binding_index];
+        // 先完成重新枚举与 `output.GetDesc()` 身份/附着校验，再清理旧身份与旧复制句柄；
+        // 两次工厂枚举间发生拓扑漂移时有界重试，耗尽或缺失绑定均保留既有会话不动。
+        let reopened =
+            resolve_reopened_dxgi_binding_with_retry(MAX_DXGI_REOPEN_ATTEMPTS, |attempt_idx| {
+                let canonical = collect_canonical_windows_displays()
+                    .map_err(|err| (DuplicationInitError::from(err), false))?;
+                let bindings: Vec<_> = canonical
+                    .iter()
+                    .filter_map(|entry| entry.dxgi_binding.clone())
+                    .collect();
+                if bindings.is_empty() && canonical.is_empty() {
+                    return Err((
+                        DuplicationInitError {
+                            error: AppError::Media("无可用活跃 DXGI 显示输出".to_owned()),
+                            hresult: None,
+                            recoverable: true,
+                        },
+                        false,
+                    ));
+                }
+                let binding_index = if let Some(device_name) = explicit_device_name {
+                    select_dxgi_binding_index_for_device(
+                        &bindings,
+                        |binding| binding.info.name.as_str(),
+                        |binding| binding.info.id,
+                        display_id,
+                        device_name,
+                    )
+                    .ok_or_else(|| {
+                        (
+                            DuplicationInitError {
+                                error: classify_missing_dxgi_binding(
+                                    &canonical,
+                                    Some(device_name),
+                                    Some(display_id),
+                                ),
+                                hresult: None,
+                                recoverable: false,
+                            },
+                            false,
+                        )
+                    })?
+                } else {
+                    select_output_index_by_identity(
+                        &bindings,
+                        |binding| binding.info.name.as_str(),
+                        |binding| binding.info.id,
+                        |binding| binding.info.is_primary,
+                        stored_device_name.as_deref(),
+                        Some(display_id),
+                    )
+                    .ok_or_else(|| {
+                        (
+                            DuplicationInitError {
+                                error: classify_missing_dxgi_binding(
+                                    &canonical,
+                                    stored_device_name.as_deref(),
+                                    Some(display_id),
+                                ),
+                                hresult: None,
+                                recoverable: false,
+                            },
+                            false,
+                        )
+                    })?
+                };
+                let binding = bindings[binding_index].clone();
+
+                // SAFETY: 标准 Win32 DXGI 工厂枚举与输出描述查询，全部返回值显式校验且不触碰现有会话。
+                unsafe {
+                    let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|err| {
+                        (
+                            DuplicationInitError::from(AppError::Media(format!(
+                                "CreateDXGIFactory1 失败：{err}"
+                            ))),
+                            false,
+                        )
+                    })?;
+                    let adapter: IDXGIAdapter1 = factory
+                        .EnumAdapters1(binding.adapter_index)
+                        .map_err(|err| {
+                            debug!(
+                                attempt = attempt_idx + 1,
+                                max_attempts = MAX_DXGI_REOPEN_ATTEMPTS,
+                                adapter_index = binding.adapter_index,
+                                error = %err,
+                                "DXGI 重开 EnumAdapters1 失败，准备重新枚举"
+                            );
+                            (
+                                DuplicationInitError {
+                                    error: AppError::Media(format!("EnumAdapters1 失败：{err}")),
+                                    hresult: None,
+                                    recoverable: false,
+                                },
+                                true,
+                            )
+                        })?;
+                    let output: IDXGIOutput =
+                        adapter.EnumOutputs(binding.output_index).map_err(|err| {
+                            debug!(
+                                attempt = attempt_idx + 1,
+                                max_attempts = MAX_DXGI_REOPEN_ATTEMPTS,
+                                adapter_index = binding.adapter_index,
+                                output_index = binding.output_index,
+                                error = %err,
+                                "DXGI 重开 EnumOutputs 失败，准备重新枚举"
+                            );
+                            (
+                                DuplicationInitError {
+                                    error: AppError::Media(format!("EnumOutputs 失败：{err}")),
+                                    hresult: None,
+                                    recoverable: false,
+                                },
+                                true,
+                            )
+                        })?;
+                    let output_desc = output.GetDesc().map_err(|err| {
+                        debug!(
+                            attempt = attempt_idx + 1,
+                            max_attempts = MAX_DXGI_REOPEN_ATTEMPTS,
+                            error = %err,
+                            "DXGI 重开 IDXGIOutput::GetDesc 失败，准备重新枚举"
+                        );
+                        (
+                            DuplicationInitError {
+                                error: AppError::Media(format!("IDXGIOutput::GetDesc 失败：{err}")),
+                                hresult: None,
+                                recoverable: false,
+                            },
+                            true,
+                        )
+                    })?;
+                    let opened_name = utf16_null_terminated(&output_desc.DeviceName);
+                    if let Err(err) = validate_reopened_dxgi_output_desc(
+                        &binding.info.name,
+                        &opened_name,
+                        output_desc.AttachedToDesktop.as_bool(),
+                    ) {
+                        warn!(
+                            attempt = attempt_idx + 1,
+                            max_attempts = MAX_DXGI_REOPEN_ATTEMPTS,
+                            expected = %binding.info.name,
+                            actual = %opened_name,
+                            attached = output_desc.AttachedToDesktop.as_bool(),
+                            error = %err,
+                            "DXGI 重开输出描述校验失败，准备重新枚举"
+                        );
+                        return Err((
+                            DuplicationInitError {
+                                error: err,
+                                hresult: None,
+                                recoverable: false,
+                            },
+                            true,
+                        ));
+                    }
+                    Ok((factory, adapter, output, output_desc, opened_name, binding))
+                }
+            })?;
+        let (_factory, adapter, output, output_desc, opened_name, binding) = reopened;
+
         if explicit_switch {
             self.clear_output_identity();
         }
         self.reset_duplication();
 
-        // SAFETY: 标准 Win32 DXGI 工厂枚举与 D3D11 设备初始化，全部返回值显式校验。
+        // SAFETY: `adapter` 与 `output` 已通过 `output.GetDesc()` 身份及桌面附着校验，此处安全建设备并提交。
         unsafe {
-            let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|err| {
-                DuplicationInitError::from(AppError::Media(format!(
-                    "CreateDXGIFactory1 失败：{err}"
-                )))
-            })?;
-            let adapter: IDXGIAdapter1 =
-                factory
-                    .EnumAdapters1(binding.adapter_index)
-                    .map_err(|err| {
-                        DuplicationInitError::from(AppError::Media(format!(
-                            "EnumAdapters1 失败：{err}"
-                        )))
-                    })?;
-            let output: IDXGIOutput = adapter.EnumOutputs(binding.output_index).map_err(|err| {
-                DuplicationInitError::from(AppError::Media(format!("EnumOutputs 失败：{err}")))
-            })?;
-
             let mut bound = None;
             if let Some(shared) = &self.shared_device
                 && device_matches_adapter(shared, &adapter)
@@ -845,20 +984,17 @@ impl DxgiScreenCapturer {
                 }
             };
 
-            let output_desc = output.GetDesc().map_err(|err| {
-                DuplicationInitError::from(AppError::Media(format!(
-                    "IDXGIOutput::GetDesc 失败：{err}"
-                )))
-            })?;
             let rotation = query_display_rotation(&duplication, &output_desc)
                 .map_err(DuplicationInitError::from)?;
             let output_device_name = output_desc.DeviceName;
+            let mut selected_info = binding.info.clone();
+            selected_info.name = opened_name;
 
             if self.selected_display_id != binding.info.id {
                 self.metadata.reset_for_display_change();
             }
             self.selected_display_id = binding.info.id;
-            self.selected_display_info = binding.info.clone();
+            self.selected_display_info = selected_info;
             self.device = Some(device);
             self.context = Some(context);
             self.output = Some(output);
@@ -870,6 +1006,7 @@ impl DxgiScreenCapturer {
             self.uses_shared_device = shared_flag;
             debug!(
                 display_id = binding.info.id,
+                device_name = %self.selected_display_info.name,
                 model_name = ?binding.info.model_name,
                 width = binding.info.width,
                 height = binding.info.height,

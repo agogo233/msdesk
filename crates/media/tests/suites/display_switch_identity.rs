@@ -825,3 +825,81 @@ fn immediate_switch_error_with_failed_previous_reselect_suspends_and_returns_tru
     assert!(msg2.contains("无法恢复原显示器 #0"), "{msg2}");
     assert!(!msg2.contains("已恢复显示器"), "{msg2}");
 }
+
+/// B8 回归：CPU 普通运行期 DXGI→GDI 恢复中，当 A(`\\.\DISPLAY1`, ID `0`) 转为 GDI-only 并重编号为 `1`、
+/// C(`\\.\DISPLAY3`) 继承 ID `0` 时，`recover_runtime_gdi_with` 必须严格调用 `build_for_device(0, "\\\\.\\DISPLAY1")`
+/// （绝不调用 `build_by_id`）并返回 A(ID `1`)；当 A 消失时必须拒绝回落 `build_by_id` 并返回 `AppError::NotFound`。
+#[test]
+fn runtime_gdi_recovery_preserves_named_device_and_refuses_id_fallback() {
+    use crate::capture::win_gdi::select_gdi_display_for_device;
+
+    let monitor_c_at_zero = DisplayInfo {
+        id: 0,
+        name: r"\\.\DISPLAY3".to_owned(),
+        is_primary: true,
+        ..DisplayInfo::default()
+    };
+    let monitor_a_at_one = DisplayInfo {
+        id: 1,
+        name: r"\\.\DISPLAY1".to_owned(),
+        is_primary: false,
+        ..DisplayInfo::default()
+    };
+
+    // 1. A 重编号至 ID 1，C 继承 ID 0：精确调用 build_for_device 并返回 A(ID 1)
+    let mut by_device_calls = Vec::new();
+    let mut by_id_called = false;
+    let recovered = super::recover_runtime_gdi_with(
+        0,
+        Some(r"  \\.\DISPLAY1  "),
+        |id, name| {
+            by_device_calls.push((id, name.to_owned()));
+            select_gdi_display_for_device(
+                vec![monitor_c_at_zero.clone(), monitor_a_at_one.clone()],
+                id,
+                name,
+            )
+        },
+        |_| {
+            by_id_called = true;
+            panic!("有设备名时严禁回落 build_by_id");
+        },
+    )
+    .expect("renumbered A must recover to ID 1");
+    assert!(!by_id_called);
+    assert_eq!(by_device_calls, vec![(0, r"\\.\DISPLAY1".to_owned())]);
+    assert_eq!(recovered.id, 1);
+    assert_eq!(recovered.name, r"\\.\DISPLAY1");
+
+    // 2. A 消失而 C 继承 ID 0：必须返回 NotFound 且绝不调用 build_by_id 误绑 C
+    let mut by_id_called = false;
+    let missing = super::recover_runtime_gdi_with(
+        0,
+        Some(r"\\.\DISPLAY1"),
+        |id, name| select_gdi_display_for_device(vec![monitor_c_at_zero.clone()], id, name),
+        |_| {
+            by_id_called = true;
+            Ok(monitor_c_at_zero.clone())
+        },
+    );
+    assert!(matches!(missing, Err(AppError::NotFound(_))));
+    assert!(
+        !by_id_called,
+        "A 消失时严禁退化为 build_by_id 静默绑定继承 ID 0 的 C"
+    );
+
+    // 3. 仅当设备名为 None 或空白时才允许退回 build_by_id
+    let mut by_id_calls = Vec::new();
+    let unnamed = super::recover_runtime_gdi_with(
+        0,
+        Some("   "),
+        |_, _| panic!("空白设备名不应调用 build_for_device"),
+        |id| {
+            by_id_calls.push(id);
+            Ok(monitor_c_at_zero)
+        },
+    )
+    .expect("blank device name may fall back to build_by_id");
+    assert_eq!(by_id_calls, vec![0]);
+    assert_eq!(unnamed.id, 0);
+}

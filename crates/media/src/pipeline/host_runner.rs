@@ -68,6 +68,23 @@ pub(crate) fn should_retry_missing_display_transition(
     true
 }
 
+/// 运行期普通 DXGI→GDI 恢复的设备身份锁存策略：
+/// - 只要 `current_device_name` 去除空白后非空，**必须**仅调用 `build_for_device` 精确重建同一物理设备，
+///   即便失败也严禁退化为 `build_by_id`，防止原设备 A 失联或重编号后误绑继承旧编号的他屏 C；
+/// - 仅当 `current_device_name` 为 `None` 或空白时，才调用 `build_by_id(current_display_id)`。
+#[cfg(windows)]
+pub(crate) fn recover_runtime_gdi_with<T>(
+    current_display_id: u16,
+    current_device_name: Option<&str>,
+    build_for_device: impl FnOnce(u16, &str) -> Result<T, AppError>,
+    build_by_id: impl FnOnce(u16) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    if let Some(trimmed) = current_device_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return build_for_device(current_display_id, trimmed);
+    }
+    build_by_id(current_display_id)
+}
+
 /// 进程内单调递增的 runner 实例 ID，热替换后可为切屏重试建立独立预算。
 static NEXT_HOST_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -2091,9 +2108,28 @@ impl HostLoopState {
                 }
             }
         }
-        match crate::capture::win_gdi::WinGdiScreenCapturer::new(Some(self.active_display_id), pool)
-        {
+        let previous_display_id = self.active_display_id;
+        let current_device_name = self
+            .capturer
+            .active_display_device_name()
+            .map(str::to_owned);
+        match recover_runtime_gdi_with(
+            previous_display_id,
+            current_device_name.as_deref(),
+            |id, name| {
+                crate::capture::win_gdi::WinGdiScreenCapturer::new_for_device(
+                    id,
+                    name,
+                    pool.clone(),
+                )
+            },
+            |id| crate::capture::win_gdi::WinGdiScreenCapturer::new(Some(id), pool.clone()),
+        ) {
             Ok(capturer) => {
+                let matched_id = capturer.selected_display_id();
+                self.active_display_id = matched_id;
+                self.shared_active_display_id
+                    .store(matched_id, Ordering::Release);
                 self.capturer = Box::new(capturer);
                 *self
                     .capture_backend_label
@@ -2109,14 +2145,21 @@ impl HostLoopState {
                 );
                 self.begin_cursor_epoch(epoch);
                 warn!(
-                    display_id = self.active_display_id,
+                    previous_display_id,
+                    display_id = matched_id,
+                    device_name = ?current_device_name,
                     error = %err,
                     "被控端 DXGI 采集发生不可恢复错误，运行期已透明重建为 Windows GDI 采集器"
                 );
                 true
             }
             Err(gdi_err) => {
-                warn!(error = %gdi_err, "运行期重建 Windows GDI 采集器失败");
+                warn!(
+                    previous_display_id,
+                    device_name = ?current_device_name,
+                    error = %gdi_err,
+                    "运行期重建 Windows GDI 采集器失败"
+                );
                 false
             }
         }

@@ -607,3 +607,211 @@ fn select_dxgi_binding_index_for_device_enforces_strict_identity() {
         None
     );
 }
+
+/// B3.2 回归：`validate_reopened_dxgi_output_desc` 必须拒收重开身份不符（A vs C）、脱离桌面及空白名称，
+/// 仅放行大小写/空白归一化后与期望设备名一致且仍附着桌面的输出。
+#[cfg(windows)]
+#[test]
+fn validate_reopened_dxgi_output_desc_enforces_name_and_desktop_attachment() {
+    use nndesk_media::capture::win_dxgi::validate_reopened_dxgi_output_desc;
+
+    // 1. 绑定 A 却重开为 C：必须返回 InvalidState
+    assert!(matches!(
+        validate_reopened_dxgi_output_desc(r"\\.\DISPLAY1", r"\\.\DISPLAY3", true),
+        Err(AppError::InvalidState(_))
+    ));
+
+    // 2. 输出已脱离桌面：即便名称一致也必须返回 NotFound
+    assert!(matches!(
+        validate_reopened_dxgi_output_desc(r"\\.\DISPLAY1", r"\\.\DISPLAY1", false),
+        Err(AppError::NotFound(_))
+    ));
+
+    // 3. 期望或实际设备名为空/空白：必须返回 InvalidState
+    assert!(matches!(
+        validate_reopened_dxgi_output_desc("", r"\\.\DISPLAY1", true),
+        Err(AppError::InvalidState(_))
+    ));
+    assert!(matches!(
+        validate_reopened_dxgi_output_desc("   ", r"\\.\DISPLAY1", true),
+        Err(AppError::InvalidState(_))
+    ));
+    assert!(matches!(
+        validate_reopened_dxgi_output_desc(r"\\.\DISPLAY1", "", true),
+        Err(AppError::InvalidState(_))
+    ));
+    assert!(matches!(
+        validate_reopened_dxgi_output_desc(r"\\.\DISPLAY1", "   ", true),
+        Err(AppError::InvalidState(_))
+    ));
+
+    // 4. 附着桌面且大小写/首尾空白归一化后一致：放行
+    assert!(validate_reopened_dxgi_output_desc(r"  \\.\DISPLAY1  ", r"\\.\display1", true).is_ok());
+}
+
+/// B3.2 回归：`resolve_reopened_dxgi_binding_with_retry` 在瞬态拓扑错配后重新枚举收敛，
+/// 持续错配最多尝试 `MAX_DXGI_REOPEN_ATTEMPTS` 次并干净失败，非可重试错误首轮即停止。
+#[cfg(windows)]
+#[test]
+fn resolve_reopened_dxgi_binding_with_retry_recovers_then_bounds_mismatches() {
+    use nndesk_media::capture::win_dxgi::{
+        MAX_DXGI_REOPEN_ATTEMPTS, resolve_reopened_dxgi_binding_with_retry,
+        validate_reopened_dxgi_output_desc,
+    };
+
+    // 1. 第 1 次重开为 C（可重试），第 2 次重开为 A -> 收敛成功
+    let mut recovered_attempts = 0usize;
+    let recovered = resolve_reopened_dxgi_binding_with_retry(MAX_DXGI_REOPEN_ATTEMPTS, |idx| {
+        recovered_attempts += 1;
+        let opened = if idx == 0 {
+            r"\\.\DISPLAY3"
+        } else {
+            r"\\.\DISPLAY1"
+        };
+        validate_reopened_dxgi_output_desc(r"\\.\DISPLAY1", opened, true)
+            .map(|()| opened)
+            .map_err(|err| (err, true))
+    })
+    .expect("transient mismatch should recover on retry");
+    assert_eq!(recovered, r"\\.\DISPLAY1");
+    assert_eq!(recovered_attempts, 2);
+
+    // 2. 持续重开为 C -> 严格耗尽 MAX_DXGI_REOPEN_ATTEMPTS 后失败
+    let mut exhausted_attempts = 0usize;
+    let exhausted = resolve_reopened_dxgi_binding_with_retry(MAX_DXGI_REOPEN_ATTEMPTS, |_| {
+        exhausted_attempts += 1;
+        validate_reopened_dxgi_output_desc(r"\\.\DISPLAY1", r"\\.\DISPLAY3", true)
+            .map_err(|err| (err, true))
+    });
+    assert!(matches!(exhausted, Err(AppError::InvalidState(_))));
+    assert_eq!(exhausted_attempts, MAX_DXGI_REOPEN_ATTEMPTS);
+
+    // 3. 非可重试错误 -> 第 1 次尝试即返回，绝不多余重试
+    let mut non_retryable_attempts = 0usize;
+    let non_retryable = resolve_reopened_dxgi_binding_with_retry(MAX_DXGI_REOPEN_ATTEMPTS, |_| {
+        non_retryable_attempts += 1;
+        Err::<(), (AppError, bool)>((AppError::NotFound("binding missing".to_owned()), false))
+    });
+    assert!(matches!(non_retryable, Err(AppError::NotFound(_))));
+    assert_eq!(non_retryable_attempts, 1);
+}
+
+/// B8 回归：VRAM 普通运行期故障（`pending_target = None`）在 A(`\\.\DISPLAY1`, 0) 重编号为
+/// GdiOnly ID 1 且 C(`\\.\DISPLAY3`) 继承 ID 0 时，必须保留 `\\.\DISPLAY1` 而不调用
+/// `fallback_canonical_name(0)`，并通过 `build_vram_exact_gdi_with` + `select_gdi_display_for_device`
+/// 精确绑定 A(ID 1) 而绝不误绑 C(ID 0)。
+#[cfg(windows)]
+#[test]
+fn vram_runtime_gdi_recovery_preserves_device_identity_on_renumber() {
+    use nndesk_media::{
+        capture::win_gdi::select_gdi_display_for_device,
+        pipeline::win_vram_host::{build_vram_exact_gdi_with, resolve_vram_runtime_gdi_target},
+    };
+
+    let monitor_c_at_zero = DisplayInfo {
+        id: 0,
+        name: r"\\.\DISPLAY3".to_owned(),
+        is_primary: true,
+        ..DisplayInfo::default()
+    };
+    let monitor_a_at_one = DisplayInfo {
+        id: 1,
+        name: r"\\.\DISPLAY1".to_owned(),
+        is_primary: false,
+        ..DisplayInfo::default()
+    };
+    let displays = vec![monitor_c_at_zero, monitor_a_at_one];
+
+    // 1. 普通运行期恢复携带 A 的 active_display_device_name -> 绝不调用 canonical fallback
+    let mut canonical_called = false;
+    let (target_id, target_name) =
+        resolve_vram_runtime_gdi_target(None, 0, Some(r"  \\.\DISPLAY1  "), |_| {
+            canonical_called = true;
+            Some(r"\\.\DISPLAY3".to_owned())
+        });
+    assert!(
+        !canonical_called,
+        "已有当前设备名时不得回落按旧 ID 查规范拓扑"
+    );
+    assert_eq!(target_id, 0);
+    assert_eq!(target_name.as_deref(), Some(r"\\.\DISPLAY1"));
+
+    let mut by_id_called = false;
+    let matched = build_vram_exact_gdi_with(
+        target_id,
+        target_name.as_deref(),
+        false,
+        false,
+        |id, name| select_gdi_display_for_device(displays.clone(), id, name),
+        |_| {
+            by_id_called = true;
+            panic!("有设备名时严禁退化为 build_by_id");
+        },
+    )
+    .expect("renumbered A must be recovered by DeviceName");
+    assert!(!by_id_called);
+    assert_eq!(matched.id, 1);
+    assert_eq!(matched.name, r"\\.\DISPLAY1");
+
+    // 2. 当前设备名缺失或空白时才允许回退 canonical fallback
+    let mut canonical_called = false;
+    let (fallback_id, fallback_name) =
+        resolve_vram_runtime_gdi_target(None, 0, Some("   "), |id| {
+            canonical_called = true;
+            assert_eq!(id, 0);
+            Some(r"\\.\DISPLAY3".to_owned())
+        });
+    assert!(canonical_called);
+    assert_eq!(fallback_id, 0);
+    assert_eq!(fallback_name.as_deref(), Some(r"\\.\DISPLAY3"));
+
+    // 3. A 彻底消失时 build_vram_exact_gdi_with 返回 Err 且绝不调用 build_by_id 误绑 C
+    let mut by_id_called = false;
+    let missing = build_vram_exact_gdi_with(
+        0,
+        Some(r"\\.\DISPLAY1"),
+        false,
+        false,
+        |id, name| select_gdi_display_for_device(displays[..1].to_vec(), id, name),
+        |_| {
+            by_id_called = true;
+            Ok(displays[0].clone())
+        },
+    );
+    assert!(matches!(missing, Err(AppError::NotFound(_))));
+    assert!(!by_id_called);
+
+    // 4. 显式切屏/GdiOnly 目标缺少有效设备名 -> 严禁调用 build_by_id
+    let mut by_id_called = false;
+    let missing_name = build_vram_exact_gdi_with(
+        1,
+        Some("   "),
+        true,
+        false,
+        |_, _| Ok(displays[1].clone()),
+        |_| {
+            by_id_called = true;
+            Ok(displays[0].clone())
+        },
+    );
+    assert!(matches!(missing_name, Err(AppError::NotFound(_))));
+    assert!(!by_id_called);
+
+    // 5. 无设备名的普通运行期恢复 -> 允许走 build_by_id
+    let mut by_id_called = false;
+    let unnamed = build_vram_exact_gdi_with(
+        0,
+        None,
+        false,
+        false,
+        |_, _| panic!("无设备名不应调用 build_for_device"),
+        |id| {
+            by_id_called = true;
+            assert_eq!(id, 0);
+            Ok(displays[0].clone())
+        },
+    )
+    .expect("unnamed runtime recovery may fall back to build_by_id");
+    assert!(by_id_called);
+    assert_eq!(unnamed.id, 0);
+}

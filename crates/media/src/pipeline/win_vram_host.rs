@@ -263,6 +263,52 @@ fn try_degrade_vram_capture_failure<T>(
     }
 }
 
+/// 解析 VRAM 故障降级 GDI 的目标 `(display_id, device_name)`：
+/// - 存在未决显式切屏时，严格沿用切屏锁存的目标编号与设备名；
+/// - 普通运行期恢复时，优先沿用当前采集器仍持有的非空白 `DeviceName`，
+///   仅在该名称缺失或为空白时才回退查询规范拓扑，防止重编号后把当前槽位的新屏误当原设备。
+pub fn resolve_vram_runtime_gdi_target(
+    pending_target: Option<(u16, Option<&str>)>,
+    current_display_id: u16,
+    current_device_name: Option<&str>,
+    fallback_canonical_name: impl FnOnce(u16) -> Option<String>,
+) -> (u16, Option<String>) {
+    if let Some((id, name)) = pending_target {
+        return (id, name.map(str::to_owned));
+    }
+    if let Some(trimmed) = current_device_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return (current_display_id, Some(trimmed.to_owned()));
+    }
+    (
+        current_display_id,
+        fallback_canonical_name(current_display_id),
+    )
+}
+
+/// 构造 VRAM 故障降级时的精确 GDI 采集器：
+/// - 只要解析到非空白 `target_device_name`，无论显式切屏、`GdiOnly` 还是普通运行期恢复，
+///   一律走 `build_for_device` 精确锁定同一物理设备；
+/// - 缺少有效设备名时，显式切屏或 `GdiOnly` 目标严禁退化按数字 ID 抓取，直接返回 `AppError::NotFound`；
+///   仅无名普通运行期恢复允许回落 `build_by_id`。
+pub fn build_vram_exact_gdi_with<T>(
+    exact_id: u16,
+    target_device_name: Option<&str>,
+    has_pending_switch: bool,
+    is_gdi_only_target: bool,
+    build_for_device: impl FnOnce(u16, &str) -> Result<T, AppError>,
+    build_by_id: impl FnOnce(u16) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    if let Some(trimmed) = target_device_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return build_for_device(exact_id, trimmed);
+    }
+    if has_pending_switch || is_gdi_only_target {
+        return Err(AppError::NotFound(format!(
+            "显式切屏或 GdiOnly 目标 #{exact_id} 缺少有效设备名"
+        )));
+    }
+    build_by_id(exact_id)
+}
+
 /// 为 VRAM 采集或切屏失败构造 GDI 降级采集器：
 /// - 处于显式切屏（`has_pending_switch`）或目标为合法 `GdiOnly` 时，**严禁**回落 `None`/主屏，
 ///   仅允许构造精确 `display_id`；
@@ -664,20 +710,20 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                 }
                 let has_pending_switch = state.pending_display_switch.is_some();
                 let is_gdi_only_target = crate::capture::is_dxgi_gdi_only_target_error(&err);
-                let (target_display_id, target_device_name) =
-                    if let Some(pending) = state.pending_display_switch.as_ref() {
-                        (
-                            pending.target_display_id,
-                            pending.target_device_name.clone(),
-                        )
-                    } else {
-                        (
-                            display_id,
-                            crate::capture::win_dxgi_enum::resolve_canonical_device_name_for_id(
-                                display_id,
-                            ),
-                        )
-                    };
+                let current_device_name = state
+                    .capturer
+                    .active_display_device_name()
+                    .map(str::to_owned);
+                let pending_target = state
+                    .pending_display_switch
+                    .as_ref()
+                    .map(|p| (p.target_display_id, p.target_device_name.as_deref()));
+                let (target_display_id, target_device_name) = resolve_vram_runtime_gdi_target(
+                    pending_target,
+                    display_id,
+                    current_device_name.as_deref(),
+                    crate::capture::win_dxgi_enum::resolve_canonical_device_name_for_id,
+                );
                 let pool = FrameBufferPool::new(4, crate::frame_pool::DEFAULT_FRAME_POOL_MAX_BYTES);
                 let gdi = try_degrade_vram_capture_failure(
                     &err,
@@ -690,26 +736,25 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                             has_pending_switch,
                             is_gdi_only_target,
                             |exact_id| {
-                                if has_pending_switch || is_gdi_only_target {
-                                    let Some(name) = target_device_name
-                                        .as_deref()
-                                        .filter(|n| !n.trim().is_empty())
-                                    else {
-                                        return Err(AppError::NotFound(format!(
-                                            "显式切屏或 GdiOnly 目标 #{exact_id} 缺少有效设备名"
-                                        )));
-                                    };
-                                    crate::capture::win_gdi::WinGdiScreenCapturer::new_for_device(
-                                        exact_id,
-                                        name,
-                                        pool.clone(),
-                                    )
-                                } else {
-                                    crate::capture::win_gdi::WinGdiScreenCapturer::new(
-                                        Some(exact_id),
-                                        pool.clone(),
-                                    )
-                                }
+                                build_vram_exact_gdi_with(
+                                    exact_id,
+                                    target_device_name.as_deref(),
+                                    has_pending_switch,
+                                    is_gdi_only_target,
+                                    |dev_id, name| {
+                                        crate::capture::win_gdi::WinGdiScreenCapturer::new_for_device(
+                                            dev_id,
+                                            name,
+                                            pool.clone(),
+                                        )
+                                    },
+                                    |by_id| {
+                                        crate::capture::win_gdi::WinGdiScreenCapturer::new(
+                                            Some(by_id),
+                                            pool.clone(),
+                                        )
+                                    },
+                                )
                             },
                             || {
                                 crate::capture::win_gdi::WinGdiScreenCapturer::new(
@@ -728,6 +773,10 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                 };
                 let gdi_display_id = gdi.selected_display_id();
                 let pending = state.pending_display_switch.take();
+                if pending.is_none() {
+                    ctx.active_display_id
+                        .store(gdi_display_id, Ordering::Release);
+                }
                 let initial_display_id = pending
                     .as_ref()
                     .map_or(gdi_display_id, |p| p.previous_display_id);
