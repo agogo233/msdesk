@@ -20,7 +20,8 @@ pub(crate) mod subordinate;
 pub(crate) use fatal::spawn_host_media_fatal_watcher;
 #[cfg(test)]
 pub(crate) use media::{
-    AbrSwitchConfirmArgs, PendingRecoveryNegotiation, RuntimeDisplayRecoveryReconcileArgs,
+    AbrExhaustedSettlement, AbrSwitchConfirmArgs, PendingRecoveryNegotiation,
+    RuntimeDisplayRecoveryReconcileArgs, apply_abr_exhausted_settlement,
     run_locked_abr_display_switch_confirm, run_locked_abr_display_switch_confirmed,
     run_locked_abr_display_switch_exhausted, run_locked_runtime_display_recovery_reconcile,
 };

@@ -1114,8 +1114,26 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
         clear_recovery_event_if_generation(args.media_runner, event.recovery_generation);
         return false;
     };
-    if baseline.has_pending_explicit_selection
-        || !event.accepts_previous_display_id(baseline.active_display_id)
+    if baseline.has_pending_explicit_selection {
+        clear_recovery_event_if_generation(args.media_runner, event.recovery_generation);
+        debug!(
+            session_id = %args.session_id,
+            previous_display_id = event.previous_display_id,
+            prior_display_ids = ?event.prior_display_ids,
+            recovered_display_id = event.recovered_display_id,
+            device_name = %event.device_name,
+            recovery_generation = event.recovery_generation,
+            explicit_selection_revision = baseline.explicit_selection_revision,
+            has_pending_explicit_selection = baseline.has_pending_explicit_selection,
+            "桌面被控端运行期显示恢复重编号事件已被更新显式切屏取代，保留当前目标"
+        );
+        return false;
+    }
+    let exhausted_fallback_target = pending_display_switch.filter(|&id| {
+        *display_switch_retries >= MAX_DISPLAY_SWITCH_RETRIES && id == baseline.active_display_id
+    });
+    if !event.accepts_previous_display_id(baseline.active_display_id)
+        && exhausted_fallback_target.is_none()
     {
         clear_recovery_event_if_generation(args.media_runner, event.recovery_generation);
         debug!(
@@ -1130,6 +1148,12 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
             "桌面被控端运行期显示恢复重编号事件已被更新显式切屏取代，保留当前目标"
         );
         return false;
+    }
+    let mut expected_prior_ids = event.prior_display_ids.clone();
+    if let Some(exhausted_id) = exhausted_fallback_target
+        && !expected_prior_ids.contains(&exhausted_id)
+    {
+        expected_prior_ids.push(exhausted_id);
     }
     let expected_explicit_rev = baseline.explicit_selection_revision;
     if args.cancel.is_cancelled() {
@@ -1311,13 +1335,13 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
         };
         if pre_teardown_baseline.has_pending_explicit_selection
             || pre_teardown_baseline.explicit_selection_revision != expected_explicit_rev
-            || !event.accepts_previous_display_id(pre_teardown_baseline.active_display_id)
+            || !expected_prior_ids.contains(&pre_teardown_baseline.active_display_id)
         {
             clear_recovery_event_if_generation(args.media_runner, event.recovery_generation);
             debug!(
                 session_id = %args.session_id,
                 previous_display_id = event.previous_display_id,
-                prior_display_ids = ?event.prior_display_ids,
+                prior_display_ids = ?expected_prior_ids,
                 recovered_display_id = event.recovered_display_id,
                 device_name = %event.device_name,
                 recovery_generation = event.recovery_generation,
@@ -1351,7 +1375,7 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
     }
     let _current_neg = match args.orchestrator.confirm_runtime_display_recovery(
         args.session_id,
-        &event.prior_display_ids,
+        &expected_prior_ids,
         expected_explicit_rev,
         event.recovered_display_id,
         &event.device_name,
@@ -1363,7 +1387,7 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
             debug!(
                 session_id = %args.session_id,
                 previous_display_id = event.previous_display_id,
-                prior_display_ids = ?event.prior_display_ids,
+                prior_display_ids = ?expected_prior_ids,
                 recovered_display_id = event.recovered_display_id,
                 device_name = %event.device_name,
                 recovery_generation = event.recovery_generation,
@@ -1386,7 +1410,7 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
     };
     *last_active_display = Some(event.recovered_display_id);
     if pending_display_switch
-        .is_some_and(|id| id == event.recovered_display_id || event.accepts_previous_display_id(id))
+        .is_some_and(|id| id == event.recovered_display_id || expected_prior_ids.contains(&id))
     {
         *pending_display_switch = None;
         *display_switch_retries = 0;
@@ -1718,17 +1742,40 @@ pub(crate) async fn run_locked_abr_display_switch_confirmed(
     }
 }
 
-/// 在持有 `runner_op_lock` 下复核运行器实例、运行期恢复代次、无待消费恢复事件
-/// 与显式切屏围栏后，才执行 ABR `Exhausted` 逻辑回退，避免覆盖并发推进的恢复事件。
+/// ABR `Exhausted` 终态回退结算结果：区分已完成回退、因同运行器并发恢复需延后继续、
+/// 以及因运行器替换/显式切屏/会话结束已无需继续。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AbrExhaustedSettlement {
+    Settled,
+    DeferredForRecovery,
+    SupersededOrReplaced,
+}
+
+/// 当 `Exhausted` 终态回退因同运行器并发恢复被延后时，重新保留待收敛目标而不补充重试预算，
+/// 让下一拍在恢复对账或再次 `Exhausted` 时完成逻辑收敛。
+pub(crate) fn apply_abr_exhausted_settlement(
+    settlement: AbrExhaustedSettlement,
+    target_display: u16,
+    pending_display_switch: &mut Option<u16>,
+) {
+    if settlement == AbrExhaustedSettlement::DeferredForRecovery && pending_display_switch.is_none()
+    {
+        *pending_display_switch = Some(target_display);
+    }
+}
+
+/// 在持有 `runner_op_lock` 下复核运行器实例、显式切屏围栏、运行期恢复代次与无待消费恢复事件后，
+/// 才执行 ABR `Exhausted` 逻辑回退，避免覆盖并发推进的恢复事件。
 ///
-/// 约束：获取锁后必须复用同一 `runner` 锁内快照复核实例 ID、无待消费恢复事件与恢复代次，
-/// 任一推进即放弃回退且不触碰恢复事件；发回退 `NegotiateStream` 前再次确认编排器未出现显式切屏排队。
+/// 约束：获取锁后先核验运行器实例 ID，再先于恢复代次检查编排器基线（显式切屏排队或目标变更立即返回
+/// `SupersededOrReplaced`，绝不重新武装过期回退），仅在同实例且目标仍有效而恢复推进中时返回
+/// `DeferredForRecovery` 并保留恢复事件 intact。
 pub(crate) async fn run_locked_abr_display_switch_exhausted(
     args: AbrSwitchConfirmArgs<'_>,
     target_display: u16,
     observed_runner_instance_id: u64,
     observed_recovery_generation: u64,
-) -> bool {
+) -> AbrExhaustedSettlement {
     let _runner_guard = args.runner_op_lock.lock().await;
     let snapshot = {
         let guard = args.media_runner.lock().unwrap_or_else(|p| p.into_inner());
@@ -1750,12 +1797,9 @@ pub(crate) async fn run_locked_abr_display_switch_exhausted(
             observed_recovery_generation,
             "桌面被控端 ABR Exhausted 终态回退获得 runner_op_lock 后运行器已缺失，跳过回退"
         );
-        return false;
+        return AbrExhaustedSettlement::SupersededOrReplaced;
     };
-    if live_instance_id != observed_runner_instance_id
-        || has_pending_recovery
-        || live_gen != observed_recovery_generation
-    {
+    if live_instance_id != observed_runner_instance_id {
         debug!(
             session_id = %args.session_id,
             display_id = target_display,
@@ -1765,9 +1809,9 @@ pub(crate) async fn run_locked_abr_display_switch_exhausted(
             live_gen,
             has_pending_recovery,
             live_active_id,
-            "桌面被控端 ABR Exhausted 终态回退检测到运行器实例或恢复代次变化，跳过回退"
+            "桌面被控端 ABR Exhausted 终态回退检测到运行器实例已替换，跳过回退"
         );
-        return false;
+        return AbrExhaustedSettlement::SupersededOrReplaced;
     }
     let Some(baseline) = args.orchestrator.runtime_recovery_baseline(args.session_id) else {
         debug!(
@@ -1775,7 +1819,7 @@ pub(crate) async fn run_locked_abr_display_switch_exhausted(
             display_id = target_display,
             "桌面被控端 ABR Exhausted 终态回退获得 runner_op_lock 前会话已结束，跳过回退"
         );
-        return false;
+        return AbrExhaustedSettlement::SupersededOrReplaced;
     };
     if baseline.has_pending_explicit_selection || baseline.active_display_id != target_display {
         debug!(
@@ -1785,7 +1829,21 @@ pub(crate) async fn run_locked_abr_display_switch_exhausted(
             has_pending_explicit_selection = baseline.has_pending_explicit_selection,
             "桌面被控端 ABR Exhausted 终态回退受显式切屏围栏或目标变更阻断，跳过回退"
         );
-        return false;
+        return AbrExhaustedSettlement::SupersededOrReplaced;
+    }
+    if has_pending_recovery || live_gen != observed_recovery_generation {
+        debug!(
+            session_id = %args.session_id,
+            display_id = target_display,
+            observed_runner_instance_id,
+            live_instance_id,
+            observed_recovery_generation,
+            live_gen,
+            has_pending_recovery,
+            live_active_id,
+            "桌面被控端 ABR Exhausted 终态回退检测到同运行器并发恢复，延后至下一拍对账收敛"
+        );
+        return AbrExhaustedSettlement::DeferredForRecovery;
     }
     if let Some(restored_neg) = args
         .orchestrator
@@ -1818,7 +1876,7 @@ pub(crate) async fn run_locked_abr_display_switch_exhausted(
             max_retries = MAX_DISPLAY_SWITCH_RETRIES,
             "被控端切屏重试耗尽仍未确认，已回退逻辑目标至实际主屏并停止重发"
         );
-        true
+        AbrExhaustedSettlement::Settled
     } else {
         tracing::warn!(
             session_id = %args.session_id,
@@ -1827,7 +1885,11 @@ pub(crate) async fn run_locked_abr_display_switch_exhausted(
             max_retries = MAX_DISPLAY_SWITCH_RETRIES,
             "被控端切屏重试耗尽仍未确认，跳过回退（可能已被更新切屏取代）"
         );
-        false
+        if target_display == live_active_id {
+            AbrExhaustedSettlement::Settled
+        } else {
+            AbrExhaustedSettlement::SupersededOrReplaced
+        }
     }
 }
 
@@ -2036,7 +2098,7 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                         .await;
                     }
                     if let Some((target_display, observed_runner_instance_id)) = rollback_target {
-                        let _ = run_locked_abr_display_switch_exhausted(
+                        let settlement = run_locked_abr_display_switch_exhausted(
                             AbrSwitchConfirmArgs {
                                 runner_op_lock: &runner_op_lock,
                                 orchestrator: &orchestrator,
@@ -2051,6 +2113,11 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                             observed_recovery_generation,
                         )
                         .await;
+                        apply_abr_exhausted_settlement(
+                            settlement,
+                            target_display,
+                            &mut pending_display_switch,
+                        );
                     }
                     if let Some(target_display) = switch_to_confirm {
                         run_locked_abr_display_switch_confirm(
