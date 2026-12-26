@@ -32,6 +32,16 @@ use crate::{
     host_ext_handlers::WebRtcSessionSlot,
 };
 
+/// 活跃桌面视频会话重通告 `PeerCapabilitiesExt` 所需的发送目标与能力位提交上下文。
+/// 使用类型别名保持既有解构调用点零改动，同时避免重复五元组签名触发 `clippy::type_complexity`。
+pub(crate) type VideoCapabilitiesExtTarget = (
+    Arc<IrohPeerTransport>,
+    WebRtcSessionSlot,
+    Arc<std::sync::atomic::AtomicU64>,
+    u64,
+    nndesk_protocol::ControlMessage,
+);
+
 /// 单个入站会话后台运行句柄，保证断开、顶替或整机退出时彻底回收主/副屏媒体线程、默认麦克风与系统安全守卫。
 pub struct RunningHostSession {
     pub(super) app: Option<super::app::AppPump>,
@@ -95,13 +105,7 @@ impl RunningHostSession {
     pub(crate) fn video_capabilities_ext_target(
         &self,
         host_caps: &nndesk_protocol::CodecCapabilities,
-    ) -> Option<(
-        Arc<IrohPeerTransport>,
-        WebRtcSessionSlot,
-        Arc<std::sync::atomic::AtomicU64>,
-        u64,
-        nndesk_protocol::ControlMessage,
-    )> {
+    ) -> Option<VideoCapabilitiesExtTarget> {
         if self.app.is_some() || self.video_free || self.is_cancelled() {
             return None;
         }
@@ -123,13 +127,7 @@ impl RunningHostSession {
     pub(crate) fn catchup_video_capabilities_ext_if_stale(
         &self,
         host_caps: &nndesk_protocol::CodecCapabilities,
-    ) -> Option<(
-        Arc<IrohPeerTransport>,
-        WebRtcSessionSlot,
-        Arc<std::sync::atomic::AtomicU64>,
-        u64,
-        nndesk_protocol::ControlMessage,
-    )> {
+    ) -> Option<VideoCapabilitiesExtTarget> {
         if self.app.is_some() || self.video_free || self.is_cancelled() {
             return None;
         }

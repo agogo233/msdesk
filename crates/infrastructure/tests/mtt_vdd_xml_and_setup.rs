@@ -18,6 +18,8 @@ use nndesk_infrastructure::{
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
+/// XML `<resolution>` 条目的 `(width, height, refresh_rate)` 三元组，简化解析函数签名以满足 `clippy::type_complexity`。
+type XmlResolutionMode = (u32, u32, u16);
 
 const RICH_TEMPLATE: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
 <!-- top comment <count>9</count> -->\r\n\
@@ -720,7 +722,7 @@ fn xml_patch_deduplicates_and_caps_bloated_resolutions_preserving_default_and_re
 }
 
 /// 解析 `<resolutions>` 下的全部 `(width, height, refresh_rate)` 三元组并校验 XML 结构合法。
-fn parse_resolutions(xml: &str) -> Result<Vec<(u32, u32, u16)>, Box<dyn Error>> {
+fn parse_resolutions(xml: &str) -> Result<Vec<XmlResolutionMode>, Box<dyn Error>> {
     let parse_input = xml.strip_prefix('\u{feff}').unwrap_or(xml);
     let doc = roxmltree::Document::parse(parse_input)?;
     let root = doc.root_element();
@@ -752,7 +754,7 @@ fn parse_resolutions(xml: &str) -> Result<Vec<(u32, u32, u16)>, Box<dyn Error>> 
 }
 
 /// 构造包含指定分辨率列表的标准 XML 测试夹具（支持可选注释填充以测试 1 MiB 边界）。
-fn build_resolutions_xml(count: u8, modes: &[(u32, u32, u16)], comment: &str) -> String {
+fn build_resolutions_xml(count: u8, modes: &[XmlResolutionMode], comment: &str) -> String {
     let mut entries = String::new();
     for (w, h, hz) in modes {
         entries.push_str(&format!(

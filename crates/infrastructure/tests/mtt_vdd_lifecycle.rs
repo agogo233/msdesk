@@ -26,6 +26,8 @@ use nndesk_infrastructure::{
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
+/// XML `<resolution>` 条目的 `(width, height, refresh_rate)` 三元组，简化解析函数签名以满足 `clippy::type_complexity`。
+type XmlResolutionMode = (u32, u32, u16);
 
 #[cfg(windows)]
 fn set_file_readonly(path: &Path, readonly: bool) -> TestResult {
@@ -1207,7 +1209,7 @@ fn targeted_detach_failure_rolls_back_journal_and_preserves_snapshot() -> TestRe
 }
 
 /// 解析 XML `<resolutions>` 为完整 `(width, height, refresh_rate)` 元组列表并验证结构合法。
-fn parse_xml_resolutions(xml: &str) -> Result<Vec<(u32, u32, u16)>, Box<dyn Error>> {
+fn parse_xml_resolutions(xml: &str) -> Result<Vec<XmlResolutionMode>, Box<dyn Error>> {
     let parse_input = xml.strip_prefix('\u{feff}').unwrap_or(xml);
     let doc = roxmltree::Document::parse(parse_input)?;
     let root = doc.root_element();
