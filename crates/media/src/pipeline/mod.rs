@@ -26,7 +26,7 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -71,6 +71,43 @@ pub struct RuntimeDisplayRecoveryEvent {
     pub device_name: String,
     pub runner_instance_id: u64,
     pub recovery_generation: u64,
+}
+
+/// 在真实帧提交时判断是否发生同后端、无未决显式切屏且设备名相同的自发重编号，
+/// 并在单把恢复互斥锁内原子发布恢复事件、`recovery_generation` 与新 `active_display_id`。
+///
+/// 约束：显式切屏完成、设备身份变更或任一设备名缺失时仅执行常规 `Release` 存储并返回 `None`，
+/// 避免把主动切屏或跨屏兜底误报为透明重编号恢复。
+pub(crate) fn publish_frame_display_transition(
+    counters: &still_keepalive::SharedHostCounters,
+    shared_active_display_id: &AtomicU16,
+    previous_display_id: u16,
+    frame_display_id: u16,
+    had_pending_switch: bool,
+    previous_device_name: Option<&str>,
+    current_device_name: Option<&str>,
+) -> Option<u64> {
+    if !had_pending_switch
+        && previous_display_id != frame_display_id
+        && let (Some(prev_name), Some(curr_name)) = (previous_device_name, current_device_name)
+    {
+        let prev_trimmed = prev_name.trim();
+        let curr_trimmed = curr_name.trim();
+        if !prev_trimmed.is_empty()
+            && !curr_trimmed.is_empty()
+            && prev_trimmed.eq_ignore_ascii_case(curr_trimmed)
+        {
+            let recovery_gen = counters.publish_runtime_display_recovery(
+                shared_active_display_id,
+                previous_display_id,
+                frame_display_id,
+                curr_trimmed,
+            );
+            return (recovery_gen != 0).then_some(recovery_gen);
+        }
+    }
+    shared_active_display_id.store(frame_display_id, Ordering::Release);
+    None
 }
 
 /// 被控端可选编码背压探针钩子：当下游网络发送队列拥塞时返回 `true`，提示采集环暂缓冗余 P 帧编码。

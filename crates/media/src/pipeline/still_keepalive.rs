@@ -15,7 +15,7 @@
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -348,6 +348,60 @@ impl SharedHostCounters {
             recovery_generation,
         });
         recovery_generation
+    }
+
+    /// 单锁原子发布运行期按设备名透明恢复后的合法重编号事件、`recovery_generation` 与新 `active_display_id`。
+    ///
+    /// 设计原因：若事件写入与 `active_display_id` 存储分处两个临界区，消费端可能看到「有事件但 ID 仍为旧值」
+    /// 的中间态；在同一把互斥锁内完成递增、写事件与 `Release` 发布新 ID 可彻底消除跨字段撕裂窗口。
+    /// 无效调用（空白设备名或 ID 未变化）仍更新 `active_display_id` 并返回 `0`。
+    pub fn publish_runtime_display_recovery(
+        &self,
+        active_display_id: &AtomicU16,
+        previous_display_id: u16,
+        recovered_display_id: u16,
+        device_name: impl Into<String>,
+    ) -> u64 {
+        let trimmed = device_name.into().trim().to_owned();
+        let mut guard = self
+            .runtime_display_recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !trimmed.is_empty() && previous_display_id != recovered_display_id {
+            let recovery_generation = self.recovery_generation.fetch_add(1, Ordering::AcqRel) + 1;
+            *guard = Some(crate::pipeline::RuntimeDisplayRecoveryEvent {
+                previous_display_id,
+                recovered_display_id,
+                device_name: trimmed,
+                runner_instance_id: self.runner_instance_id.load(Ordering::Acquire),
+                recovery_generation,
+            });
+            active_display_id.store(recovered_display_id, Ordering::Release);
+            return recovery_generation;
+        }
+        active_display_id.store(recovered_display_id, Ordering::Release);
+        0
+    }
+
+    /// 在单把互斥锁内一致读取 `(待消费恢复事件, recovery_generation, active_display_id)` 三元组快照，
+    /// 避免 ABR 与对账路径在发布临界区外观察到撕裂状态。
+    pub fn snapshot_runtime_display_recovery(
+        &self,
+        active_display_id: &AtomicU16,
+    ) -> (
+        Option<crate::pipeline::RuntimeDisplayRecoveryEvent>,
+        u64,
+        u16,
+    ) {
+        let guard = self
+            .runtime_display_recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        (
+            guard.clone(),
+            self.recovery_generation.load(Ordering::Acquire),
+            active_display_id.load(Ordering::Acquire),
+        )
     }
 
     /// 读取当前单调递增的运行期显示恢复代次（`0` 表示尚未发生合法重编号恢复）。

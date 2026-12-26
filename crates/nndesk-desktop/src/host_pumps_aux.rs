@@ -894,7 +894,22 @@ pub(crate) struct RuntimeDisplayRecoveryReconcileArgs<'a> {
     pub(crate) injector: &'a Arc<Mutex<Box<dyn InputInjector>>>,
     pub(crate) allow_live_enumerate: bool,
     pub(crate) cancel: &'a CancellationToken,
-    pub(crate) pending_recovery_negotiation: &'a mut Option<(u64, u16)>,
+    pub(crate) pending_recovery_negotiation: &'a mut Option<(u64, u64, u16)>,
+}
+
+/// 校验显示拓扑中是否已包含与恢复事件设备名及新显示 ID 同时匹配的条目。
+fn topology_matches_recovered_device(
+    displays: &[DisplayDescriptor],
+    recovered_display_id: u16,
+    device_name: &str,
+) -> bool {
+    let expected = device_name.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    displays
+        .iter()
+        .any(|d| d.id == recovered_display_id && d.name.trim().eq_ignore_ascii_case(expected))
 }
 
 /// 在短锁内按匹配代次清空待对账恢复事件，防止误删并发新到达的下一代恢复事件。
@@ -913,10 +928,11 @@ fn clear_recovery_event_if_generation(
 ///
 /// 设计约束：
 /// - 快速路径仅短锁 peek，无事件且无待重试协商时不争用 `runner_op_lock`；
-/// - 持锁后始终以 peek 方式核对 `runner_instance_id`、`live_active_display_id` 与编排器旧 ID，
-///   仅在按匹配代次提交或判定过期后才清除事件槽位；
-/// - 必须在 `confirm_active_display_if_matches` 前刷新并提交匹配设备身份的最新拓扑，
-///   确保重新计算出的 `NegotiateStream` 与注入器映射使用新拓扑而非旧尺寸/旧坐标；
+/// - 持锁后以 `snapshot_runtime_display_recovery` 单锁一致读取 `(event, recovery_generation, active_display_id)`：
+///   若同实例 `active_display_id == previous_display_id`，视作发布进行中并保留事件等待下一拍；
+///   仅在实例切换或 `active_display_id` 既非旧值也非新值时作为过期事件清理；
+/// - 必须在 `confirm_active_display_if_matches` 前刷新、校验并提交匹配设备身份的最新拓扑
+///   及同步注入器，任一步未就绪或发生代次冲突且最新缓存仍不匹配时均保留事件等待下一拍；
 /// - 不持有任何 `std::sync::MutexGuard` 跨越 `.await`。
 pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
     args: RuntimeDisplayRecoveryReconcileArgs<'_>,
@@ -937,23 +953,32 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
     let _runner_guard = args.runner_op_lock.lock().await;
     let (event, runner_info) = {
         let guard = args.media_runner.lock().unwrap_or_else(|p| p.into_inner());
-        let event = guard
-            .as_ref()
-            .and_then(HostMediaRunner::peek_runtime_display_recovery);
-        let runner_info = guard.as_ref().map(|runner| {
-            (
-                runner.instance_id(),
-                runner.active_display_id(),
-                runner.capture_backend_label().unwrap_or(""),
-                runner.runtime_recovery_generation(),
-            )
-        });
-        (event, runner_info)
+        match guard.as_ref() {
+            Some(runner) => {
+                let (event, live_recovery_gen, live_active_display_id) =
+                    runner.snapshot_runtime_display_recovery();
+                let runner_info = (
+                    runner.instance_id(),
+                    live_active_display_id,
+                    runner.capture_backend_label().unwrap_or(""),
+                    live_recovery_gen,
+                );
+                (event, Some(runner_info))
+            }
+            None => (None, None),
+        }
     };
     let Some(event) = event else {
-        if let Some((pending_gen, pending_display_id)) = *args.pending_recovery_negotiation {
-            let live_gen = runner_info.map(|info| info.3);
-            if live_gen != Some(pending_gen) {
+        if let Some((pending_instance_id, pending_gen, pending_display_id)) =
+            *args.pending_recovery_negotiation
+        {
+            let Some((live_instance_id, live_active_display_id, _, live_gen)) = runner_info else {
+                *args.pending_recovery_negotiation = None;
+                return false;
+            };
+            if (live_instance_id, live_gen, live_active_display_id)
+                != (pending_instance_id, pending_gen, pending_display_id)
+            {
                 *args.pending_recovery_negotiation = None;
                 return false;
             }
@@ -976,6 +1001,7 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
                 Err(err) => {
                     tracing::warn!(
                         session_id = %args.session_id,
+                        runner_instance_id = pending_instance_id,
                         display_id = pending_display_id,
                         recovery_generation = pending_gen,
                         error = %err,
@@ -991,8 +1017,23 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
     else {
         return false;
     };
+    if runner_instance_id == event.runner_instance_id
+        && live_active_display_id == event.previous_display_id
+    {
+        debug!(
+            session_id = %args.session_id,
+            runner_instance_id,
+            previous_display_id = event.previous_display_id,
+            recovered_display_id = event.recovered_display_id,
+            device_name = %event.device_name,
+            recovery_generation = event.recovery_generation,
+            "桌面被控端运行期显示恢复事件发布进行中（活跃显示 ID 仍为旧值），保留事件等待下一拍对账"
+        );
+        return false;
+    }
     if runner_instance_id != event.runner_instance_id
-        || live_active_display_id != event.recovered_display_id
+        || (live_active_display_id != event.recovered_display_id
+            && live_active_display_id != event.previous_display_id)
     {
         clear_recovery_event_if_generation(args.media_runner, event.recovery_generation);
         debug!(
@@ -1019,94 +1060,154 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
         );
         return false;
     }
-    // 在 confirm_active_display_if_matches 之前刷新并核对拓扑，确保新协商与注入器使用新拓扑。
-    let (base_gen, _) = args.orchestrator.displays_with_generation();
-    let refreshed = if let Some(enumerate) = args.orchestrator.display_enumerator() {
-        tokio::task::spawn_blocking(move || enumerate())
-            .await
-            .unwrap_or_default()
-    } else if args.allow_live_enumerate {
-        tokio::task::spawn_blocking(|| CaptureFactory::enumerate_displays().unwrap_or_default())
-            .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let descriptors = SessionTopologySyncState::probe_descriptors(&refreshed);
-    if !descriptors.is_empty() && !args.cancel.is_cancelled() {
-        let expected_name = event.device_name.trim();
-        let topology_matches = descriptors.iter().any(|d| {
-            d.id == event.recovered_display_id && d.name.trim().eq_ignore_ascii_case(expected_name)
-        });
-        if topology_matches {
-            let _ = args.sync_state.commit_probe(
+    if args.cancel.is_cancelled() {
+        return false;
+    }
+    // 在 confirm_active_display_if_matches 之前刷新、校验并提交匹配设备身份的拓扑，
+    // 确保重新计算出的 NegotiateStream 与注入器映射使用新拓扑而非旧尺寸/旧坐标。
+    let has_enumerator =
+        args.orchestrator.display_enumerator().is_some() || args.allow_live_enumerate;
+    if has_enumerator {
+        let (base_gen, _) = args.orchestrator.displays_with_generation();
+        let refreshed = if let Some(enumerate) = args.orchestrator.display_enumerator() {
+            tokio::task::spawn_blocking(move || enumerate())
+                .await
+                .unwrap_or_default()
+        } else {
+            tokio::task::spawn_blocking(|| CaptureFactory::enumerate_displays().unwrap_or_default())
+                .await
+                .unwrap_or_default()
+        };
+        if args.cancel.is_cancelled() {
+            return false;
+        }
+        let descriptors = SessionTopologySyncState::probe_descriptors(&refreshed);
+        if descriptors.is_empty()
+            || !topology_matches_recovered_device(
+                &descriptors,
+                event.recovered_display_id,
+                &event.device_name,
+            )
+        {
+            let (_, latest_cached) = args.orchestrator.displays_with_generation();
+            if !topology_matches_recovered_device(
+                &latest_cached,
+                event.recovered_display_id,
+                &event.device_name,
+            ) {
+                tracing::warn!(
+                    session_id = %args.session_id,
+                    recovered_display_id = event.recovered_display_id,
+                    device_name = %event.device_name,
+                    recovery_generation = event.recovery_generation,
+                    "桌面被控端运行期显示恢复尚未获得匹配的刷新拓扑，保留事件等待下一拍重试"
+                );
+                return false;
+            }
+        } else {
+            let committed = args.sync_state.commit_probe(
                 args.orchestrator,
                 args.session_id,
                 base_gen,
                 descriptors,
             );
-            if let Some(pending) = args
-                .sync_state
-                .pending_delivery(args.orchestrator, args.session_id)
-            {
-                let cur_gen = pending.generation;
-                let pending_displays = pending.displays;
-                if pending.sync_injector {
-                    let mut applied_injector = false;
-                    {
-                        let mut injector = args.injector.lock().unwrap_or_else(|p| p.into_inner());
-                        if !args.cancel.is_cancelled()
-                            && args
-                                .orchestrator
-                                .session_has_topology(args.session_id, cur_gen)
-                        {
-                            let infos = descriptors_to_display_infos(&pending_displays);
-                            if pending.reset_injector_topology {
-                                injector.reset_display_topology(infos);
-                            } else {
-                                injector.update_displays(infos);
-                            }
-                            applied_injector = true;
-                        }
-                    }
-                    if applied_injector
-                        && !args.cancel.is_cancelled()
+            if committed.is_none() {
+                let (_, latest_cached) = args.orchestrator.displays_with_generation();
+                if !topology_matches_recovered_device(
+                    &latest_cached,
+                    event.recovered_display_id,
+                    &event.device_name,
+                ) {
+                    tracing::warn!(
+                        session_id = %args.session_id,
+                        recovered_display_id = event.recovered_display_id,
+                        device_name = %event.device_name,
+                        recovery_generation = event.recovery_generation,
+                        "桌面被控端运行期显示恢复提交拓扑发生代次冲突且最新缓存仍不匹配，保留事件等待下一拍重试"
+                    );
+                    return false;
+                }
+            }
+        }
+        if let Some(pending) = args
+            .sync_state
+            .pending_delivery(args.orchestrator, args.session_id)
+        {
+            let cur_gen = pending.generation;
+            let pending_displays = pending.displays;
+            if pending.sync_injector {
+                let mut applied_injector = false;
+                {
+                    let mut injector = args.injector.lock().unwrap_or_else(|p| p.into_inner());
+                    if !args.cancel.is_cancelled()
                         && args
                             .orchestrator
                             .session_has_topology(args.session_id, cur_gen)
                     {
-                        args.sync_state.mark_injector_synced(cur_gen);
+                        let infos = descriptors_to_display_infos(&pending_displays);
+                        if pending.reset_injector_topology {
+                            injector.reset_display_topology(infos);
+                        } else {
+                            injector.update_displays(infos);
+                        }
+                        applied_injector = true;
                     }
+                }
+                if !applied_injector {
+                    tracing::warn!(
+                        session_id = %args.session_id,
+                        generation = cur_gen,
+                        recovered_display_id = event.recovered_display_id,
+                        device_name = %event.device_name,
+                        recovery_generation = event.recovery_generation,
+                        "桌面被控端运行期显示恢复同步输入注入器拓扑未完成，保留事件等待下一拍重试"
+                    );
+                    return false;
                 }
                 if !args.cancel.is_cancelled()
                     && args
                         .orchestrator
                         .session_has_topology(args.session_id, cur_gen)
                 {
-                    let topo_msg = ControlMessage::DisplayTopology(pending_displays);
-                    match args
-                        .webrtc_slot
-                        .send_control_prefer_p2p(args.peer, &topo_msg)
-                        .await
-                    {
-                        Ok(()) => args.sync_state.mark_delivered(cur_gen),
-                        Err(err) => tracing::warn!(
-                            session_id = %args.session_id,
-                            generation = cur_gen,
-                            error = %err,
-                            "桌面被控端发送运行期显示恢复刷新拓扑失败，交由后续 ABR tick 重试"
-                        ),
-                    }
+                    args.sync_state.mark_injector_synced(cur_gen);
                 }
             }
-        } else {
+            if !args.cancel.is_cancelled()
+                && args
+                    .orchestrator
+                    .session_has_topology(args.session_id, cur_gen)
+            {
+                let topo_msg = ControlMessage::DisplayTopology(pending_displays);
+                match args
+                    .webrtc_slot
+                    .send_control_prefer_p2p(args.peer, &topo_msg)
+                    .await
+                {
+                    Ok(()) => args.sync_state.mark_delivered(cur_gen),
+                    Err(err) => tracing::warn!(
+                        session_id = %args.session_id,
+                        generation = cur_gen,
+                        error = %err,
+                        "桌面被控端发送运行期显示恢复刷新拓扑失败，交由后续 ABR tick 重试"
+                    ),
+                }
+            }
+        }
+    } else {
+        let (_, cached_displays) = args.orchestrator.displays_with_generation();
+        if cached_displays.iter().any(|d| {
+            d.id == event.recovered_display_id
+                && !d.name.trim().is_empty()
+                && !d.name.trim().eq_ignore_ascii_case(event.device_name.trim())
+        }) {
             tracing::warn!(
                 session_id = %args.session_id,
                 recovered_display_id = event.recovered_display_id,
                 device_name = %event.device_name,
                 recovery_generation = event.recovery_generation,
-                "桌面被控端运行期显示恢复探测到的最新拓扑与目标设备名不匹配，跳过覆盖拓扑但继续对账活跃显示 ID"
+                "桌面被控端无枚举器模式下缓存拓扑在恢复 ID 处设备名冲突，保留事件等待拓扑更新"
             );
+            return false;
         }
     }
     let Some(latest_neg) = args.orchestrator.confirm_active_display_if_matches(
@@ -1184,8 +1285,11 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
             );
         }
         Err(err) => {
-            *args.pending_recovery_negotiation =
-                Some((event.recovery_generation, event.recovered_display_id));
+            *args.pending_recovery_negotiation = Some((
+                event.runner_instance_id,
+                event.recovery_generation,
+                event.recovered_display_id,
+            ));
             tracing::warn!(
                 session_id = %args.session_id,
                 previous_display_id = event.previous_display_id,
@@ -1240,11 +1344,15 @@ pub(crate) async fn run_locked_abr_display_switch_confirm(
     let (current_runner_display, live_recovery_gen, has_pending_recovery) = {
         let guard = args.media_runner.lock().unwrap_or_else(|p| p.into_inner());
         match guard.as_ref() {
-            Some(runner) => (
-                Some(runner.active_display_id()),
-                Some(runner.runtime_recovery_generation()),
-                runner.peek_runtime_display_recovery().is_some(),
-            ),
+            Some(runner) => {
+                let (event, live_gen, live_active_display_id) =
+                    runner.snapshot_runtime_display_recovery();
+                (
+                    Some(live_active_display_id),
+                    Some(live_gen),
+                    event.is_some(),
+                )
+            }
             None => (None, None, false),
         }
     };
@@ -1382,7 +1490,7 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
         let mut display_switch_retries = 0u8;
         let mut last_runner_instance_id: Option<u64> = None;
         let mut request_primary_idr_next_tick = false;
-        let mut pending_recovery_negotiation: Option<(u64, u16)> = None;
+        let mut pending_recovery_negotiation: Option<(u64, u64, u16)> = None;
         loop {
             tokio::select! {
                 _ = cancel_abr.cancelled() => break,
@@ -1425,11 +1533,12 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                         let runner_guard = runner_abr.lock().unwrap_or_else(|p| p.into_inner());
                         let (current_runner, has_pending_runtime_recovery) =
                             runner_guard.as_ref().map_or((None, false), |runner| {
-                                observed_recovery_generation =
-                                    runner.runtime_recovery_generation();
+                                let (event, recovery_gen, live_active_display_id) =
+                                    runner.snapshot_runtime_display_recovery();
+                                observed_recovery_generation = recovery_gen;
                                 (
-                                    Some((runner.instance_id(), runner.active_display_id())),
-                                    runner.peek_runtime_display_recovery().is_some(),
+                                    Some((runner.instance_id(), live_active_display_id)),
+                                    event.is_some(),
                                 )
                             });
                         if !has_pending_runtime_recovery {

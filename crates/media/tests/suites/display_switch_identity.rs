@@ -207,6 +207,7 @@ fn make_loop_state(
     active_display_id: u16,
     saved: PendingSwitchRollbackCapturer,
 ) -> HostLoopState {
+    let initial_device_name = capturer.active_display_device_name().map(str::to_owned);
     let (encoded_tx, _encoded_rx) = bounded(4);
     let (recovery_tx, _recovery_rx) = watch::channel(None);
     HostLoopState {
@@ -219,6 +220,7 @@ fn make_loop_state(
         counters: Arc::new(SharedHostCounters::new(1)),
         capture_backend_label: label_slot,
         active_display_id,
+        active_display_device_name: initial_device_name,
         shared_active_display_id,
         pending_display_switch: None,
         budget_gate: HostBudgetGate {
@@ -1012,4 +1014,290 @@ fn runtime_display_recovery_event_records_matching_instance_and_ignores_invalid(
             Duration::from_secs(2),
         ))
         .expect("shutdown runner");
+}
+
+/// B8.1 & B8.3 回归：`publish_runtime_display_recovery` / `snapshot_runtime_display_recovery`
+/// 单锁一致发布三元组，且 `publish_frame_display_transition` 仅在无未决切屏、ID 变化且设备名
+/// 大小写不敏感匹配时上报恢复事件。
+#[test]
+fn publish_frame_display_transition_emits_only_for_spontaneous_same_device_renumbering() {
+    use crate::pipeline::{RuntimeDisplayRecoveryEvent, publish_frame_display_transition};
+
+    let counters = SharedHostCounters::new(1);
+    counters.set_runner_instance_id(77);
+    let active = AtomicU16::new(0);
+
+    // 1. 显式切屏完成（had_pending_switch = true）：不得上报恢复事件，仅更新 active_display_id
+    assert_eq!(
+        publish_frame_display_transition(
+            &counters,
+            &active,
+            0,
+            1,
+            true,
+            Some(r"\\.\DISPLAY1"),
+            Some(r"\\.\DISPLAY1"),
+        ),
+        None
+    );
+    assert_eq!(
+        counters.snapshot_runtime_display_recovery(&active),
+        (None, 0, 1)
+    );
+
+    // 2. 设备名不同（跨屏切换/兜底）：不得上报恢复事件
+    assert_eq!(
+        publish_frame_display_transition(
+            &counters,
+            &active,
+            1,
+            0,
+            false,
+            Some(r"\\.\DISPLAY1"),
+            Some(r"\\.\DISPLAY3"),
+        ),
+        None
+    );
+    assert_eq!(
+        counters.snapshot_runtime_display_recovery(&active),
+        (None, 0, 0)
+    );
+
+    // 3. 缺失设备名或 ID 未变化：不得上报恢复事件
+    assert_eq!(
+        publish_frame_display_transition(
+            &counters,
+            &active,
+            0,
+            1,
+            false,
+            None,
+            Some(r"\\.\DISPLAY1"),
+        ),
+        None
+    );
+    assert_eq!(
+        counters.snapshot_runtime_display_recovery(&active),
+        (None, 0, 1)
+    );
+    assert_eq!(
+        publish_frame_display_transition(
+            &counters,
+            &active,
+            1,
+            1,
+            false,
+            Some(r"\\.\DISPLAY1"),
+            Some(r"\\.\DISPLAY1"),
+        ),
+        None
+    );
+    assert_eq!(
+        counters.snapshot_runtime_display_recovery(&active),
+        (None, 0, 1)
+    );
+
+    // 4. 自发同设备重编号（GDI→GDI / DXGI→DXGI / VRAM）：单锁原子发布事件、代次与新 ID
+    active.store(0, std::sync::atomic::Ordering::Release);
+    let rgen = publish_frame_display_transition(
+        &counters,
+        &active,
+        0,
+        1,
+        false,
+        Some(r"\\.\DISPLAY1"),
+        Some(r"  \\.\display1  "),
+    );
+    assert_eq!(rgen, Some(1));
+    assert_eq!(
+        counters.snapshot_runtime_display_recovery(&active),
+        (
+            Some(RuntimeDisplayRecoveryEvent {
+                previous_display_id: 0,
+                recovered_display_id: 1,
+                device_name: r"\\.\display1".to_owned(),
+                runner_instance_id: 77,
+                recovery_generation: 1,
+            }),
+            1,
+            1,
+        )
+    );
+
+    // 5. 无效 publish_runtime_display_recovery 仍更新 active_display_id 并返回 0
+    assert_eq!(
+        counters.publish_runtime_display_recovery(&active, 1, 2, "   "),
+        0
+    );
+    assert_eq!(
+        counters.snapshot_runtime_display_recovery(&active).2,
+        2,
+        "无效恢复发布仍应更新 active_display_id"
+    );
+}
+
+/// B8.3 回归：真实 `run_host_loop` 在 GDI→GDI 与 DXGI→DXGI 两种同后端下，
+/// 收到无未决显式切屏、同 `\\.\DISPLAY1` 设备名但 `display_id` 从 `0` 跳变为 `1` 的真实帧时，
+/// 必须通过 `snapshot_runtime_display_recovery()` 一致暴露 `(Some(event 0->1), gen 1, active_id 1)`。
+#[test]
+fn run_host_loop_emits_recovery_event_on_spontaneous_same_backend_renumbering() {
+    use crate::pipeline::RuntimeDisplayRecoveryEvent;
+
+    struct SpontaneousRenumberCapturer {
+        label: &'static str,
+        current_id: Arc<AtomicU16>,
+    }
+
+    impl ScreenCapturer for SpontaneousRenumberCapturer {
+        fn displays(&self) -> Result<Vec<DisplayInfo>, AppError> {
+            let id = self.current_id.load(std::sync::atomic::Ordering::Acquire);
+            Ok(vec![DisplayInfo {
+                id,
+                name: r"\\.\DISPLAY1".to_owned(),
+                is_primary: true,
+                width: 64,
+                height: 64,
+                ..DisplayInfo::default()
+            }])
+        }
+        fn select_display(&mut self, display_id: u16) -> Result<(), AppError> {
+            self.current_id
+                .store(display_id, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }
+        fn select_display_for_device(
+            &mut self,
+            display_id: u16,
+            _device_name: &str,
+        ) -> Result<(), AppError> {
+            self.select_display(display_id)
+        }
+        fn active_display_device_name(&self) -> Option<&str> {
+            Some(r"\\.\DISPLAY1")
+        }
+        fn selected_display_id(&self) -> Option<u16> {
+            Some(self.current_id.load(std::sync::atomic::Ordering::Acquire))
+        }
+        fn capture_next(&mut self, _timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
+            let id = self.current_id.load(std::sync::atomic::Ordering::Acquire);
+            let width = 64u32;
+            let height = 64u32;
+            let stride = width * 4;
+            Ok(CaptureOutcome::Frame(CapturedFrame {
+                display_id: id,
+                width,
+                height,
+                stride,
+                pixel_format: nndesk_application::ports::media::PixelFormat::Bgra8,
+                capture_timestamp_us: 1_000,
+                dirty_rects: Vec::new(),
+                data: vec![32; (stride * height) as usize],
+                cursor: None,
+            }))
+        }
+        fn backend_label(&self) -> Option<&'static str> {
+            Some(self.label)
+        }
+    }
+
+    struct EmittingEncoder;
+    impl VideoEncoder for EmittingEncoder {
+        fn kind(&self) -> VideoCodecKind {
+            VideoCodecKind::H264
+        }
+        fn is_hardware(&self) -> bool {
+            false
+        }
+        fn reconfigure(&mut self, _cfg: &EncoderConfig) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn request_keyframe(&mut self) {}
+        fn encode(
+            &mut self,
+            _frame: &CapturedFrame,
+            out: &mut Vec<u8>,
+        ) -> Result<EncodedPacketMeta, AppError> {
+            out.clear();
+            out.extend_from_slice(&[0, 0, 0, 1, 0x65]);
+            Ok(EncodedPacketMeta {
+                is_keyframe: true,
+                encode_time_us: 1,
+                is_hdr10: false,
+                is_chroma_444: false,
+            })
+        }
+    }
+
+    for backend in ["GDI", "DXGI"] {
+        let current_id = Arc::new(AtomicU16::new(0));
+        let cap_id = Arc::clone(&current_id);
+        let runner = super::HostMediaRunner::spawn_with_capturer_builder(
+            move || {
+                Ok(Box::new(SpontaneousRenumberCapturer {
+                    label: backend,
+                    current_id: cap_id,
+                }))
+            },
+            Box::new(EmittingEncoder),
+            crate::pipeline::HostMediaConfig {
+                initial_display_id: 0,
+                capture_timeout_ms: 5,
+                encoded_queue_depth: 16,
+                ..crate::pipeline::HostMediaConfig::default()
+            },
+            None,
+        )
+        .expect("spawn spontaneous renumber runner");
+        let expected_instance_id = runner.instance_id();
+
+        // 等待首帧（display_id = 0）稳定落入管线，确保 active_display_device_name 已初始化为 \\.\DISPLAY1
+        let encoded_rx = runner.encoded_receiver().clone();
+        let first_frame = encoded_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receive initial frame");
+        assert_eq!(first_frame.header.display_id, 0);
+        assert_eq!(
+            runner.snapshot_runtime_display_recovery(),
+            (None, 0, 0),
+            "{backend}: 首帧未发生重编号不应产生恢复事件"
+        );
+
+        // 模拟同后端自发重编号 0 -> 1（无 SwitchDisplay 命令）
+        current_id.store(1, std::sync::atomic::Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let snapshot = loop {
+            while encoded_rx.try_recv().is_ok() {}
+            let snap = runner.snapshot_runtime_display_recovery();
+            if snap.1 == 1 && snap.2 == 1 {
+                break snap;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{backend}: 等待自发重编号恢复事件超时，当前快照：{snap:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            snapshot,
+            (
+                Some(RuntimeDisplayRecoveryEvent {
+                    previous_display_id: 0,
+                    recovered_display_id: 1,
+                    device_name: r"\\.\DISPLAY1".to_owned(),
+                    runner_instance_id: expected_instance_id,
+                    recovery_generation: 1,
+                }),
+                1,
+                1,
+            ),
+            "{backend}: 自发重编号必须原子暴露 (Some(event 0->1), gen 1, active_id 1)"
+        );
+
+        let mut runner = runner;
+        runner
+            .shutdown(nndesk_application::ShutdownDeadline::from_timeout(
+                Duration::from_secs(2),
+            ))
+            .expect("shutdown spontaneous renumber runner");
+    }
 }

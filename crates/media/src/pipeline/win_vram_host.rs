@@ -393,20 +393,17 @@ struct VramHandoffCtx {
     encoder_recovery: watch::Sender<Option<HostEncoderFailure>>,
 }
 
-/// 将真实 GPU 采集帧的显示器 ID 发布给 runner；切屏候选和 capturer 查询都不具备确认语义。
-fn publish_captured_display_id(display_id: u16, active: &AtomicU16) {
-    active.store(display_id, Ordering::Release);
-}
-
 /// Windows VRAM 零拷贝被控端主循环：串接 4 槽环形纹理采集、背压抑制、静帧保活与硬编输出。
 /// 每轮命令只改变局部采集意图，共享实际 ID 仅在真实 `GpuCaptureOutcome::Frame` 分支更新。
 fn run_vram_host_loop(ctx: VramHostLoopContext) {
+    let initial_device_name = ctx.capturer.active_display_device_name().map(str::to_owned);
     let mut state = VramLoopState {
         capturer: ctx.capturer,
         encoder: ctx.encoder,
         encoded_tx: ctx.encoded_tx,
         counters: ctx.counters,
         active_display_id: Arc::clone(&ctx.active_display_id),
+        active_display_device_name: initial_device_name,
         frame_seq: ctx.config.initial_frame_seq.max(1),
         encoded_scratch: Vec::with_capacity(256 * 1024),
         cursor_tracker: CursorStateTracker::new(),
@@ -576,13 +573,28 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                 state.missing_display_retries = 0;
                 state.missing_display_retry_since = None;
                 state.missing_display_fallback_used = false;
+                let had_pending_switch = state.pending_display_switch.is_some();
+                let previous_display_id = ctx.active_display_id.load(Ordering::Acquire);
                 if !state.complete_confirmed_display_switch(frame.display_id) {
                     continue;
                 }
                 // 命令在同一线程先于捕获处理，当前真实 GPU 帧自然携带最新 epoch。
                 state.awaiting_cursor_epoch_frame = false;
                 let frame_epoch = state.cursor_capture_epoch;
-                publish_captured_display_id(frame.display_id, ctx.active_display_id.as_ref());
+                let current_device_name = state
+                    .capturer
+                    .active_display_device_name()
+                    .map(str::to_owned);
+                let _ = crate::pipeline::publish_frame_display_transition(
+                    &state.counters,
+                    ctx.active_display_id.as_ref(),
+                    previous_display_id,
+                    frame.display_id,
+                    had_pending_switch,
+                    state.active_display_device_name.as_deref(),
+                    current_device_name.as_deref(),
+                );
+                state.active_display_device_name = current_device_name;
                 state.counters.record_capture_healthy();
                 state
                     .counters
@@ -775,22 +787,28 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                 let gdi_display_id = gdi.selected_display_id();
                 let pending = state.pending_display_switch.take();
                 if pending.is_none() {
-                    // 必须在 Release 发布新 active_display_id 之前记录恢复事件与代次，
-                    // 确保观测到新显示 ID 的 ABR 线程必定同步看到新 recovery_generation 与事件。
-                    if gdi_display_id != display_id
-                        && let Some(name) = target_device_name
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    {
-                        state.counters.record_runtime_display_recovery(
+                    // 必须在单把恢复互斥锁内原子发布恢复事件、recovery_generation 与新 active_display_id，
+                    // 避免 ABR 线程观测到撕裂的「有事件但 ID 仍为旧值」中间态。
+                    let recovered_name = target_device_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            gdi.active_display_device_name()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        });
+                    if let Some(name) = recovered_name {
+                        state.counters.publish_runtime_display_recovery(
+                            ctx.active_display_id.as_ref(),
                             display_id,
                             gdi_display_id,
                             name,
                         );
+                    } else {
+                        ctx.active_display_id
+                            .store(gdi_display_id, Ordering::Release);
                     }
-                    ctx.active_display_id
-                        .store(gdi_display_id, Ordering::Release);
                 }
                 let initial_display_id = pending
                     .as_ref()

@@ -1050,6 +1050,33 @@ impl HostMediaRunner {
         )
     }
 
+    /// 在单把恢复互斥锁内原子发布恢复事件、`recovery_generation` 与新 `active_display_id`。
+    pub fn publish_runtime_display_recovery(
+        &self,
+        previous_display_id: u16,
+        recovered_display_id: u16,
+        device_name: impl Into<String>,
+    ) -> u64 {
+        self.counters.publish_runtime_display_recovery(
+            &self.active_display_id,
+            previous_display_id,
+            recovered_display_id,
+            device_name,
+        )
+    }
+
+    /// 在单把恢复互斥锁内一致读取 `(待消费恢复事件, recovery_generation, active_display_id)` 快照。
+    pub fn snapshot_runtime_display_recovery(
+        &self,
+    ) -> (
+        Option<crate::pipeline::RuntimeDisplayRecoveryEvent>,
+        u64,
+        u16,
+    ) {
+        self.counters
+            .snapshot_runtime_display_recovery(&self.active_display_id)
+    }
+
     /// 返回当前管线统计快照。
     pub fn stats(&self) -> HostMediaStats {
         self.counters.snapshot()
@@ -1234,6 +1261,9 @@ struct HostLoopState {
     #[cfg(windows)]
     capture_backend_label: Arc<Mutex<Option<&'static str>>>,
     active_display_id: u16,
+    /// 最近一次已确认帧或显式切屏/恢复落地的 Windows `DeviceName`，用于识别同后端自发重编号。
+    #[cfg(windows)]
+    active_display_device_name: Option<String>,
     shared_active_display_id: Arc<AtomicU16>,
     pending_display_switch: Option<PendingDisplaySwitch>,
     budget_gate: HostBudgetGate,
@@ -1500,6 +1530,10 @@ impl HostLoopState {
                             ) {
                                 Ok(actual_id) => {
                                     self.active_display_id = actual_id;
+                                    self.active_display_device_name = self
+                                        .capturer
+                                        .active_display_device_name()
+                                        .map(str::to_owned);
                                     self.shared_active_display_id
                                         .store(actual_id, Ordering::Release);
                                 }
@@ -1526,6 +1560,10 @@ impl HostLoopState {
                             match restored {
                                 Ok(actual_id) => {
                                     self.active_display_id = actual_id;
+                                    self.active_display_device_name = self
+                                        .capturer
+                                        .active_display_device_name()
+                                        .map(str::to_owned);
                                     self.shared_active_display_id
                                         .store(actual_id, Ordering::Release);
                                 }
@@ -1552,6 +1590,10 @@ impl HostLoopState {
                 );
                 self.capture_suspended_after_rollback_failure = false;
                 self.active_display_id = display_id;
+                self.active_display_device_name = self
+                    .capturer
+                    .active_display_device_name()
+                    .map(str::to_owned);
                 self.reset_display_switch_state();
                 self.begin_cursor_epoch(epoch);
                 return Ok(self.active_display_id);
@@ -1568,6 +1610,10 @@ impl HostLoopState {
                     {
                         Ok(actual_id) => {
                             self.active_display_id = actual_id;
+                            self.active_display_device_name = self
+                                .capturer
+                                .active_display_device_name()
+                                .map(str::to_owned);
                             self.shared_active_display_id
                                 .store(actual_id, Ordering::Release);
                         }
@@ -1591,6 +1637,10 @@ impl HostLoopState {
                     {
                         Ok(actual_id) => {
                             self.active_display_id = actual_id;
+                            self.active_display_device_name = self
+                                .capturer
+                                .active_display_device_name()
+                                .map(str::to_owned);
                             self.shared_active_display_id
                                 .store(actual_id, Ordering::Release);
                         }
@@ -1621,6 +1671,13 @@ impl HostLoopState {
         }
         self.capture_suspended_after_rollback_failure = false;
         self.active_display_id = display_id;
+        #[cfg(windows)]
+        {
+            self.active_display_device_name = self
+                .capturer
+                .active_display_device_name()
+                .map(str::to_owned);
+        }
         self.reset_display_switch_state();
         Ok(self.active_display_id)
     }
@@ -1675,6 +1732,10 @@ impl HostLoopState {
                             match restored {
                                 Ok(actual_id) => {
                                     self.active_display_id = actual_id;
+                                    self.active_display_device_name = self
+                                        .capturer
+                                        .active_display_device_name()
+                                        .map(str::to_owned);
                                     self.shared_active_display_id
                                         .store(actual_id, Ordering::Release);
                                 }
@@ -1753,6 +1814,13 @@ impl HostLoopState {
             Ok(actual_restored_id) => {
                 self.capture_suspended_after_rollback_failure = false;
                 self.active_display_id = actual_restored_id;
+                #[cfg(windows)]
+                {
+                    self.active_display_device_name = self
+                        .capturer
+                        .active_display_device_name()
+                        .map(str::to_owned);
+                }
                 self.shared_active_display_id
                     .store(actual_restored_id, Ordering::Release);
                 self.reset_display_switch_state();
@@ -1830,6 +1898,13 @@ impl HostLoopState {
             return false;
         }
         self.active_display_id = actual_display_id;
+        #[cfg(windows)]
+        {
+            self.active_display_device_name = self
+                .capturer
+                .active_display_device_name()
+                .map(str::to_owned);
+        }
         self.shared_active_display_id
             .store(actual_display_id, Ordering::Release);
         self.reset_display_switch_state();
@@ -2207,23 +2282,32 @@ impl HostLoopState {
         ) {
             Ok(capturer) => {
                 let matched_id = capturer.selected_display_id();
-                // 必须在 Release 发布新 active_display_id 之前记录恢复事件与代次，
-                // 避免读端看到新显示 ID 时漏看恢复事件或持有旧 recovery_generation。
-                if matched_id != previous_display_id
-                    && let Some(name) = current_device_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                {
-                    self.counters.record_runtime_display_recovery(
+                // 必须在单把恢复互斥锁内原子发布事件、recovery_generation 与新 active_display_id，
+                // 避免读端观测到撕裂的「有事件但 ID 仍为旧值」中间态。
+                let recovered_device_name = capturer
+                    .active_display_device_name()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        current_device_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_owned);
+                if let Some(name) = recovered_device_name.as_deref() {
+                    self.counters.publish_runtime_display_recovery(
+                        &self.shared_active_display_id,
                         previous_display_id,
                         matched_id,
                         name,
                     );
+                } else {
+                    self.shared_active_display_id
+                        .store(matched_id, Ordering::Release);
                 }
                 self.active_display_id = matched_id;
-                self.shared_active_display_id
-                    .store(matched_id, Ordering::Release);
+                self.active_display_device_name = recovered_device_name;
                 self.capturer = Box::new(capturer);
                 *self
                     .capture_backend_label
@@ -2491,6 +2575,8 @@ impl HostLoopState {
 /// 运行通用采集编码主循环；预算暂停时仍排空命令但跳过采集、静帧补编与保活，恢复后强制 IDR。
 /// 暂停保留最后一张真实桌面静帧；只有实际切屏、访问丢失或捕获尺寸变化才清缓存，色彩变化仍重编原像素。
 pub(crate) fn run_host_loop(ctx: HostLoopContext) {
+    #[cfg(windows)]
+    let initial_device_name = ctx.capturer.active_display_device_name().map(str::to_owned);
     let mut state = HostLoopState {
         startup_gate: ctx.startup_gate,
         startup_failures: 0,
@@ -2502,6 +2588,8 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         #[cfg(windows)]
         capture_backend_label: ctx.capture_backend_label,
         active_display_id: ctx.config.initial_display_id,
+        #[cfg(windows)]
+        active_display_device_name: initial_device_name,
         shared_active_display_id: ctx.active_display_id,
         pending_display_switch: ctx.pending_display_switch,
         budget_gate: HostBudgetGate {
@@ -2674,6 +2762,8 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                     state.missing_display_retry_since = None;
                     state.missing_display_fallback_used = false;
                 }
+                let had_pending_switch = state.pending_display_switch.is_some();
+                let previous_display_id = state.active_display_id;
                 if !state.complete_confirmed_display_switch(frame.display_id) {
                     if let Some(pool) = &state.recycle_pool {
                         pool.recycle(frame.data);
@@ -2685,9 +2775,35 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                 let frame_epoch = state.cursor_capture_epoch;
                 let display_changed = state.active_display_id != frame.display_id;
                 state.active_display_id = frame.display_id;
-                state
-                    .shared_active_display_id
-                    .store(frame.display_id, Ordering::Release);
+                #[cfg(windows)]
+                {
+                    let current_device_name = state
+                        .capturer
+                        .active_display_device_name()
+                        .map(str::to_owned);
+                    let _ = crate::pipeline::publish_frame_display_transition(
+                        &state.counters,
+                        &state.shared_active_display_id,
+                        previous_display_id,
+                        frame.display_id,
+                        had_pending_switch,
+                        state.active_display_device_name.as_deref(),
+                        current_device_name.as_deref(),
+                    );
+                    state.active_display_device_name = current_device_name;
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = crate::pipeline::publish_frame_display_transition(
+                        &state.counters,
+                        &state.shared_active_display_id,
+                        previous_display_id,
+                        frame.display_id,
+                        had_pending_switch,
+                        None,
+                        None,
+                    );
+                }
                 if display_changed {
                     state.reset_display_switch_state();
                 }

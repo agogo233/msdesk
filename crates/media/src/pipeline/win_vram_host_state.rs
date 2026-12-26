@@ -80,6 +80,8 @@ pub(crate) struct VramLoopState {
     pub(crate) counters: Arc<SharedHostCounters>,
     /// 最后真实 GPU 帧确认的共享显示器 ID，也是超时回滚的目标。
     pub(crate) active_display_id: Arc<AtomicU16>,
+    /// 最近一次已确认帧或显式切屏/恢复落地的 Windows `DeviceName`，用于识别 VRAM 同后端自发重编号。
+    pub(crate) active_display_device_name: Option<String>,
     pub(crate) budget_gate: HostBudgetGate,
     pub(crate) frame_seq: u64,
     pub(crate) encoded_scratch: Vec<u8>,
@@ -196,6 +198,10 @@ impl VramLoopState {
         self.capturer.select_display(display_id)?;
         self.capture_suspended_after_rollback_failure = false;
         let actual = self.capturer.selected_display_info().id;
+        self.active_display_device_name = self
+            .capturer
+            .active_display_device_name()
+            .map(str::to_owned);
         self.reset_display_switch_state();
         Ok(actual)
     }
@@ -291,13 +297,21 @@ impl VramLoopState {
             &mut self.capture_suspended_after_rollback_failure,
             notify_caller,
         );
-        if let VramRollbackOutcome::Suspended { error, .. } = outcome {
-            warn!(
-                display_id = previous_display_id,
-                error = %error,
-                "VRAM 确认切屏回滚时恢复旧采集显示器失败，挂起采集等待后续显式切屏"
-            );
-            self.counters.record_capture_access_lost();
+        match outcome {
+            VramRollbackOutcome::Restored { .. } => {
+                self.active_display_device_name = self
+                    .capturer
+                    .active_display_device_name()
+                    .map(str::to_owned);
+            }
+            VramRollbackOutcome::Suspended { error, .. } => {
+                warn!(
+                    display_id = previous_display_id,
+                    error = %error,
+                    "VRAM 确认切屏回滚时恢复旧采集显示器失败，挂起采集等待后续显式切屏"
+                );
+                self.counters.record_capture_access_lost();
+            }
         }
         self.reset_display_switch_state();
         if let Some(err) = reply_err {
@@ -343,6 +357,10 @@ impl VramLoopState {
         }
         self.active_display_id
             .store(actual_display_id, Ordering::Release);
+        self.active_display_device_name = self
+            .capturer
+            .active_display_device_name()
+            .map(str::to_owned);
         self.reset_display_switch_state();
         if pending
             .reply
@@ -787,6 +805,10 @@ impl VramLoopState {
                             ) {
                                 Ok(actual_id) => {
                                     self.active_display_id.store(actual_id, Ordering::Release);
+                                    self.active_display_device_name = self
+                                        .capturer
+                                        .active_display_device_name()
+                                        .map(str::to_owned);
                                 }
                                 Err(restore_err) => {
                                     self.capture_suspended_after_rollback_failure = true;
@@ -881,6 +903,10 @@ impl VramLoopState {
                         ) {
                             Ok(actual_id) => {
                                 self.active_display_id.store(actual_id, Ordering::Release);
+                                self.active_display_device_name = self
+                                    .capturer
+                                    .active_display_device_name()
+                                    .map(str::to_owned);
                             }
                             Err(restore_err) => {
                                 self.capture_suspended_after_rollback_failure = true;
