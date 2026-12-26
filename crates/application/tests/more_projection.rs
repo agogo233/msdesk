@@ -118,7 +118,7 @@ fn local_item_is_first_and_delegated_controllers_are_folded() {
     assert!(!items[1].is_local);
 }
 
-/// 确认客户端类型优先于桌面平台，并按在线、类别与名称稳定排序去重。
+/// 确认「更多」仅保留本机与移动端/网页端主控，桌面伴生主控（含旧版无 `client_kind` 记录）与未知类型一律不展示。
 #[test]
 fn controllers_are_classified_deduplicated_and_sorted() {
     let entries = vec![
@@ -154,6 +154,14 @@ fn controllers_are_classified_deduplicated_and_sorted() {
             None,
             true,
         ),
+        controller(
+            "legacy-desktop-1",
+            "DESKTOP-L9FG31V",
+            "windows",
+            None,
+            None,
+            false,
+        ),
         controller("unknown-0001", "Unknown", "unknown", None, None, true),
         controller(
             "offline-mobile-1",
@@ -166,15 +174,14 @@ fn controllers_are_classified_deduplicated_and_sorted() {
     ];
     let items = build_more_device_info_items(local_item(), &[], &[], &entries);
 
-    assert_eq!(items.len(), 6);
+    assert_eq!(items.len(), 4);
     assert_eq!(items[1].endpoint_id, endpoint("mobile-0001"));
     assert_eq!(items[1].kind, DeviceInfoKind::MobileController);
     assert_eq!(items[2].endpoint_id, endpoint("web-0001"));
     assert_eq!(items[2].kind, DeviceInfoKind::BrowserController);
     assert_eq!(items[2].name, "alpha browser");
-    assert_eq!(items[3].kind, DeviceInfoKind::DesktopController);
-    assert_eq!(items[4].kind, DeviceInfoKind::UnknownController);
-    assert_eq!(items[5].name, "Offline mobile");
+    assert_eq!(items[3].endpoint_id, endpoint("offline-mobile-1"));
+    assert_eq!(items[3].name, "Offline mobile");
 }
 
 #[derive(Default)]
