@@ -9364,7 +9364,7 @@ async fn b8_8_abr_terminal_settlement_skips_when_runtime_recovery_or_runner_adva
     {
         use super::super::media::{
             DisplaySwitchAction, MAX_DISPLAY_SWITCH_RETRIES, display_switch_action,
-            settle_display_switch,
+            settle_display_switch, sync_runner_switch_state,
         };
         use crate::session_pumps::{AbrExhaustedSettlement, apply_abr_exhausted_settlement};
 
@@ -9562,6 +9562,39 @@ async fn b8_8_abr_terminal_settlement_skips_when_runtime_recovery_or_runner_adva
         );
         assert_eq!(orchestrator.active_display_id(sid), Some(2));
         assert_eq!(pending_display_switch, None);
+        assert_eq!(
+            display_switch_retries, MAX_DISPLAY_SWITCH_RETRIES,
+            "延后耗尽兜底对账完成后必须保持同运行器实例重试耗尽锁存"
+        );
+        let current_instance_id = primary_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .expect("runner1")
+            .instance_id();
+        assert_eq!(
+            current_instance_id, old_instance_id,
+            "延后耗尽兜底对账完成时运行器实例未更换"
+        );
+        let mut last_runner_instance_id = Some(old_instance_id);
+        sync_runner_switch_state(
+            &mut last_runner_instance_id,
+            &mut pending_display_switch,
+            &mut display_switch_retries,
+            Some((old_instance_id, 3)),
+            Some(2),
+        );
+        assert_eq!(pending_display_switch, None);
+        assert_eq!(display_switch_retries, MAX_DISPLAY_SWITCH_RETRIES);
+        sync_runner_switch_state(
+            &mut last_runner_instance_id,
+            &mut pending_display_switch,
+            &mut display_switch_retries,
+            Some((old_instance_id + 1000, 3)),
+            Some(2),
+        );
+        assert_eq!(display_switch_retries, 0);
+        assert_eq!(pending_display_switch, Some(2));
         assert!(
             primary_runner
                 .lock()

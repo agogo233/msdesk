@@ -1413,7 +1413,12 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
         .is_some_and(|id| id == event.recovered_display_id || expected_prior_ids.contains(&id))
     {
         *pending_display_switch = None;
-        *display_switch_retries = 0;
+        // 仅在未耗尽且非延后耗尽兜底时复位重试计数，严格保持“同运行器实例耗尽锁存”不变量。
+        if exhausted_fallback_target.is_none()
+            && *display_switch_retries < MAX_DISPLAY_SWITCH_RETRIES
+        {
+            *display_switch_retries = 0;
+        }
     }
     if !clear_recovery_event_if_generation(args.media_runner, event.recovery_generation) {
         return false;
