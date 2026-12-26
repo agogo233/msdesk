@@ -1098,6 +1098,23 @@ pub(crate) fn is_degradable_dxgi_capture_failure(err: &AppError) -> bool {
     is_dxgi_failure && crate::capture::should_fallback_windows_dxgi_to_gdi(err)
 }
 
+/// 判定切屏失败后是否需要重新调用 `select_display(previous_display_id)` 恢复原采集输出。
+///
+/// 设计约束：
+/// - 仅 DXGI 的 `init_duplication_for_detailed` 可能在解析绑定后先执行 `reset_duplication()` 再返回失败；
+///   GDI、macOS/Linux 及测试替身失败时不会拆毁旧输出，重选只会产生多余调用。
+/// - `AppError::NotFound` 与 `dxgi_gdi_only_target_error` 在 `reset_duplication()` 之前返回，无需重选。
+/// - 不按 `previous_display_id == display_id` 跳过：独占虚拟屏切换或恢复时同 ID 重建仍可能已重置 DXGI。
+#[cfg(windows)]
+pub(crate) fn should_reselect_previous_after_switch_error(
+    backend_label: Option<&str>,
+    err: &AppError,
+) -> bool {
+    backend_label == Some("DXGI")
+        && !matches!(err, AppError::NotFound(_))
+        && !crate::capture::is_dxgi_gdi_only_target_error(err)
+}
+
 /// 检查 `select_display` 成功后的目标是否仍存在于采集器拓扑中。
 /// 空列表无法反证目标，按既有语义放行；查询失败则返回错误，由调用方 fail-closed 保留旧 ID。
 pub(crate) fn capturer_display_confirmed(
@@ -1236,6 +1253,10 @@ impl HostLoopState {
         if let Err(err) = self.capturer.select_display(display_id) {
             #[cfg(windows)]
             {
+                let reselect_previous = should_reselect_previous_after_switch_error(
+                    self.capturer.backend_label(),
+                    &err,
+                );
                 let gdi = match self.build_exact_target_gdi_for_switch(display_id, err) {
                     Ok(cap) => cap,
                     Err(switch_err) => {
@@ -1245,7 +1266,7 @@ impl HostLoopState {
                                 .capture_backend_label
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner()) = prev_label;
-                        } else {
+                        } else if reselect_previous {
                             let _ = self.capturer.select_display(previous_display_id);
                         }
                         return Err(switch_err);
@@ -1324,10 +1345,16 @@ impl HostLoopState {
         if let Err(err) = self.capturer.select_display(display_id) {
             #[cfg(windows)]
             {
+                let reselect_previous = should_reselect_previous_after_switch_error(
+                    self.capturer.backend_label(),
+                    &err,
+                );
                 let gdi = match self.build_exact_target_gdi_for_switch(display_id, err) {
                     Ok(cap) => cap,
                     Err(switch_err) => {
-                        let _ = self.capturer.select_display(previous_display_id);
+                        if reselect_previous {
+                            let _ = self.capturer.select_display(previous_display_id);
+                        }
                         return Err(switch_err);
                     }
                 };

@@ -37,8 +37,8 @@ use crate::{
         host_runner::{
             EncoderPipelineShape, HostBudgetGate, HostPipelineCommand,
             commit_suspend_capture_lease, is_degradable_dxgi_capture_failure,
-            pin_reconfigure_to_captured_dimensions, target_frame_interval,
-            track_captured_dimensions,
+            pin_reconfigure_to_captured_dimensions, should_reselect_previous_after_switch_error,
+            target_frame_interval, track_captured_dimensions,
         },
         is_pending_display_switch_expired, register_pending_display_switch,
         still_keepalive::{
@@ -647,7 +647,12 @@ impl VramLoopState {
                                 pending_display_switch: None,
                             }));
                         }
-                        let _ = self.capturer.select_display(previous_display_id);
+                        if should_reselect_previous_after_switch_error(
+                            self.capturer.backend_label(),
+                            &err,
+                        ) {
+                            let _ = self.capturer.select_display(previous_display_id);
+                        }
                         warn!("VRAM 采集切换显示器 #{display_id} 失败：{err}");
                     }
                 }
@@ -687,7 +692,12 @@ impl VramLoopState {
                             pending_display_switch: Some(pending),
                         }));
                     }
-                    if result.is_err() {
+                    if let Err(ref err) = result
+                        && should_reselect_previous_after_switch_error(
+                            self.capturer.backend_label(),
+                            err,
+                        )
+                    {
                         let _ = self.capturer.select_display(previous_display_id);
                     }
                     let pending = PendingDisplaySwitch {
