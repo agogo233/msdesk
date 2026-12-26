@@ -20,6 +20,11 @@ pub(crate) use fatal::spawn_host_media_fatal_watcher;
 pub use running::{
     PublishedPeerCapabilitiesState, RunningHostSession, run_video_capabilities_publisher,
 };
+#[cfg(test)]
+pub(crate) use subordinate::{
+    AbrSwitchConfirmArgs, RuntimeDisplayRecoveryReconcileArgs,
+    run_locked_abr_display_switch_confirm, run_locked_runtime_display_recovery_reconcile,
+};
 
 use std::{
     path::PathBuf,

@@ -152,6 +152,103 @@ pub(crate) async fn send_system_control_ack(
         .await;
 }
 
+/// 桌面被控端显式主屏切屏在持有 `runner_op_lock` 下的最小执行依赖包，供控制面与回归测试复用同一套生产锁序。
+pub(crate) struct ExplicitSwitchArgs<'a> {
+    pub(crate) runner_op_lock: &'a tokio::sync::Mutex<()>,
+    pub(crate) orchestrator: &'a nndesk_application::HostSessionOrchestrator,
+    pub(crate) session_id: nndesk_domain::SessionId,
+    pub(crate) subordinate_runners: &'a crate::host_pumps::subordinate::SubordinateDisplayMap,
+    pub(crate) media_runner: &'a std::sync::Mutex<Option<nndesk_media::HostMediaRunner>>,
+    pub(crate) capture_backend: &'static str,
+    pub(crate) webrtc_slot: &'a WebRtcSessionSlot,
+    pub(crate) peer: &'a Arc<IrohPeerTransport>,
+}
+
+/// 在持有 `runner_op_lock` 下执行桌面被控端显式主屏切屏：先复核编排器逻辑目标是否仍等于 `display_id`，
+/// 退订副屏后二次复核，再消费真实确认的 `actual_display_id` 原子提交编排器并推送权威 `NegotiateStream`。
+pub(crate) async fn run_locked_explicit_display_switch(
+    args: ExplicitSwitchArgs<'_>,
+    display_id: u16,
+) {
+    let _runner_guard = args.runner_op_lock.lock().await;
+    if args
+        .orchestrator
+        .session_negotiated_if_active_display(args.session_id, display_id)
+        .is_none()
+    {
+        tracing::debug!(
+            session_id = %args.session_id,
+            display_id,
+            "桌面被控端显式切屏获得 runner_op_lock 前已被更新目标取代或会话已结束，跳过物理切屏"
+        );
+        return;
+    }
+    args.subordinate_runners
+        .unsubscribe_display(display_id)
+        .await;
+    // 退订副屏的异步关闭窗口内可能已被更新切屏目标取代或会话结束，必须二次复核后再发起物理切屏。
+    if args
+        .orchestrator
+        .session_negotiated_if_active_display(args.session_id, display_id)
+        .is_none()
+    {
+        tracing::debug!(
+            session_id = %args.session_id,
+            display_id,
+            "桌面被控端显式切屏退订副屏后已被更新目标取代或会话已结束，跳过物理切屏"
+        );
+        return;
+    }
+    match args
+        .subordinate_runners
+        .confirm_primary_display_switch(display_id, args.capture_backend)
+        .await
+    {
+        Ok(actual_display_id) => {
+            if let Some(latest_neg) = args.orchestrator.confirm_active_display_if_matches(
+                args.session_id,
+                display_id,
+                actual_display_id,
+            ) {
+                let msg = ControlMessage::NegotiateStream(latest_neg);
+                let _ = args
+                    .webrtc_slot
+                    .send_control_prefer_p2p(args.peer, &msg)
+                    .await;
+            }
+        }
+        Err(err) => {
+            let actual_id = args
+                .media_runner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map(|runner| runner.active_display_id());
+            if let Some(actual_display_id) = actual_id
+                && let Some(restored_neg) = args.orchestrator.reconcile_active_display_if_matches(
+                    args.session_id,
+                    display_id,
+                    actual_display_id,
+                )
+            {
+                if let Some(latest_neg) = args
+                    .orchestrator
+                    .session_negotiated_if_active_display(args.session_id, restored_neg.display_id)
+                {
+                    let msg = ControlMessage::NegotiateStream(latest_neg);
+                    let _ = args
+                        .webrtc_slot
+                        .send_control_prefer_p2p(args.peer, &msg)
+                        .await;
+                }
+                tracing::warn!(%err, display_id, actual_display_id, "确认主屏切屏失败，已回退逻辑目标至实际采集屏");
+            } else {
+                tracing::warn!(%err, display_id, actual_id = ?actual_id, "确认主屏切屏失败，跳过回退（可能已被更新切屏取代或无活跃运行器）");
+            }
+        }
+    }
+}
+
 /// 分发通过编排器权限校验后的控制消息异步 OS/媒体副作用；所有耗时操作均下沉至独立后台任务以保持 Plane 0 零阻塞。
 /// 应用质量和窗口命令不得复用桌面媒体管线，仅共享剪贴板处理。
 pub(super) fn dispatch_authorized_side_effects(
@@ -227,89 +324,20 @@ pub(super) fn dispatch_authorized_side_effects(
         ControlMessage::SwitchDisplay { display_id } if !ctx.video_free => {
             let c_switch = Arc::clone(ctx);
             tokio::spawn(async move {
-                let _runner_guard = c_switch.runner_op_lock.lock().await;
-                if c_switch
-                    .orchestrator
-                    .session_negotiated_if_active_display(c_switch.session_id, display_id)
-                    .is_none()
-                {
-                    tracing::debug!(
-                        session_id = %c_switch.session_id,
-                        display_id,
-                        "桌面被控端显式切屏获得 runner_op_lock 前已被更新目标取代或会话已结束，跳过物理切屏"
-                    );
-                    return;
-                }
-                c_switch
-                    .subordinate_runners
-                    .unsubscribe_display(display_id)
-                    .await;
-                // 退订副屏的异步关闭窗口内可能已被更新切屏目标取代或会话结束，必须二次复核后再发起物理切屏。
-                if c_switch
-                    .orchestrator
-                    .session_negotiated_if_active_display(c_switch.session_id, display_id)
-                    .is_none()
-                {
-                    tracing::debug!(
-                        session_id = %c_switch.session_id,
-                        display_id,
-                        "桌面被控端显式切屏退订副屏后已被更新目标取代或会话已结束，跳过物理切屏"
-                    );
-                    return;
-                }
-                match c_switch
-                    .subordinate_runners
-                    .confirm_primary_display_switch(display_id, c_switch.capture_backend)
-                    .await
-                {
-                    Ok(actual_display_id) => {
-                        if let Some(latest_neg) =
-                            c_switch.orchestrator.confirm_active_display_if_matches(
-                                c_switch.session_id,
-                                display_id,
-                                actual_display_id,
-                            )
-                        {
-                            let msg = ControlMessage::NegotiateStream(latest_neg);
-                            let _ = c_switch
-                                .webrtc_slot
-                                .send_control_prefer_p2p(&c_switch.peer_ctrl, &msg)
-                                .await;
-                        }
-                    }
-                    Err(err) => {
-                        let actual_id = c_switch
-                            .runner_for_ctrl
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .as_ref()
-                            .map(|runner| runner.active_display_id());
-                        if let Some(actual_display_id) = actual_id
-                            && let Some(restored_neg) =
-                                c_switch.orchestrator.reconcile_active_display_if_matches(
-                                    c_switch.session_id,
-                                    display_id,
-                                    actual_display_id,
-                                )
-                        {
-                            if let Some(latest_neg) =
-                                c_switch.orchestrator.session_negotiated_if_active_display(
-                                    c_switch.session_id,
-                                    restored_neg.display_id,
-                                )
-                            {
-                                let msg = ControlMessage::NegotiateStream(latest_neg);
-                                let _ = c_switch
-                                    .webrtc_slot
-                                    .send_control_prefer_p2p(&c_switch.peer_ctrl, &msg)
-                                    .await;
-                            }
-                            tracing::warn!(%err, display_id, actual_display_id, "确认主屏切屏失败，已回退逻辑目标至实际采集屏");
-                        } else {
-                            tracing::warn!(%err, display_id, actual_id = ?actual_id, "确认主屏切屏失败，跳过回退（可能已被更新切屏取代或无活跃运行器）");
-                        }
-                    }
-                }
+                run_locked_explicit_display_switch(
+                    ExplicitSwitchArgs {
+                        runner_op_lock: &c_switch.runner_op_lock,
+                        orchestrator: &c_switch.orchestrator,
+                        session_id: c_switch.session_id,
+                        subordinate_runners: &c_switch.subordinate_runners,
+                        media_runner: &c_switch.runner_for_ctrl,
+                        capture_backend: c_switch.capture_backend,
+                        webrtc_slot: &c_switch.webrtc_slot,
+                        peer: &c_switch.peer_ctrl,
+                    },
+                    display_id,
+                )
+                .await;
             });
         }
         ControlMessage::SubscribeDisplay {

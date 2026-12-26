@@ -13,7 +13,10 @@
 //! @author kongweiguang
 
 use std::{
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -276,6 +279,11 @@ pub(crate) struct SharedHostCounters {
     pub(crate) consecutive_access_lost_polls: AtomicU64,
     /// 原子打包最近真实采集帧的 `(display_id: u16 << 48 | width: u24 << 24 | height: u24)`，`0` 表示尚未采集。
     pub(crate) captured_dims_packed: AtomicU64,
+    /// 所属 `HostMediaRunner` 实例 ID，跨 VRAM→CPU GDI 交接保持不变，用于校验恢复事件归属。
+    pub(crate) runner_instance_id: AtomicU64,
+    /// 最近一次尚未被宿主 ABR 对账消费的运行期按设备名透明恢复重编号事件。
+    pub(crate) runtime_display_recovery:
+        Mutex<Option<crate::pipeline::RuntimeDisplayRecoveryEvent>>,
 }
 
 impl SharedHostCounters {
@@ -293,7 +301,63 @@ impl SharedHostCounters {
             in_keepalive: AtomicBool::new(false),
             consecutive_access_lost_polls: AtomicU64::new(0),
             captured_dims_packed: AtomicU64::new(0),
+            runner_instance_id: AtomicU64::new(0),
+            runtime_display_recovery: Mutex::new(None),
         }
+    }
+
+    /// 绑定所属 `HostMediaRunner` 的全局单调实例 ID，确保恢复事件在首帧启动期也不会戳出 `0`。
+    pub fn set_runner_instance_id(&self, instance_id: u64) {
+        self.runner_instance_id
+            .store(instance_id, Ordering::Release);
+    }
+
+    /// 读取已绑定的 `HostMediaRunner` 实例 ID（未绑定时返回 `0`）。
+    pub fn runner_instance_id(&self) -> u64 {
+        self.runner_instance_id.load(Ordering::Acquire)
+    }
+
+    /// 记录一次按设备名透明恢复后的合法重编号事件；忽略空白设备名或 ID 未变化的无效调用。
+    pub fn record_runtime_display_recovery(
+        &self,
+        previous_display_id: u16,
+        recovered_display_id: u16,
+        device_name: impl Into<String>,
+    ) {
+        let trimmed = device_name.into().trim().to_owned();
+        if trimmed.is_empty() || previous_display_id == recovered_display_id {
+            return;
+        }
+        let event = crate::pipeline::RuntimeDisplayRecoveryEvent {
+            previous_display_id,
+            recovered_display_id,
+            device_name: trimmed,
+            runner_instance_id: self.runner_instance_id.load(Ordering::Acquire),
+        };
+        *self
+            .runtime_display_recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(event);
+    }
+
+    /// 无副作用查看待消费的运行期显示恢复重编号事件，供 ABR 快速路径在免锁条件下判断是否需要取锁对账。
+    pub fn peek_runtime_display_recovery(
+        &self,
+    ) -> Option<crate::pipeline::RuntimeDisplayRecoveryEvent> {
+        self.runtime_display_recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// 原子取出并清空待消费的运行期显示恢复重编号事件。
+    pub fn take_runtime_display_recovery(
+        &self,
+    ) -> Option<crate::pipeline::RuntimeDisplayRecoveryEvent> {
+        self.runtime_display_recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     }
 
     /// 记录一次采集访问丢失（锁屏/安全桌面/显示器休眠过渡态）并按节流周期输出结构化告警，

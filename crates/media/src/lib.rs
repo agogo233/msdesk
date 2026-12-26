@@ -198,7 +198,7 @@ pub use pipeline::{
     EncoderFailureTracker, HostCaptureLeaseHandle, HostCursorCommandHandle,
     HostEncodeBackpressureHook, HostEncoderFailure, HostEncoderRecoveryReceiver,
     HostFatalExitReceiver, HostMediaConfig, HostMediaRunner, HostMediaStats, HostPipelineCommand,
-    STILL_FRAME_REFINEMENT_COUNT, STILL_FRAME_REFINEMENT_INTERVAL,
+    RuntimeDisplayRecoveryEvent, STILL_FRAME_REFINEMENT_COUNT, STILL_FRAME_REFINEMENT_INTERVAL,
     STILL_REFINEMENT_CONVERGED_BYTES, StillPacingTracker, UnchangedEncodeAction,
     VIEWER_IDR_STALL_RETRY_INTERVAL, ViewerIdrNeededCallback, ViewerMediaRunner, ViewerMediaStats,
     cursor_observation_from_info,

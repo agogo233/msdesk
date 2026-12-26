@@ -19,7 +19,10 @@ pub(crate) mod subordinate;
 
 pub(crate) use fatal::spawn_host_media_fatal_watcher;
 #[cfg(test)]
-pub(crate) use media::{AbrSwitchConfirmArgs, run_locked_abr_display_switch_confirm};
+pub(crate) use media::{
+    AbrSwitchConfirmArgs, RuntimeDisplayRecoveryReconcileArgs,
+    run_locked_abr_display_switch_confirm, run_locked_runtime_display_recovery_reconcile,
+};
 use media::{
     AbrTaskArgs, TopologyDriftSync, spawn_abr_task, spawn_audio_tx_task, spawn_cursor_publisher,
 };

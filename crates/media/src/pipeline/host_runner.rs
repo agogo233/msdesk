@@ -88,6 +88,12 @@ pub(crate) fn recover_runtime_gdi_with<T>(
 /// 进程内单调递增的 runner 实例 ID，热替换后可为切屏重试建立独立预算。
 static NEXT_HOST_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
 
+/// 预分配全局单调递增的 `HostMediaRunner` 实例 ID，供工作线程启动前绑定 `SharedHostCounters`，
+/// 防止线程抢先上报运行期显示恢复事件时携带 `0`。
+pub(crate) fn allocate_host_runner_id() -> u64 {
+    NEXT_HOST_RUNNER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// 光标模式控制命令的确认等待上限；采集线程卡死时控制面有界返回而非永久阻塞。
 pub(crate) const CURSOR_MODE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(2000);
 /// 确认切屏与光标命令使用相同的有界控制面预算，Obj-C 内层等待另行收敛到 1500ms。
@@ -607,6 +613,7 @@ impl HostMediaRunner {
         let active_display_id = Arc::new(AtomicU16::new(config.initial_display_id));
         let active_display_id_for_thread = Arc::clone(&active_display_id);
         let counters = Arc::new(SharedHostCounters::new(config.initial_frame_seq));
+        counters.set_runner_instance_id(allocate_host_runner_id());
         let capture_backend_label = Arc::new(Mutex::new(None));
         let capture_backend_label_for_thread = Arc::clone(&capture_backend_label);
         let (fatal_exit_tx, fatal_exit_rx) = watch::channel(None::<String>);
@@ -728,8 +735,16 @@ impl HostMediaRunner {
     /// 将同一次启动产生的通道、原子标志和线程句柄组装为运行器，统一后续停止与 Drop 路径。
     /// 调用方必须保证各字段来自同一 `spawn_internal` 实例，避免控制标志或实际显示器 ID 跨实例错配。
     pub(crate) fn from_parts(parts: HostRunnerParts) -> Self {
+        let existing_id = parts.counters.runner_instance_id();
+        let runner_id = if existing_id != 0 {
+            existing_id
+        } else {
+            let allocated = allocate_host_runner_id();
+            parts.counters.set_runner_instance_id(allocated);
+            allocated
+        };
         Self {
-            runner_id: NEXT_HOST_RUNNER_ID.fetch_add(1, Ordering::Relaxed),
+            runner_id,
             cmd_tx: parts.cmd_tx,
             encoded_rx: parts.encoded_rx,
             cursor_rx: parts.cursor_rx,
@@ -968,6 +983,34 @@ impl HostMediaRunner {
     /// 返回当前管线最近真实采集帧的 `(display_id, width, height)`，供宿主机检测显示分辨率静默漂移。
     pub fn captured_display_dimensions(&self) -> Option<(u16, u32, u32)> {
         self.counters.captured_dimensions()
+    }
+
+    /// 无副作用查看待消费的运行期按设备名恢复重编号事件，供 ABR 快速路径判断是否需要获取操作锁。
+    pub fn peek_runtime_display_recovery(
+        &self,
+    ) -> Option<crate::pipeline::RuntimeDisplayRecoveryEvent> {
+        self.counters.peek_runtime_display_recovery()
+    }
+
+    /// 原子取出并清空待消费的运行期按设备名恢复重编号事件。
+    pub fn take_runtime_display_recovery(
+        &self,
+    ) -> Option<crate::pipeline::RuntimeDisplayRecoveryEvent> {
+        self.counters.take_runtime_display_recovery()
+    }
+
+    /// 记录一次运行期按设备名恢复后的合法重编号事件（时间戳自动绑定当前 `instance_id()`）。
+    pub fn record_runtime_display_recovery(
+        &self,
+        previous_display_id: u16,
+        recovered_display_id: u16,
+        device_name: impl Into<String>,
+    ) {
+        self.counters.record_runtime_display_recovery(
+            previous_display_id,
+            recovered_display_id,
+            device_name,
+        );
     }
 
     /// 返回当前管线统计快照。
@@ -2130,6 +2173,18 @@ impl HostLoopState {
                 self.active_display_id = matched_id;
                 self.shared_active_display_id
                     .store(matched_id, Ordering::Release);
+                if matched_id != previous_display_id
+                    && let Some(name) = current_device_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    self.counters.record_runtime_display_recovery(
+                        previous_display_id,
+                        matched_id,
+                        name,
+                    );
+                }
                 self.capturer = Box::new(capturer);
                 *self
                     .capture_backend_label

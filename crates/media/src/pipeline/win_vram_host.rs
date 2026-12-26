@@ -102,6 +102,7 @@ fn spawn_vram_runner(
     let active_display_id = Arc::new(AtomicU16::new(config.initial_display_id));
     let active_display_id_for_thread = Arc::clone(&active_display_id);
     let counters = Arc::new(SharedHostCounters::new(config.initial_frame_seq));
+    counters.set_runner_instance_id(crate::pipeline::host_runner::allocate_host_runner_id());
     let capture_backend_label = Arc::new(Mutex::new(Some("DXGI")));
     let capture_backend_label_for_thread = Arc::clone(&capture_backend_label);
     let (fatal_exit_tx, fatal_exit_rx) = watch::channel(None::<String>);
@@ -776,6 +777,18 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                 if pending.is_none() {
                     ctx.active_display_id
                         .store(gdi_display_id, Ordering::Release);
+                    if gdi_display_id != display_id
+                        && let Some(name) = target_device_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        state.counters.record_runtime_display_recovery(
+                            display_id,
+                            gdi_display_id,
+                            name,
+                        );
+                    }
                 }
                 let initial_display_id = pending
                     .as_ref()

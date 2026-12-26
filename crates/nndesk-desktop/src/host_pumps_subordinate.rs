@@ -13,6 +13,11 @@ pub(super) use aux::{
     spawn_clipboard_tx_task, spawn_cursor_publisher, spawn_datagram_rx_task,
     spawn_primary_video_bridge,
 };
+#[cfg(test)]
+pub(crate) use aux::{
+    AbrSwitchConfirmArgs, RuntimeDisplayRecoveryReconcileArgs,
+    run_locked_abr_display_switch_confirm, run_locked_runtime_display_recovery_reconcile,
+};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -768,6 +773,50 @@ impl SubordinateDisplayMap {
         })
         .await
         .map_err(|err| AppError::Internal(format!("确认切屏任务失败：{err}")))?
+    }
+
+    /// 在运行期透明恢复产生合法重编号后，仅当主屏运行器实例与真实采集 ID 匹配时
+    /// 原子暂存新的光标绑定并请求 IDR，使 `primary_cursor_route_needs_recovery(recovered_display_id)`
+    /// 立即转为 `false`，并在下一真实编码帧安装新 Scope。
+    pub(crate) fn reconcile_primary_display_after_runtime_recovery(
+        &self,
+        recovered_display_id: u16,
+        expected_runner_instance_id: u64,
+        backend_label: &str,
+    ) -> bool {
+        let guard = self.primary.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(runner) = guard.as_ref() else {
+            return false;
+        };
+        if runner.instance_id() != expected_runner_instance_id
+            || runner.active_display_id() != recovered_display_id
+        {
+            return false;
+        }
+        let Some(previous_display) = self.cursor.primary_display_id() else {
+            return false;
+        };
+        let Some(generation) = self.cursor.runner_generation(previous_display) else {
+            return false;
+        };
+        if !self.cursor.prepare_primary_display_switch(
+            recovered_display_id,
+            backend_label,
+            generation,
+            runner_cursor_snapshot(runner),
+        ) {
+            return false;
+        }
+        if let Some(previous) = self
+            .primary_cursor_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            previous.cancel();
+        }
+        runner.request_idr();
+        true
     }
 
     /// 四类副屏启动/重建的唯一配置构造点，强制绑定当前屏幕的发送背压 token。

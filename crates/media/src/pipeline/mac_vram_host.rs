@@ -100,6 +100,7 @@ impl HostMediaRunner {
         let active_display_id = Arc::new(AtomicU16::new(config.initial_display_id));
         let active_display_id_for_cap = Arc::clone(&active_display_id);
         let counters = Arc::new(SharedHostCounters::new(config.initial_frame_seq));
+        counters.set_runner_instance_id(crate::pipeline::host_runner::allocate_host_runner_id());
         let (fatal_exit_tx, fatal_exit_rx) = watch::channel(None::<String>);
         let (encoder_recovery_tx, encoder_recovery_rx) =
             watch::channel(None::<crate::pipeline::host_recovery::HostEncoderFailure>);

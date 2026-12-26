@@ -881,6 +881,239 @@ pub(super) fn effective_primary_display_id(
         )
 }
 
+/// 运行期按设备名透明恢复产生合法重编号后，在 ABR 发纠偏切屏前完成编排器、光标路由与观看端协商对账的参数包。
+pub(crate) struct RuntimeDisplayRecoveryReconcileArgs<'a> {
+    pub(crate) runner_op_lock: &'a tokio::sync::Mutex<()>,
+    pub(crate) orchestrator: &'a HostSessionOrchestrator,
+    pub(crate) session_id: SessionId,
+    pub(crate) media_runner: &'a Mutex<Option<HostMediaRunner>>,
+    pub(crate) streams: &'a super::SubordinateDisplayMap,
+    pub(crate) webrtc_slot: &'a WebRtcSessionSlot,
+    pub(crate) peer: &'a Arc<IrohPeerTransport>,
+}
+
+/// 在 `sync_runner_switch_state` 之前消费待对账的运行期按设备名恢复重编号事件。
+///
+/// 设计约束：
+/// - 快速路径仅短锁 peek，无事件时不争用 `runner_op_lock`；
+/// - 持锁后再次核对 `runner_instance_id`、`live_active_display_id` 与编排器旧 ID，
+///   任何运行器替换或更新显式切屏都会使过期事件直接丢弃而不覆写新目标；
+/// - 不持有任何 `std::sync::MutexGuard` 跨越 `.await`。
+pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
+    args: RuntimeDisplayRecoveryReconcileArgs<'_>,
+    last_active_display: &mut Option<u16>,
+    pending_display_switch: &mut Option<u16>,
+    display_switch_retries: &mut u8,
+) -> bool {
+    let has_event = args
+        .media_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .and_then(HostMediaRunner::peek_runtime_display_recovery)
+        .is_some();
+    if !has_event {
+        return false;
+    }
+    let _runner_guard = args.runner_op_lock.lock().await;
+    let (event, runner_info) = {
+        let guard = args.media_runner.lock().unwrap_or_else(|p| p.into_inner());
+        let event = guard
+            .as_ref()
+            .and_then(HostMediaRunner::take_runtime_display_recovery);
+        let runner_info = guard.as_ref().map(|runner| {
+            (
+                runner.instance_id(),
+                runner.active_display_id(),
+                runner.capture_backend_label().unwrap_or(""),
+            )
+        });
+        (event, runner_info)
+    };
+    let (Some(event), Some((runner_instance_id, live_active_display_id, backend_label))) =
+        (event, runner_info)
+    else {
+        return false;
+    };
+    if runner_instance_id != event.runner_instance_id
+        || live_active_display_id != event.recovered_display_id
+    {
+        debug!(
+            session_id = %args.session_id,
+            event_instance_id = event.runner_instance_id,
+            live_instance_id = runner_instance_id,
+            event_recovered_id = event.recovered_display_id,
+            live_active_display_id,
+            device_name = %event.device_name,
+            "桌面被控端跳过过期的运行期显示恢复重编号事件"
+        );
+        return false;
+    }
+    let Some(latest_neg) = args.orchestrator.confirm_active_display_if_matches(
+        args.session_id,
+        event.previous_display_id,
+        event.recovered_display_id,
+    ) else {
+        debug!(
+            session_id = %args.session_id,
+            previous_display_id = event.previous_display_id,
+            recovered_display_id = event.recovered_display_id,
+            device_name = %event.device_name,
+            "桌面被控端运行期显示恢复重编号事件已被更新显式切屏取代，保留当前目标"
+        );
+        return false;
+    };
+    *last_active_display = Some(event.recovered_display_id);
+    if *pending_display_switch == Some(event.previous_display_id)
+        || *pending_display_switch == Some(event.recovered_display_id)
+    {
+        *pending_display_switch = None;
+        *display_switch_retries = 0;
+    }
+    let mut current_neg = latest_neg;
+    if args
+        .streams
+        .contains_subordinate(event.recovered_display_id)
+    {
+        args.streams
+            .unsubscribe_display(event.recovered_display_id)
+            .await;
+        // 退订副屏的异步关闭窗口内可能已被更新显式切屏取代，必须二次复核后再暂存光标或发送协商。
+        let Some(refreshed_neg) = args
+            .orchestrator
+            .session_negotiated_if_active_display(args.session_id, event.recovered_display_id)
+        else {
+            debug!(
+                session_id = %args.session_id,
+                recovered_display_id = event.recovered_display_id,
+                device_name = %event.device_name,
+                "桌面被控端运行期显示恢复在退订副屏期间已被更新切屏取代，跳过光标暂存与过期协商发送"
+            );
+            return false;
+        };
+        current_neg = refreshed_neg;
+    }
+    let cursor_reconciled = args
+        .streams
+        .reconcile_primary_display_after_runtime_recovery(
+            event.recovered_display_id,
+            event.runner_instance_id,
+            backend_label,
+        );
+    let msg = ControlMessage::NegotiateStream(current_neg);
+    let _ = args
+        .webrtc_slot
+        .send_control_prefer_p2p(args.peer, &msg)
+        .await;
+    tracing::warn!(
+        session_id = %args.session_id,
+        previous_display_id = event.previous_display_id,
+        recovered_display_id = event.recovered_display_id,
+        device_name = %event.device_name,
+        cursor_reconciled,
+        "桌面被控端运行期按设备名透明恢复产生合法重编号，已对账编排器、光标路由与观看端协商，避免误切回旧数字 ID"
+    );
+    true
+}
+
+/// 桌面被控端 ABR `switch_to_confirm` 锁定执行依赖包，供主循环与回归测试复用同一套生产锁序。
+pub(crate) struct AbrSwitchConfirmArgs<'a> {
+    pub(crate) runner_op_lock: &'a tokio::sync::Mutex<()>,
+    pub(crate) orchestrator: &'a HostSessionOrchestrator,
+    pub(crate) session_id: SessionId,
+    pub(crate) media_runner: &'a Mutex<Option<HostMediaRunner>>,
+    pub(crate) streams: &'a super::SubordinateDisplayMap,
+    pub(crate) webrtc_slot: &'a WebRtcSessionSlot,
+    pub(crate) peer: &'a Arc<IrohPeerTransport>,
+}
+
+/// 在持有 `runner_op_lock` 下复核目标有效性后执行桌面被控端 ABR 确认切屏。
+pub(crate) async fn run_locked_abr_display_switch_confirm(
+    args: AbrSwitchConfirmArgs<'_>,
+    target_display: u16,
+    pending_display_switch: &mut Option<u16>,
+    display_switch_retries: &mut u8,
+) {
+    let _runner_guard = args.runner_op_lock.lock().await;
+    if args
+        .orchestrator
+        .session_negotiated_if_active_display(args.session_id, target_display)
+        .is_none()
+    {
+        if *pending_display_switch == Some(target_display) {
+            *pending_display_switch = None;
+            *display_switch_retries = 0;
+        }
+        debug!(
+            session_id = %args.session_id,
+            display_id = target_display,
+            "桌面被控端 ABR 切屏获得 runner_op_lock 前已被取代或会话已结束，跳过物理切屏"
+        );
+        return;
+    }
+    let current_runner_display = args
+        .media_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(HostMediaRunner::active_display_id);
+    if current_runner_display == Some(target_display)
+        && !args
+            .streams
+            .primary_cursor_route_needs_recovery(target_display)
+    {
+        settle_display_switch(
+            DisplaySwitchAction::Confirmed,
+            pending_display_switch,
+            display_switch_retries,
+        );
+        if let Some(latest_neg) = args.orchestrator.confirm_active_display_if_matches(
+            args.session_id,
+            target_display,
+            target_display,
+        ) {
+            let msg = ControlMessage::NegotiateStream(latest_neg);
+            let _ = args
+                .webrtc_slot
+                .send_control_prefer_p2p(args.peer, &msg)
+                .await;
+        }
+        return;
+    }
+    *display_switch_retries = display_switch_retries.saturating_add(1);
+    match args
+        .streams
+        .confirm_primary_display_switch(target_display, "")
+        .await
+    {
+        Ok(actual_display_id) => {
+            settle_display_switch(
+                DisplaySwitchAction::Confirmed,
+                pending_display_switch,
+                display_switch_retries,
+            );
+            if let Some(latest_neg) = args.orchestrator.confirm_active_display_if_matches(
+                args.session_id,
+                target_display,
+                actual_display_id,
+            ) {
+                let msg = ControlMessage::NegotiateStream(latest_neg);
+                let _ = args
+                    .webrtc_slot
+                    .send_control_prefer_p2p(args.peer, &msg)
+                    .await;
+            }
+        }
+        Err(err) => tracing::warn!(
+            session_id = %args.session_id,
+            display_id = target_display,
+            attempt = *display_switch_retries,
+            max_retries = MAX_DISPLAY_SWITCH_RETRIES,
+            "被控端确认切屏失败，保留待确认状态：{err}"
+        ),
+    }
+}
+
 /// 桌面内嵌被控端 250ms ABR 循环与运行期拓扑漂移同步参数包。
 pub(crate) struct AbrLoopArgs {
     pub peer_abr: Arc<IrohPeerTransport>,
@@ -944,6 +1177,22 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                 _ = cancel_abr.cancelled() => break,
                 _ = interval.tick() => {
                     let is_keepalive = streams.all_idle();
+                    // 先对账按设备名透明恢复产生的合法重编号事件，避免后续 ABR 同步环误将其当作漂移切回旧数字 ID。
+                    let _ = run_locked_runtime_display_recovery_reconcile(
+                        RuntimeDisplayRecoveryReconcileArgs {
+                            runner_op_lock: &runner_op_lock,
+                            orchestrator: &orchestrator,
+                            session_id,
+                            media_runner: &runner_abr,
+                            streams: &streams,
+                            webrtc_slot: &webrtc_slot,
+                            peer: &peer_abr,
+                        },
+                        &mut last_active_display,
+                        &mut pending_display_switch,
+                        &mut display_switch_retries,
+                    )
+                    .await;
                     // 每拍只持有一次主运行器锁：采集统计、切屏状态转换和命令调用共用同一短作用域。
                     let current_active = orchestrator.active_display_id(session_id);
                     if current_active != last_active_display {
@@ -1092,81 +1341,21 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                         }
                     }
                     if let Some(target_display) = switch_to_confirm {
-                        let _runner_guard = runner_op_lock.lock().await;
-                        if orchestrator
-                            .session_negotiated_if_active_display(session_id, target_display)
-                            .is_none()
-                        {
-                            if pending_display_switch == Some(target_display) {
-                                pending_display_switch = None;
-                                display_switch_retries = 0;
-                            }
-                            debug!(
-                                session_id = %session_id,
-                                display_id = target_display,
-                                "桌面被控端 ABR 切屏获得 runner_op_lock 前已被取代或会话已结束，跳过物理切屏"
-                            );
-                        } else {
-                            let current_runner_display = runner_abr
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .as_ref()
-                                .map(HostMediaRunner::active_display_id);
-                            if current_runner_display == Some(target_display)
-                                && !streams.primary_cursor_route_needs_recovery(target_display)
-                            {
-                                settle_display_switch(
-                                    DisplaySwitchAction::Confirmed,
-                                    &mut pending_display_switch,
-                                    &mut display_switch_retries,
-                                );
-                                if let Some(latest_neg) = orchestrator
-                                    .confirm_active_display_if_matches(
-                                        session_id,
-                                        target_display,
-                                        target_display,
-                                    )
-                                {
-                                    let msg = ControlMessage::NegotiateStream(latest_neg);
-                                    let _ = webrtc_slot
-                                        .send_control_prefer_p2p(&peer_abr, &msg)
-                                        .await;
-                                }
-                            } else {
-                                display_switch_retries = display_switch_retries.saturating_add(1);
-                                match streams
-                                    .confirm_primary_display_switch(target_display, "")
-                                    .await
-                                {
-                                    Ok(actual_display_id) => {
-                                        settle_display_switch(
-                                            DisplaySwitchAction::Confirmed,
-                                            &mut pending_display_switch,
-                                            &mut display_switch_retries,
-                                        );
-                                        if let Some(latest_neg) = orchestrator
-                                            .confirm_active_display_if_matches(
-                                                session_id,
-                                                target_display,
-                                                actual_display_id,
-                                            )
-                                        {
-                                            let msg = ControlMessage::NegotiateStream(latest_neg);
-                                            let _ = webrtc_slot
-                                                .send_control_prefer_p2p(&peer_abr, &msg)
-                                                .await;
-                                        }
-                                    }
-                                    Err(err) => tracing::warn!(
-                                        session_id = %session_id,
-                                        display_id = target_display,
-                                        attempt = display_switch_retries,
-                                        max_retries = MAX_DISPLAY_SWITCH_RETRIES,
-                                        "被控端确认切屏失败，保留待确认状态：{err}"
-                                    ),
-                                }
-                            }
-                        }
+                        run_locked_abr_display_switch_confirm(
+                            AbrSwitchConfirmArgs {
+                                runner_op_lock: &runner_op_lock,
+                                orchestrator: &orchestrator,
+                                session_id,
+                                media_runner: &runner_abr,
+                                streams: &streams,
+                                webrtc_slot: &webrtc_slot,
+                                peer: &peer_abr,
+                            },
+                            target_display,
+                            &mut pending_display_switch,
+                            &mut display_switch_retries,
+                        )
+                        .await;
                     }
                     let resync_requested = injector
                         .lock()

@@ -60,6 +60,18 @@ pub use viewer_runner::{
     ViewerIdrNeededCallback, ViewerMediaRunner, ViewerMediaStats,
 };
 
+/// 运行期按设备名身份透明恢复后上报的合法重编号事件（如 DXGI→GDI 降级后 A 从 `0` 重编号为 `1`）。
+///
+/// 设计原因：供宿主 ABR 同步环在发纠偏切屏前将编排器、光标绑定与观看端协商迁移至真实恢复 ID，
+/// 避免把合法重编号误判为采集漂移而切回已被他屏 C 占用的旧数字 ID。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeDisplayRecoveryEvent {
+    pub previous_display_id: u16,
+    pub recovered_display_id: u16,
+    pub device_name: String,
+    pub runner_instance_id: u64,
+}
+
 /// 被控端可选编码背压探针钩子：当下游网络发送队列拥塞时返回 `true`，提示采集环暂缓冗余 P 帧编码。
 #[derive(Clone)]
 pub struct HostEncodeBackpressureHook(Arc<dyn Fn() -> bool + Send + Sync>);

@@ -903,3 +903,81 @@ fn runtime_gdi_recovery_preserves_named_device_and_refuses_id_fallback() {
     assert_eq!(by_id_calls, vec![0]);
     assert_eq!(unnamed.id, 0);
 }
+
+/// B8 回归：`SharedHostCounters` / `HostMediaRunner` 记录运行期按设备名透明恢复事件时
+/// 必须绑定所属 `runner.instance_id()`、忽略 `0 -> 0` 和空白设备名，并在 `take_runtime_display_recovery()` 后清空。
+#[test]
+fn runtime_display_recovery_event_records_matching_instance_and_ignores_invalid() {
+    use crate::pipeline::RuntimeDisplayRecoveryEvent;
+
+    let counters = SharedHostCounters::new(1);
+    counters.set_runner_instance_id(42);
+    counters.record_runtime_display_recovery(0, 0, r"\\.\DISPLAY1");
+    assert_eq!(counters.peek_runtime_display_recovery(), None);
+    counters.record_runtime_display_recovery(0, 1, "   ");
+    assert_eq!(counters.peek_runtime_display_recovery(), None);
+    counters.record_runtime_display_recovery(0, 1, r"  \\.\DISPLAY1  ");
+    assert_eq!(
+        counters.peek_runtime_display_recovery(),
+        Some(RuntimeDisplayRecoveryEvent {
+            previous_display_id: 0,
+            recovered_display_id: 1,
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            runner_instance_id: 42,
+        })
+    );
+    assert_eq!(
+        counters.take_runtime_display_recovery(),
+        Some(RuntimeDisplayRecoveryEvent {
+            previous_display_id: 0,
+            recovered_display_id: 1,
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            runner_instance_id: 42,
+        })
+    );
+    assert_eq!(counters.take_runtime_display_recovery(), None);
+
+    let runner = super::HostMediaRunner::spawn_with_capturer_builder(
+        || {
+            Ok(Box::new(RecordingCapturer::new(
+                "DXGI",
+                Arc::new(Mutex::new(Vec::new())),
+            )))
+        },
+        Box::new(NoopEncoder),
+        crate::pipeline::HostMediaConfig::default(),
+        None,
+    )
+    .expect("spawn runner for recovery event test");
+    let expected_instance_id = runner.instance_id();
+    runner.record_runtime_display_recovery(0, 0, r"\\.\DISPLAY1");
+    runner.record_runtime_display_recovery(0, 1, "");
+    assert_eq!(runner.peek_runtime_display_recovery(), None);
+
+    runner.record_runtime_display_recovery(0, 1, r"\\.\DISPLAY1");
+    assert_eq!(
+        runner.peek_runtime_display_recovery(),
+        Some(RuntimeDisplayRecoveryEvent {
+            previous_display_id: 0,
+            recovered_display_id: 1,
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            runner_instance_id: expected_instance_id,
+        })
+    );
+    assert_eq!(
+        runner.take_runtime_display_recovery(),
+        Some(RuntimeDisplayRecoveryEvent {
+            previous_display_id: 0,
+            recovered_display_id: 1,
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            runner_instance_id: expected_instance_id,
+        })
+    );
+    assert_eq!(runner.peek_runtime_display_recovery(), None);
+    let mut runner = runner;
+    runner
+        .shutdown(nndesk_application::ShutdownDeadline::from_timeout(
+            Duration::from_secs(2),
+        ))
+        .expect("shutdown runner");
+}
