@@ -439,6 +439,25 @@ async fn attach_virtual_display_locked(
     req_msg: ControlMessage,
     ack_kind: SystemControlKind,
 ) -> Result<(), String> {
+    let requested_mode = match &req_msg {
+        ControlMessage::RequestVirtualDisplay {
+            width,
+            height,
+            refresh_hz,
+            ..
+        } => Some((*width, *height, *refresh_hz)),
+        ControlMessage::AttachVirtualDisplay {
+            width,
+            height,
+            refresh_hz,
+            ..
+        } => Some((
+            *width,
+            *height,
+            u16::try_from((*refresh_hz).clamp(1, u32::from(u16::MAX))).unwrap_or(60),
+        )),
+        _ => None,
+    };
     let prev_names: HashSet<String> = ctx
         .orchestrator
         .displays()
@@ -456,10 +475,16 @@ async fn attach_virtual_display_locked(
         orch.handle_control_message(sid, &req_msg, &mut **inj_guard)
     })
     .await?;
+    attempt.observe_attached(&ctx.orchestrator, ctx.session_id);
 
     if ctx.cancel_ctrl.is_cancelled() {
         return Ok(());
     }
+
+    let expected_mode = attempt
+        .is_in_place_resize()
+        .then_some(requested_mode)
+        .flatten();
 
     let Some((mut base_gen, mut handle)) = ctx.orchestrator.active_display_attachment(sid) else {
         rollback_attach_attempt(ctx, &attempt).await;
@@ -468,7 +493,7 @@ async fn attach_virtual_display_locked(
     for _ in 0..2 {
         let observed = tokio::select! {
             _ = ctx.cancel_ctrl.cancelled() => return Ok(()),
-            observed = poll_dxgi_virtual_display(&ctx.orchestrator, &prev_names, handle.device_name()) => observed,
+            observed = poll_dxgi_virtual_display(&ctx.orchestrator, &prev_names, handle.device_name(), expected_mode) => observed,
         };
 
         if let Some((real_dxgi_id, refreshed)) = observed {

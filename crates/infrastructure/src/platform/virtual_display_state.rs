@@ -79,6 +79,9 @@ pub(crate) struct VirtualDisplayRuntimeState {
     /// 也不随恢复文件落盘，避免把已撤销/已刷新的旧记录重新赋予所有权。
     pub(crate) privacy_reused_devices: Vec<String>,
     pub(crate) privacy_recovery_pending: bool,
+    /// 仅内存维护的槽位级 PnP 改名别名 `(slot, old_device, new_device)`，
+    /// 与可消费的 `pending_device_rebindings` 通知队列解耦，用于 resize→detach 回退时精准命中已改名槽位。
+    pub(crate) slot_rename_aliases: Vec<(u8, String, String)>,
 }
 
 impl VirtualDisplayRuntimeState {
@@ -183,7 +186,31 @@ impl VirtualDisplayRuntimeState {
                 self.privacy_reused_slot,
             ) = (0, 0, None);
             self.privacy_reused_devices.clear();
+            self.slot_rename_aliases.clear();
         }
+    }
+
+    /// 记录指定槽位经校验确认的 PnP 改名别名，合并链式改名并覆写同源旧条目，杜绝重复源键与自环。
+    pub(crate) fn record_slot_rename_alias(&mut self, slot: u8, old_dev: &str, new_dev: &str) {
+        if old_dev.eq_ignore_ascii_case(new_dev) {
+            return;
+        }
+        let mut updated_existing_source = false;
+        for (entry_slot, source, target) in &mut self.slot_rename_aliases {
+            if *entry_slot == slot && target.eq_ignore_ascii_case(old_dev) {
+                *target = new_dev.to_owned();
+            }
+            if *entry_slot == slot && source.eq_ignore_ascii_case(old_dev) {
+                *target = new_dev.to_owned();
+                updated_existing_source = true;
+            }
+        }
+        if !updated_existing_source {
+            self.slot_rename_aliases
+                .push((slot, old_dev.to_owned(), new_dev.to_owned()));
+        }
+        self.slot_rename_aliases
+            .retain(|(_, old, new)| !old.eq_ignore_ascii_case(new));
     }
 
     /// 判断指定句柄是否来自跨进程恢复：只有不在本进程绑定里的槽位才需要在单独关闭后补写驱动屏数。
@@ -261,6 +288,7 @@ impl VirtualDisplayRuntimeState {
         self.active_handles.retain(|item| item != handle);
         self.active_idd_slots.retain(|item| item.slot != slot);
         self.in_process_slots.retain(|&s| s != slot);
+        self.slot_rename_aliases.retain(|(s, _, _)| *s != slot);
         if self.slot_owners.remove(&slot) == Some(VirtualDisplayOwnerKind::HeadlessPrimary) {
             self.headless_session_refs = 0;
         }

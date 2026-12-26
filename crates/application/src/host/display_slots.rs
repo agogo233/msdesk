@@ -23,12 +23,29 @@ use crate::{
 /// 自动挑选首个空闲扩展虚拟屏槽位的哨兵值。
 pub const AUTO_VIRTUAL_DISPLAY_SLOT: u8 = u8::MAX;
 
+/// 最近一次虚拟屏挂载/改分辨率操作分类，供 `PendingDisplayAttach` 在轮询超时时精确回滚：
+/// 区分“原地改分辨率”（仅恢复旧模式与会话状态，绝不拆屏）与“新建/替换”（定向卸载未确认新屏）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VirtualDisplayAttachOp {
+    Create {
+        handle: VirtualDisplayHandle,
+    },
+    Replace {
+        handle: VirtualDisplayHandle,
+    },
+    InPlaceResize {
+        previous: VirtualDisplayHandle,
+        current: VirtualDisplayHandle,
+    },
+}
+
 /// 单条入站远控会话持有的多槽位虚拟屏与多屏流订阅集合。
 #[derive(Clone, Debug, Default)]
 pub struct SessionVirtualDisplaySlots {
     extend_slots: BTreeMap<u8, VirtualDisplayHandle>,
     super_screen: Option<VirtualDisplayHandle>,
     subscribed_displays: BTreeMap<u16, StreamProfile>,
+    last_attach_op: Option<VirtualDisplayAttachOp>,
 }
 
 impl SessionVirtualDisplaySlots {
@@ -40,7 +57,13 @@ impl SessionVirtualDisplaySlots {
             extend_slots: BTreeMap::new(),
             super_screen: None,
             subscribed_displays,
+            last_attach_op: None,
         }
+    }
+
+    /// 取出最近一次 `attach_virtual_display` 记录的操作分类（一次性消费）。
+    pub(crate) fn take_last_attach_op(&mut self) -> Option<VirtualDisplayAttachOp> {
+        self.last_attach_op.take()
     }
 
     /// 返回当前会话已激活的全部虚拟显示器句柄（含扩展槽位与超级屏）。
@@ -380,7 +403,29 @@ impl SessionVirtualDisplaySlots {
             VirtualDisplayMode::SuperScreenExclusive => {
                 // 切入独占超级屏前，先按槽位逆序安全卸下所有已挂载的扩展虚拟屏。
                 self.detach_all_extend_slots(port)?;
-                if let Some(prev_super) = self.super_screen.as_ref() {
+                let mut replaced = false;
+                if let Some(prev_super) = self.super_screen.clone() {
+                    if let Some(mut resized) =
+                        port.resize_virtual_display(&prev_super, width, height, refresh_hz)?
+                    {
+                        if resized.slot != prev_super.slot
+                            || resized.device_name().is_none_or(|d| d.trim().is_empty())
+                        {
+                            return Err(AppError::InvalidState(format!(
+                                "独占虚拟屏原地改分辨率返回句柄无效（期望槽位 {}，实际槽位 {}）",
+                                prev_super.slot, resized.slot
+                            )));
+                        }
+                        resized.display_id = prev_super.display_id;
+                        resized.mode = VirtualDisplayMode::SuperScreenExclusive;
+                        self.super_screen = Some(resized.clone());
+                        self.last_attach_op = Some(VirtualDisplayAttachOp::InPlaceResize {
+                            previous: prev_super,
+                            current: resized.clone(),
+                        });
+                        return Ok(resized);
+                    }
+                    replaced = true;
                     self.detach_by_display_id(port, prev_super.display_id)?;
                 }
                 let mut handle = port.attach_virtual_display(VirtualDisplaySpec::super_screen(
@@ -388,6 +433,15 @@ impl SessionVirtualDisplaySlots {
                 ))?;
                 handle.mode = VirtualDisplayMode::SuperScreenExclusive;
                 self.super_screen = Some(handle.clone());
+                self.last_attach_op = Some(if replaced {
+                    VirtualDisplayAttachOp::Replace {
+                        handle: handle.clone(),
+                    }
+                } else {
+                    VirtualDisplayAttachOp::Create {
+                        handle: handle.clone(),
+                    }
+                });
                 Ok(handle)
             }
             VirtualDisplayMode::Extend => {
@@ -410,9 +464,29 @@ impl SessionVirtualDisplaySlots {
                     if let Some(prev_super) = self.super_screen.as_ref() {
                         self.detach_by_display_id(port, prev_super.display_id)?;
                     }
-                } else if let Some(existing) = self.extend_slots.get(&target_slot) {
+                } else if let Some(existing) = self.extend_slots.get(&target_slot).cloned() {
+                    if let Some(mut resized) =
+                        port.resize_virtual_display(&existing, width, height, refresh_hz)?
+                    {
+                        if resized.slot != existing.slot
+                            || resized.device_name().is_none_or(|d| d.trim().is_empty())
+                        {
+                            return Err(AppError::InvalidState(format!(
+                                "扩展虚拟屏原地改分辨率返回句柄无效（期望槽位 {}，实际槽位 {}）",
+                                existing.slot, resized.slot
+                            )));
+                        }
+                        resized.display_id = existing.display_id;
+                        resized.mode = VirtualDisplayMode::Extend;
+                        self.extend_slots.insert(target_slot, resized.clone());
+                        self.last_attach_op = Some(VirtualDisplayAttachOp::InPlaceResize {
+                            previous: existing,
+                            current: resized.clone(),
+                        });
+                        return Ok(resized);
+                    }
                     // 仅更新同一槽位自身的旧句柄，绝不触碰其他槽位的扩展虚拟屏！
-                    match port.detach_virtual_display(existing) {
+                    match port.detach_virtual_display(&existing) {
                         Ok(()) | Err(AppError::NotFound(_)) => {
                             let old_id = existing.display_id;
                             self.subscribed_displays.remove(&old_id);
@@ -454,6 +528,15 @@ impl SessionVirtualDisplaySlots {
                 }
                 handle.mode = VirtualDisplayMode::Extend;
                 self.extend_slots.insert(handle.slot, handle.clone());
+                self.last_attach_op = Some(if replacing_same_slot {
+                    VirtualDisplayAttachOp::Replace {
+                        handle: handle.clone(),
+                    }
+                } else {
+                    VirtualDisplayAttachOp::Create {
+                        handle: handle.clone(),
+                    }
+                });
                 Ok(handle)
             }
         }
@@ -476,13 +559,19 @@ impl SessionVirtualDisplaySlots {
         let Some(mut updated) = stored else {
             return handle.clone();
         };
+        let own_device = updated.device_name().map(str::to_owned);
         let taken = |id: u16| {
-            live.iter().any(|display| display.id == id)
-                || self
-                    .super_screen
-                    .iter()
-                    .chain(self.extend_slots.values())
-                    .any(|item| item.display_id == id)
+            live.iter().any(|display| {
+                display.id == id
+                    && !(display.is_virtual
+                        && own_device
+                            .as_deref()
+                            .is_some_and(|dev| dev.eq_ignore_ascii_case(&display.name)))
+            }) || self
+                .super_screen
+                .iter()
+                .chain(self.extend_slots.values())
+                .any(|item| item.display_id == id)
         };
         if taken(updated.display_id)
             && let Some(reserved) = reserved_display_id(updated.slot, taken)
@@ -493,6 +582,20 @@ impl SessionVirtualDisplaySlots {
             VirtualDisplayMode::SuperScreenExclusive => self.super_screen = Some(updated.clone()),
             VirtualDisplayMode::Extend => {
                 self.extend_slots.insert(updated.slot, updated.clone());
+            }
+        }
+        if let Some(op) = self.last_attach_op.as_mut() {
+            match op {
+                VirtualDisplayAttachOp::Create { handle: h }
+                | VirtualDisplayAttachOp::Replace { handle: h }
+                | VirtualDisplayAttachOp::InPlaceResize { current: h, .. }
+                    if h.slot == updated.slot
+                        && h.mode == updated.mode
+                        && h.token == updated.token =>
+                {
+                    h.display_id = updated.display_id;
+                }
+                _ => {}
             }
         }
         updated

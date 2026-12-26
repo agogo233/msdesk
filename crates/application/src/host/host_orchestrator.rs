@@ -854,10 +854,10 @@ impl HostSessionOrchestrator {
         ))
     }
 
-    /// 在同一次临界区内读取会话主流身份与已登记句柄，供挂载尝试建立失败回滚基线。
+    /// 在同一次临界区内读取会话主流身份、协商参数、当前拓扑与已登记句柄，供挂载尝试建立失败回滚基线。
     ///
     /// 设计原因：主流编号可能被后续热插拔屏复用，只记编号会在失败回滚时切到另一块屏；
-    /// 基线必须同时携带设备身份，回滚才能按设备名交还原屏。
+    /// 基线必须同时携带设备身份、协商参数与拓扑快照，回滚才能按操作类型精确还原。
     pub fn display_attach_baseline(
         &self,
         session_id: SessionId,
@@ -871,6 +871,117 @@ impl HostSessionOrchestrator {
             .find(|display| display.id == entry.record.active_display_id)
             .cloned();
         Some((active, entry.display_slots.active_handles()))
+    }
+
+    /// 读取完整挂载基线（含当前拓扑快照与会话协商参数），供 `PendingDisplayAttach` 区分原地 resize 回滚。
+    fn display_attach_full_baseline(
+        &self,
+        session_id: SessionId,
+    ) -> Option<DisplayAttachFullBaseline> {
+        let guard = self.state.lock().expect("host state mutex poisoned");
+        let entry = guard.sessions.get(&session_id)?;
+        let active = guard
+            .config
+            .displays
+            .iter()
+            .find(|display| display.id == entry.record.active_display_id)
+            .cloned();
+        Some(DisplayAttachFullBaseline {
+            restore_active: active,
+            before: entry.display_slots.active_handles(),
+            before_displays: guard.config.displays.clone(),
+            restore_negotiated: entry.record.negotiated.clone(),
+        })
+    }
+
+    /// 取出最近一次虚拟屏挂载/改分辨率操作分类，供 `PendingDisplayAttach` 在控制消息执行后记录。
+    fn take_last_virtual_display_attach_op(
+        &self,
+        session_id: SessionId,
+    ) -> Option<super::display_slots::VirtualDisplayAttachOp> {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        guard
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|entry| entry.display_slots.take_last_attach_op())
+    }
+
+    /// 原地改分辨率轮询超时回滚：绝不卸载已有虚拟屏（即使经历过经校验的 PnP 改名），
+    /// 仅尽力将虚拟屏切回原分辨率并恢复会话 `active_display_id` 与协商参数。
+    pub fn rollback_unconfirmed_in_place_resize(
+        &self,
+        session_id: SessionId,
+        previous: &VirtualDisplayHandle,
+        current: &VirtualDisplayHandle,
+        before_displays: &[DisplayDescriptor],
+        restore_active: Option<&DisplayDescriptor>,
+        restore_negotiated: Option<&StreamNegotiation>,
+    ) -> Result<(), AppError> {
+        let _vdd_guard = self
+            .virtual_display_op_lock
+            .lock()
+            .expect("virtual display op mutex poisoned");
+        // 先尝试按操作前拓扑里记录的旧分辨率把虚拟屏切回原模式（不卸载屏）。
+        let previous_mode = previous
+            .device_name()
+            .and_then(|dev| {
+                before_displays
+                    .iter()
+                    .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+            })
+            .or_else(|| {
+                current.device_name().and_then(|dev| {
+                    before_displays
+                        .iter()
+                        .find(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+                })
+            })
+            .map(|d| {
+                (
+                    d.width,
+                    d.height,
+                    if d.refresh_hz == 0 { 60 } else { d.refresh_hz },
+                )
+            });
+        if let (Some(port), Some((prev_w, prev_h, prev_hz))) =
+            (self.virtual_display_port.as_deref(), previous_mode)
+            && prev_w > 0
+            && prev_h > 0
+        {
+            let _ = port.resize_virtual_display(current, prev_w, prev_h, prev_hz);
+        }
+
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let displays = guard.config.displays.clone();
+        let Some(entry) = guard.sessions.get_mut(&session_id) else {
+            return Ok(());
+        };
+        if current.display_id != previous.display_id
+            && entry
+                .display_slots
+                .rebind_display_id(current.display_id, previous.display_id)
+        {
+            entry.record.subscribed_displays = entry.display_slots.subscribed_displays().clone();
+        }
+        if let Some(previous_active) = restore_active.and_then(|expected| {
+            (!expected.name.trim().is_empty())
+                .then_some(expected)
+                .and_then(|expected| {
+                    displays
+                        .iter()
+                        .find(|display| display.name.eq_ignore_ascii_case(&expected.name))
+                        .map(|display| display.id)
+                })
+        }) {
+            entry.record.active_display_id = previous_active;
+        }
+        if let Some(prev_negotiated) = restore_negotiated {
+            let mut restored = prev_negotiated.clone();
+            restored.display_id = entry.record.active_display_id;
+            entry.record.negotiated = restored;
+        }
+        guard.bump_topology_generation();
+        Ok(())
     }
 
     /// 定向回收本次未被系统确认的虚拟屏挂载，并把会话主流交还挂载前的屏幕。
@@ -1476,24 +1587,50 @@ impl HostSessionOrchestrator {
 /// 若回滚只看最新拓扑，另一会话随后提交一份缺该屏的快照，已确认设备就会彼误拆。
 /// 因此把确认事实记在尝试对象里：一旦提交成功就永久确认，后续快照缺失也不再回滚；
 /// 未确认的尝试才按挂载前快照定向回收，失败也不会被包装成成功。
+struct DisplayAttachFullBaseline {
+    restore_active: Option<DisplayDescriptor>,
+    before: Vec<VirtualDisplayHandle>,
+    before_displays: Vec<DisplayDescriptor>,
+    restore_negotiated: StreamNegotiation,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PendingDisplayAttach {
     before: Vec<VirtualDisplayHandle>,
+    before_displays: Vec<DisplayDescriptor>,
     restore_active: Option<DisplayDescriptor>,
+    restore_negotiated: Option<StreamNegotiation>,
+    op: Option<super::display_slots::VirtualDisplayAttachOp>,
     confirmed: bool,
 }
 
 impl PendingDisplayAttach {
-    /// 在同一次临界区内读取挂载前主流身份与已登记句柄，建立本次尝试的基线。
+    /// 在同一次临界区内读取挂载前主流身份、协商参数、拓扑快照与已登记句柄，建立本次尝试的基线。
     pub fn begin(host: &HostSessionOrchestrator, session_id: SessionId) -> Self {
-        let (restore_active, before) = host
-            .display_attach_baseline(session_id)
-            .unwrap_or((None, Vec::new()));
-        Self {
-            before,
-            restore_active,
-            confirmed: false,
+        match host.display_attach_full_baseline(session_id) {
+            Some(base) => Self {
+                before: base.before,
+                before_displays: base.before_displays,
+                restore_active: base.restore_active,
+                restore_negotiated: Some(base.restore_negotiated),
+                op: None,
+                confirmed: false,
+            },
+            None => Self::default(),
         }
+    }
+
+    /// 在控制消息完成驱动挂载/改分辨率后，记录本次明确的操作分类（`Create` / `Replace` / `InPlaceResize`）。
+    pub fn observe_attached(&mut self, host: &HostSessionOrchestrator, session_id: SessionId) {
+        self.op = host.take_last_virtual_display_attach_op(session_id);
+    }
+
+    /// 本次尝试是否走了原地改分辨率路径（用于指导轮询校验期望新分辨率并区分超时回滚策略）。
+    pub fn is_in_place_resize(&self) -> bool {
+        matches!(
+            self.op,
+            Some(super::display_slots::VirtualDisplayAttachOp::InPlaceResize { .. })
+        )
     }
 
     /// 记录一次拓扑提交结果：提交成功即确认身份，后续送达失败不得再回滚。
@@ -1506,7 +1643,8 @@ impl PendingDisplayAttach {
         self.confirmed
     }
 
-    /// 仅对未确认的尝试执行定向回收；已确认或无可回收句柄时不做任何动作（不推进代际）。
+    /// 仅对未确认的尝试执行定向回滚；已确认时不做任何动作。
+    /// 原地改分辨率超时仅恢复旧模式与会话状态，绝不拆屏；新建/替换超时才定向回收新屏。
     pub fn rollback(
         &self,
         host: &HostSessionOrchestrator,
@@ -1514,6 +1652,20 @@ impl PendingDisplayAttach {
     ) -> Result<(), AppError> {
         if self.confirmed {
             return Ok(());
+        }
+        if let Some(super::display_slots::VirtualDisplayAttachOp::InPlaceResize {
+            previous,
+            current,
+        }) = &self.op
+        {
+            return host.rollback_unconfirmed_in_place_resize(
+                session_id,
+                previous,
+                current,
+                &self.before_displays,
+                self.restore_active.as_ref(),
+                self.restore_negotiated.as_ref(),
+            );
         }
         host.rollback_unconfirmed_attachment(session_id, &self.before, self.restore_active.as_ref())
     }

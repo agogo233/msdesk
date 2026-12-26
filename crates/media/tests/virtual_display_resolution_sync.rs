@@ -100,6 +100,36 @@ fn virtual_display_settle_tracker_absorbs_transient_fallback_mode() {
     assert!(tracker.observe(Some(&settled)));
 }
 
+/// 回归验证（B6）：原地改分辨率时设备名不变，`VirtualDisplaySettleTracker::observe_with_expected_mode`
+/// 必须拒绝旧分辨率 `old -> old` 提前收敛，仅在连续观测到期望新分辨率 `new -> new` 且刷新率
+/// 满足 `<= 1Hz` 容差时才判定落稳；同模式请求可直接连击两次放行。
+#[test]
+fn virtual_display_settle_tracker_requires_expected_mode_during_in_place_resize() {
+    let mut tracker = VirtualDisplaySettleTracker::new(2);
+    let old_mode = make_virtual_display(1, r"\\.\DISPLAY2", 0, 0, 1920, 1080);
+    let new_mode = make_virtual_display(1, r"\\.\DISPLAY2", 0, 0, 2560, 1440);
+    let mut wrong_hz = new_mode.clone();
+    wrong_hz.refresh_hz = 144;
+    let mut within_1hz = new_mode.clone();
+    within_1hz.refresh_hz = 59;
+
+    let expected = Some((2560, 1440, 60));
+    // old -> old 绝不得提前收敛。
+    assert!(!tracker.observe_with_expected_mode(Some(&old_mode), expected));
+    assert!(!tracker.observe_with_expected_mode(Some(&old_mode), expected));
+    // 刷新率超 1Hz 偏差（请求 60Hz 实读 144Hz）必须拒收。
+    assert!(!tracker.observe_with_expected_mode(Some(&wrong_hz), expected));
+    assert!(!tracker.observe_with_expected_mode(Some(&wrong_hz), expected));
+    // new -> new 连续两帧后正常收敛。
+    assert!(!tracker.observe_with_expected_mode(Some(&new_mode), expected));
+    assert!(tracker.observe_with_expected_mode(Some(&new_mode), expected));
+
+    // 1Hz 容差内（59Hz 匹配 60Hz）与同模式请求均可正常收敛。
+    let mut same_mode_tracker = VirtualDisplaySettleTracker::new(2);
+    assert!(!same_mode_tracker.observe_with_expected_mode(Some(&within_1hz), expected));
+    assert!(same_mode_tracker.observe_with_expected_mode(Some(&within_1hz), expected));
+}
+
 /// 回归验证：复现 Bug #1（1920x1080 主屏 + 实际 1920x1080 扩展虚拟屏被误缓存为 3456x2234），
 /// 确认边界失配检测命中且 `resolve_display_rect_aligned` 消除 1.80x~2.06x 右下角线性鼠标漂移。
 #[test]

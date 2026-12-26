@@ -225,8 +225,30 @@ pub trait VirtualDisplayDriverBackend: Send + Sync {
     /// 通过驱动卸载或分离指定虚拟显示器。
     fn destroy_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), InfraError>;
 
+    /// 对已挂载的虚拟显示器原地切换分辨率与刷新率（不卸载驱动、不动物理屏拓扑）。
+    /// 返回 `Ok(None)` 表示当前驱动或目标模式不支持原地切换，调用方回退到卸载后重挂。
+    fn resize_virtual_display_in_place(
+        &self,
+        _handle: &VirtualDisplayHandle,
+        _width: u32,
+        _height: u32,
+        _refresh_hz: u16,
+    ) -> Result<Option<VirtualDisplayHandle>, InfraError> {
+        Ok(None)
+    }
+
     /// 冷启动或全量清理时按持久化槽位表通知 IddCx 驱动彻底拔屏。
     fn unplug_persisted_idd_slots(&self, _slots: &[PluggedIddSlot]) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    /// 当受管虚拟屏在 Windows PnP 重排后改名时，同步更新底层驱动控制器内部槽位台账。
+    fn sync_renamed_slot_device(
+        &self,
+        _slot: u8,
+        _old_device: &str,
+        _new_device: &str,
+    ) -> Result<(), InfraError> {
         Ok(())
     }
 
@@ -545,9 +567,99 @@ impl VirtualDisplayDriverBackend for WindowsDisplayBackend {
             detach_windows_virtual_adapter,
         )
     }
+
+    /// Windows 原地改分辨率：仅当目标仍为受管活跃虚拟适配器且精确尺寸（刷新率容差 `<= 1Hz`）
+    /// 已在当前模式表中暴露时，通过 `ChangeDisplaySettingsExW(CDS_TYPE(0))` 内存态原地切换并回读校验；
+    /// 若为首次出现的自定义分辨率则返回 `Ok(None)` 交由上层追加写入 `vdd_settings.xml` 并刷新一次。
+    fn resize_virtual_display_in_place(
+        &self,
+        handle: &VirtualDisplayHandle,
+        width: u32,
+        height: u32,
+        refresh_hz: u16,
+    ) -> Result<Option<VirtualDisplayHandle>, InfraError> {
+        #[cfg(windows)]
+        {
+            let Some(device_name) = device_name_from_token(&handle.token) else {
+                return Ok(None);
+            };
+            let is_managed_virtual = self.enumerate_adapters()?.iter().any(|adapter| {
+                adapter.active
+                    && adapter.detected_virtual_driver.is_some()
+                    && adapter.device_name.eq_ignore_ascii_case(device_name)
+            });
+            if !is_managed_virtual {
+                return Ok(None);
+            }
+            let supported =
+                crate::platform::virtual_display_win::enumerate_supported_modes(device_name)?;
+            let matched = supported
+                .iter()
+                .filter(|m| {
+                    m.width == width && m.height == height && m.refresh_hz.abs_diff(refresh_hz) <= 1
+                })
+                .min_by_key(|m| m.refresh_hz.abs_diff(refresh_hz));
+            let Some(matched) = matched else {
+                return Ok(None);
+            };
+            let (applied_w, applied_h) =
+                crate::platform::virtual_display_win::apply_in_memory_display_mode(
+                    device_name,
+                    matched.width,
+                    matched.height,
+                    matched.refresh_hz,
+                )?;
+            if applied_w != matched.width || applied_h != matched.height {
+                return Err(InfraError::VirtualDisplay {
+                    reason: format!(
+                        "虚拟显示器 {device_name} 原地切换回读尺寸不符：期望 {}x{}，实际 {}x{}",
+                        matched.width, matched.height, applied_w, applied_h
+                    ),
+                });
+            }
+            let Some((_, _, read_w, read_h, read_hz, _)) =
+                crate::platform::virtual_display_win::read_current_display_mode(device_name)
+            else {
+                return Err(InfraError::VirtualDisplay {
+                    reason: format!(
+                        "虚拟显示器 {device_name} 原地切换后无法回读当前显示模式（期望 {}x{}@{}Hz）",
+                        matched.width, matched.height, matched.refresh_hz
+                    ),
+                });
+            };
+            if read_w != matched.width
+                || read_h != matched.height
+                || (read_hz > 1 && read_hz.abs_diff(matched.refresh_hz) > 1)
+            {
+                return Err(InfraError::VirtualDisplay {
+                    reason: format!(
+                        "虚拟显示器 {device_name} 原地切换回读模式不符：期望 {}x{}@{}Hz，实际 {}x{}@{}Hz",
+                        matched.width, matched.height, matched.refresh_hz, read_w, read_h, read_hz
+                    ),
+                });
+            }
+            Ok(Some(handle.clone()))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (handle, width, height, refresh_hz);
+            Ok(None)
+        }
+    }
     /// 批量拔除跨进程持久化的遗留 IddCx 虚拟屏槽位。
     fn unplug_persisted_idd_slots(&self, slots: &[PluggedIddSlot]) -> Result<(), InfraError> {
         self.idd_controller.unplug_persisted_slots(slots)
+    }
+
+    /// 同步受管虚拟屏 PnP 改名后的底层驱动控制器槽位台账。
+    fn sync_renamed_slot_device(
+        &self,
+        slot: u8,
+        old_device: &str,
+        new_device: &str,
+    ) -> Result<(), InfraError> {
+        self.idd_controller
+            .sync_renamed_slot_device(slot, old_device, new_device)
     }
     /// 冷启动恢复屏逐个关闭时通知控制器收起保护并下调全局屏数，避免驱动保留已关闭槽位。
     fn release_protected_idd_slot(&self, record: &PluggedIddSlot) -> Result<(), InfraError> {

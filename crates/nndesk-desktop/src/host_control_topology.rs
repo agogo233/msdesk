@@ -46,6 +46,7 @@ impl TopologyApply {
 }
 
 /// 只接受连续落稳的唯一候选，超时时禁止用临时编号替代真实身份。
+/// 原地改分辨率时传入 `expected_mode`，防止设备名不变时对旧分辨率提前确认收敛。
 ///
 /// 枚举统一走组合根注入的依赖：无桌面验收与真实 DXGI 必须共用同一控制闭环，否则测试替身创建的
 /// 模拟设备在系统枚举里永远不可见，挂载一定被“尚未完成同步”拒绝。
@@ -53,6 +54,7 @@ pub(super) async fn poll_dxgi_virtual_display(
     orchestrator: &HostSessionOrchestrator,
     prev_names: &HashSet<String>,
     expected_device_name: Option<&str>,
+    expected_mode: Option<(u32, u32, u16)>,
 ) -> Option<(u16, Vec<DisplayInfo>)> {
     let mut settle = VirtualDisplaySettleTracker::new(VIRTUAL_DISPLAY_SETTLE_STREAK);
     for step in 0..VIRTUAL_DISPLAY_POLL_MAX_STEPS {
@@ -62,7 +64,7 @@ pub(super) async fn poll_dxgi_virtual_display(
         let latest = enumerate_displays_blocking(orchestrator).await;
         let found =
             SessionTopologySyncState::attachment_target(&latest, prev_names, expected_device_name);
-        if settle.observe(found)
+        if settle.observe_with_expected_mode(found, expected_mode)
             && let Some(settled) = found
         {
             return Some((settled.id, latest));

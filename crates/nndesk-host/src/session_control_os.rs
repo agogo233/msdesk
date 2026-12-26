@@ -503,9 +503,14 @@ pub(super) async fn attach_virtual_display_locked(
     let mut attempt = PendingDisplayAttach::begin(&ctx.orchestrator, ctx.session_id);
 
     handle_control_blocking(ctx, "激活虚拟显示器", req_msg).await?;
+    attempt.observe_attached(&ctx.orchestrator, ctx.session_id);
     if ctx.cancel.is_cancelled() {
         return Ok(());
     }
+
+    let expected_mode = attempt
+        .is_in_place_resize()
+        .then_some((width, height, refresh_hz));
 
     let sid = ctx.session_id;
     let Some((mut base_gen, mut handle)) = ctx.orchestrator.active_display_attachment(sid) else {
@@ -535,7 +540,7 @@ pub(super) async fn attach_virtual_display_locked(
             None => {
                 tokio::select! {
                     _ = ctx.cancel.cancelled() => return Ok(()),
-                    observed = poll_dxgi_virtual_display(&prev_names, expected_device_name) => observed,
+                    observed = poll_dxgi_virtual_display(&prev_names, expected_device_name, expected_mode) => observed,
                 }
             }
         };

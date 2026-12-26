@@ -783,6 +783,54 @@ impl IddDriverController {
         self.unplug_slot_if(slot, |_| true)
     }
 
+    /// Windows PnP 重排导致已挂载虚拟屏改名（如 `DISPLAY84 -> DISPLAY86`）时，
+    /// 同步更新控制器内部槽位台账、受保护旧屏台账与归零覆盖台账，防止后续恢复或销毁校验因设备名失配被拒。
+    pub fn sync_renamed_slot_device(
+        &self,
+        slot: u8,
+        old_device: &str,
+        new_device: &str,
+    ) -> Result<(), InfraError> {
+        let old = old_device.trim();
+        let new = new_device.trim();
+        if old.is_empty() || new.is_empty() || old.eq_ignore_ascii_case(new) {
+            return Ok(());
+        }
+        let _gate = self
+            .mutation_gate
+            .lock()
+            .map_err(|_| InfraError::VirtualDisplay {
+                reason: "IddCx 驱动控制器变更锁已中毒".to_owned(),
+            })?;
+        let mut state = self.state.lock().map_err(|_| InfraError::VirtualDisplay {
+            reason: "IddCx 驱动控制器状态锁已中毒".to_owned(),
+        })?;
+        let inner = &mut *state;
+        for entry in inner
+            .active_slots
+            .iter_mut()
+            .chain(inner.protected_mtt.iter_mut())
+        {
+            if entry.slot == slot
+                && !entry.device_name.is_empty()
+                && entry.device_name.eq_ignore_ascii_case(old)
+            {
+                entry.device_name = new.to_owned();
+            }
+        }
+        if let Some(covered) = inner.mtt_zero_covered.as_mut() {
+            for entry in covered.iter_mut() {
+                if entry.slot == slot
+                    && !entry.device_name.is_empty()
+                    && entry.device_name.eq_ignore_ascii_case(old)
+                {
+                    entry.device_name = new.to_owned();
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 崩溃恢复的受保护屏被单独关闭时同步移除保护并按下调后的在线屏数写驱动。
     /// 端口恢复记录与控制器保护台账必须同时收敛，否则驱动会保留已关闭槽位，
     /// 下次插屏会把它当成未知屏或重复占位；仍在本进程绑定的槽位交回 `unplug_slot_if`，不得重复扣减。
