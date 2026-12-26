@@ -471,33 +471,23 @@ impl HostRuntimeService {
                 let sid = running.session_id();
                 let is_video_free = running.is_video_free();
                 let reclaim_notify = running.reclaim_token();
-                // 闭合 `spawn_session_pumps` 首次发包与插入活跃表之间的能力更新窗口。
-                let (previous, desktop_count, catchup_ext) = {
+                // 闭合 `spawn_session_pumps` 首次发包与插入活跃表之间的能力更新窗口，仍由同一串行发布任务发送。
+                let (previous, desktop_count, catchup_notify) = {
                     let mut guard = self.active_sessions.lock().await;
-                    let host_caps = self.deps.orchestrator.host_capabilities();
-                    let catchup = running.catchup_video_capabilities_ext_if_stale(&host_caps);
+                    let current_bits = nndesk_protocol::encode_host_video_capability_bits(
+                        &self.deps.orchestrator.host_capabilities(),
+                    );
+                    let notify = running.video_caps_notify_if_stale(current_bits);
                     let prev = guard.insert(sid, running);
                     self.starting_peers
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .remove(&sid);
                     let count = guard.values().filter(|s| !s.is_video_free()).count();
-                    (prev, count, catchup)
+                    (prev, count, notify)
                 };
-                if let Some((peer, webrtc_slot, advertised_bits, sent_bits, msg)) = catchup_ext {
-                    let sent = webrtc_slot.try_send_control_p2p(&msg)
-                        || peer.try_enqueue_control(msg.clone())
-                        || webrtc_slot
-                            .send_control_prefer_p2p(&peer, &msg)
-                            .await
-                            .is_ok();
-                    if sent
-                        && nndesk_protocol::encode_host_video_capability_bits(
-                            &self.deps.orchestrator.host_capabilities(),
-                        ) == sent_bits
-                    {
-                        advertised_bits.store(sent_bits, std::sync::atomic::Ordering::Release);
-                    }
+                if let Some(notify) = catchup_notify {
+                    notify.notify_one();
                 }
                 self.sync_sleep_inhibition(desktop_count);
                 if !is_video_free {
@@ -551,72 +541,37 @@ impl HostRuntimeService {
         }
     }
 
-    /// 宿主编码能力矩阵变更后向全部活跃桌面视频会话重新通告 `PeerCapabilitiesExt`。
+    /// 宿主编码能力矩阵变更后通知全部活跃桌面视频会话的串行发布任务重通告 `PeerCapabilitiesExt`。
     ///
-    /// 优先无阻塞 `try_lock` 采集目标并立即释放会话表锁，再以 P2P 优先非阻塞入队；
-    /// 若锁竞争或发送队列饱和，则借用传入运行时句柄（或当前 Tokio 运行时）异步补发。
+    /// 优先无阻塞 `try_lock` 采集唤醒句柄并立即释放会话表锁；
+    /// 若锁竞争，则借用传入运行时句柄（或当前 Tokio 运行时）异步采集句柄后再唤醒，绝不在持锁期间等待网络 I/O。
     #[doc(hidden)]
     pub fn broadcast_peer_capabilities_ext(&self, runtime: Option<&tokio::runtime::Handle>) {
         let current_handle = tokio::runtime::Handle::try_current().ok();
         let handle = runtime.or(current_handle.as_ref());
         if let Ok(guard) = self.active_sessions.try_lock() {
-            let host_caps = self.deps.orchestrator.host_capabilities();
-            let targets: Vec<_> = guard
+            let notifies: Vec<_> = guard
                 .values()
-                .filter_map(|s| s.video_capabilities_ext_target(&host_caps))
+                .filter_map(RunningHostSession::video_caps_notify)
                 .collect();
             drop(guard);
-            for (peer, webrtc_slot, advertised_bits, sent_bits, msg) in targets {
-                if webrtc_slot.try_send_control_p2p(&msg) || peer.try_enqueue_control(msg.clone()) {
-                    if nndesk_protocol::encode_host_video_capability_bits(
-                        &self.deps.orchestrator.host_capabilities(),
-                    ) == sent_bits
-                    {
-                        advertised_bits.store(sent_bits, std::sync::atomic::Ordering::Release);
-                    }
-                    continue;
-                }
-                if let Some(rt) = handle {
-                    let orch = Arc::clone(&self.deps.orchestrator);
-                    rt.spawn(async move {
-                        if webrtc_slot
-                            .send_control_prefer_p2p(&peer, &msg)
-                            .await
-                            .is_ok()
-                            && nndesk_protocol::encode_host_video_capability_bits(
-                                &orch.host_capabilities(),
-                            ) == sent_bits
-                        {
-                            advertised_bits.store(sent_bits, std::sync::atomic::Ordering::Release);
-                        }
-                    });
-                }
+            for notify in notifies {
+                notify.notify_one();
             }
             return;
         }
         if let Some(rt) = handle {
             let sessions = Arc::clone(&self.active_sessions);
-            let orchestrator = Arc::clone(&self.deps.orchestrator);
             rt.spawn(async move {
-                let targets: Vec<_> = {
+                let notifies: Vec<_> = {
                     let guard = sessions.lock().await;
-                    let host_caps = orchestrator.host_capabilities();
                     guard
                         .values()
-                        .filter_map(|s| s.video_capabilities_ext_target(&host_caps))
+                        .filter_map(RunningHostSession::video_caps_notify)
                         .collect()
                 };
-                for (peer, webrtc_slot, advertised_bits, sent_bits, msg) in targets {
-                    if webrtc_slot
-                        .send_control_prefer_p2p(&peer, &msg)
-                        .await
-                        .is_ok()
-                        && nndesk_protocol::encode_host_video_capability_bits(
-                            &orchestrator.host_capabilities(),
-                        ) == sent_bits
-                    {
-                        advertised_bits.store(sent_bits, std::sync::atomic::Ordering::Release);
-                    }
+                for notify in notifies {
+                    notify.notify_one();
                 }
             });
         }

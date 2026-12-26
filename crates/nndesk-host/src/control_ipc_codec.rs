@@ -172,8 +172,11 @@ fn publish_hardware_codec_outcome_locked(
         && (outcome.report.has_hardware_encoder() || host.has_encoder_override());
     host.prefer_hardware_encoder
         .store(allow_hardware_encoder, Ordering::Relaxed);
-    host.orchestrator
-        .update_host_capabilities(outcome.report.host_capabilities());
+    host.orchestrator.update_host_capabilities(
+        outcome
+            .report
+            .host_capabilities_for_platform(platform_supported),
+    );
     nndesk_media::update_admitted_native_nvenc_codecs_from_report(&outcome.report);
     let dto = host_hardware_codec_dto_for_platform(
         &outcome.guard_state,

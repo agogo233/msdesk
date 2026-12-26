@@ -170,27 +170,17 @@ impl HeadlessHostRuntime {
             Ok(running) => {
                 let sid = running.session_id();
                 let reclaim_notify = running.reclaim_token();
-                // 闭合 `spawn_session_pumps` 首次发包与插入活跃表之间的能力更新窗口。
-                let (previous, catchup_ext) = {
+                // 闭合 `spawn_session_pumps` 首次发包与插入活跃表之间的能力更新窗口，仍由同一串行发布任务发送。
+                let (previous, catchup_notify) = {
                     let mut guard = self.active_sessions.lock().await;
-                    let host_caps = self.orchestrator.host_capabilities();
-                    let catchup = running.catchup_video_capabilities_ext_if_stale(&host_caps);
-                    (guard.insert(sid, running), catchup)
+                    let current_bits = nndesk_protocol::encode_host_video_capability_bits(
+                        &self.orchestrator.host_capabilities(),
+                    );
+                    let notify = running.video_caps_notify_if_stale(current_bits);
+                    (guard.insert(sid, running), notify)
                 };
-                if let Some((peer, webrtc_slot, advertised_bits, sent_bits, msg)) = catchup_ext {
-                    let sent = webrtc_slot.try_send_control_p2p(&msg)
-                        || peer.try_enqueue_control(msg.clone())
-                        || webrtc_slot
-                            .send_control_prefer_p2p(&peer, &msg)
-                            .await
-                            .is_ok();
-                    if sent
-                        && nndesk_protocol::encode_host_video_capability_bits(
-                            &self.orchestrator.host_capabilities(),
-                        ) == sent_bits
-                    {
-                        advertised_bits.store(sent_bits, Ordering::Release);
-                    }
+                if let Some(notify) = catchup_notify {
+                    notify.notify_one();
                 }
                 if let Some(old) = previous {
                     old.shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
@@ -255,70 +245,34 @@ impl HeadlessHostRuntime {
         }
     }
 
-    /// 宿主编码能力矩阵变更后向全部活跃桌面视频会话重新通告 `PeerCapabilitiesExt`。
+    /// 宿主编码能力矩阵变更后通知全部活跃桌面视频会话的串行发布任务重通告 `PeerCapabilitiesExt`。
     ///
-    /// 锁顺序约束：调用方绝不可持有 `runtime_prefs` 锁；优先非阻塞 `try_lock` 采集目标并立即释放会话表锁，
-    /// 再以 P2P 优先非阻塞入队；若锁竞争或队列饱和则回退至后台异步发送，避免阻塞控制面与重测发布。
+    /// 锁顺序约束：调用方绝不可持有 `runtime_prefs` 锁；优先非阻塞 `try_lock` 采集唤醒句柄并立即释放会话表锁，
+    /// 若锁竞争且存在 Tokio 运行时则异步采集句柄后再唤醒，绝不在持有 `active_sessions` 锁期间等待网络 I/O。
     pub(crate) fn broadcast_peer_capabilities_ext(&self) {
-        let handle = tokio::runtime::Handle::try_current().ok();
         if let Ok(guard) = self.active_sessions.try_lock() {
-            let host_caps = self.orchestrator.host_capabilities();
-            let targets: Vec<_> = guard
+            let notifies: Vec<_> = guard
                 .values()
-                .filter_map(|s| s.video_capabilities_ext_target(&host_caps))
+                .filter_map(RunningHostSession::video_caps_notify)
                 .collect();
             drop(guard);
-            for (peer, webrtc_slot, advertised_bits, sent_bits, msg) in targets {
-                if webrtc_slot.try_send_control_p2p(&msg) || peer.try_enqueue_control(msg.clone()) {
-                    if nndesk_protocol::encode_host_video_capability_bits(
-                        &self.orchestrator.host_capabilities(),
-                    ) == sent_bits
-                    {
-                        advertised_bits.store(sent_bits, Ordering::Release);
-                    }
-                    continue;
-                }
-                if let Some(ref rt) = handle {
-                    let orch = Arc::clone(&self.orchestrator);
-                    rt.spawn(async move {
-                        if webrtc_slot
-                            .send_control_prefer_p2p(&peer, &msg)
-                            .await
-                            .is_ok()
-                            && nndesk_protocol::encode_host_video_capability_bits(
-                                &orch.host_capabilities(),
-                            ) == sent_bits
-                        {
-                            advertised_bits.store(sent_bits, Ordering::Release);
-                        }
-                    });
-                }
+            for notify in notifies {
+                notify.notify_one();
             }
             return;
         }
-        if let Some(rt) = handle {
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let sessions = Arc::clone(&self.active_sessions);
-            let orchestrator = Arc::clone(&self.orchestrator);
             rt.spawn(async move {
-                let targets: Vec<_> = {
+                let notifies: Vec<_> = {
                     let guard = sessions.lock().await;
-                    let host_caps = orchestrator.host_capabilities();
                     guard
                         .values()
-                        .filter_map(|s| s.video_capabilities_ext_target(&host_caps))
+                        .filter_map(RunningHostSession::video_caps_notify)
                         .collect()
                 };
-                for (peer, webrtc_slot, advertised_bits, sent_bits, msg) in targets {
-                    if webrtc_slot
-                        .send_control_prefer_p2p(&peer, &msg)
-                        .await
-                        .is_ok()
-                        && nndesk_protocol::encode_host_video_capability_bits(
-                            &orchestrator.host_capabilities(),
-                        ) == sent_bits
-                    {
-                        advertised_bits.store(sent_bits, Ordering::Release);
-                    }
+                for notify in notifies {
+                    notify.notify_one();
                 }
             });
         }

@@ -978,7 +978,8 @@ async fn headless_host_hardware_codec_overlap_with_update_profile_recomputes_hev
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn headless_reprobe_readvertises_updated_video_capabilities_to_connected_session() {
     use nndesk_media::{
-        CodecBackendKind, CodecDescriptor, CodecProbeReport, build_capabilities_from_descriptors,
+        CodecBackendKind, CodecDescriptor, CodecProbeReport, PreprobedFormatSupport,
+        build_capabilities_from_descriptors,
     };
     use nndesk_protocol::{HostVideoCapabilities, PeerCapabilitiesExtInfo};
 
@@ -1120,7 +1121,11 @@ async fn headless_reprobe_readvertises_updated_video_capabilities_to_connected_s
         encoders,
         decoders,
         capabilities: caps,
-        preprobed_format_support: None,
+        preprobed_format_support: Some(PreprobedFormatSupport {
+            host_hdr10: true,
+            host_yuv444: true,
+            ..PreprobedFormatSupport::default()
+        }),
     };
     apply_hardware_codec_reprobe_report_for_platform(&host, &upgraded_report, true);
 
@@ -1165,6 +1170,48 @@ async fn headless_reprobe_readvertises_updated_video_capabilities_to_connected_s
             supports_hevc: true,
             supports_yuv444: true,
             supports_hdr10: true,
+        })
+    );
+
+    // 显式模拟不支持硬件的软件平台（如 Linux 仅软编）：即便报告含预探测高级格式缓存，
+    // 对外广播与会话能力也必须收敛为纯 H.264。
+    apply_hardware_codec_reprobe_report_for_platform(&host, &upgraded_report, false);
+    let sw_ext = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match transport.recv_control().await.expect("recv control") {
+                Some(msg @ ControlMessage::PeerCapabilitiesExt { .. }) => {
+                    let info = PeerCapabilitiesExtInfo::from_message(&msg).expect("ext info");
+                    if info
+                        .host_video_capabilities()
+                        .is_some_and(|v| !v.supports_hevc)
+                    {
+                        break info;
+                    }
+                }
+                Some(_) => continue,
+                None => panic!("control stream closed before software-only PeerCapabilitiesExt"),
+            }
+        }
+    })
+    .await
+    .expect("wait software-only PeerCapabilitiesExt");
+    assert_eq!(
+        sw_ext.host_video_capabilities(),
+        Some(HostVideoCapabilities {
+            supports_hevc: false,
+            supports_yuv444: false,
+            supports_hdr10: false,
+        })
+    );
+    viewer_orch
+        .update_remote_capabilities_ext(snap.generation, sw_ext)
+        .expect("update remote software-only ext");
+    assert_eq!(
+        viewer_orch.snapshot().remote_video_capabilities,
+        Some(HostVideoCapabilities {
+            supports_hevc: false,
+            supports_yuv444: false,
+            supports_hdr10: false,
         })
     );
 

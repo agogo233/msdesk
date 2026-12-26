@@ -14,7 +14,8 @@ pub use model::{
     BitrateChoice, PendingQualityCodecChange, QualityCodecSettlement, QualityNegotiationFeedback,
     SOFTWARE_CODEC_LIMIT_NOTE, chroma_444_pill_disabled_reason,
     collect_applicable_codec_adjustment_reasons, effective_quality_format,
-    guard_software_codec_profile_change, hdr10_switch_disabled_reason, hevc_pill_disabled_reason,
+    guard_software_codec_profile_change, hdr10_switch_disabled, hdr10_switch_disabled_reason,
+    hdr10_switch_toggle_block_reason, hevc_pill_disabled_reason,
     hevc_pill_disabled_reason_for_endpoints, resolve_bitrate_slider_event,
     resolve_chroma_hdr_transition, resolve_quality_negotiation_feedback,
     settle_pending_quality_codec_change, settle_pending_quality_codec_change_with_context,
@@ -336,20 +337,19 @@ pub(crate) fn render_quality_tab(
                 label: SharedString::from("10-bit HDR"),
                 subtitle: hdr_subtitle,
                 checked: eff_hdr,
-                disabled: hdr_disabled_reason.is_some(),
+                disabled: hdr10_switch_disabled(eff_hdr, format_pending, hdr_disabled_reason),
                 disabled_badge: None,
             },
             theme,
             cx.listener(|view, checked: &bool, _, cx| {
-                if *checked
-                    && let Some(reason) = hdr10_switch_disabled_reason(
-                        view.control_ack_snapshot().hardware_codec_enabled,
-                        view.snapshot.local_supports_hevc,
-                        view.snapshot.local_supports_hdr10,
-                        view.snapshot.remote_video_capabilities,
-                        view.pending_quality_codec_change.is_some(),
-                    )
-                {
+                if let Some(reason) = hdr10_switch_toggle_block_reason(
+                    *checked,
+                    view.control_ack_snapshot().hardware_codec_enabled,
+                    view.snapshot.local_supports_hevc,
+                    view.snapshot.local_supports_hdr10,
+                    view.snapshot.remote_video_capabilities,
+                    view.pending_quality_codec_change.is_some(),
+                ) {
                     view.show_banner_with_tone(BannerTone::Info, reason, cx);
                     return;
                 }

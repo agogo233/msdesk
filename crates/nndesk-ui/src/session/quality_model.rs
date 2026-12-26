@@ -637,3 +637,41 @@ pub fn hdr10_switch_disabled_reason(
     }
     None
 }
+
+/// 判定控制中心「10-bit HDR」开关是否应禁用：HDR 已激活时即便能力失效也允许用户关闭，
+/// 仅在协商变更在途（`format_pending`）时锁定；未激活时遵循完整双端能力门控。
+pub fn hdr10_switch_disabled(
+    eff_hdr: bool,
+    format_pending: bool,
+    hdr_disabled_reason: Option<&str>,
+) -> bool {
+    if eff_hdr {
+        format_pending
+    } else {
+        hdr_disabled_reason.is_some()
+    }
+}
+
+/// 校验点击切换「10-bit HDR」开关时是否应拦截并返回提示文案：
+/// - 开启（`checked = true`）须通过完整软硬编与双端能力门控；
+/// - 关闭（`checked = false`）允许在能力丢失后手动退出 HDR，仅在 `format_pending` 在途时拦截。
+pub fn hdr10_switch_toggle_block_reason(
+    checked: bool,
+    hw_enabled: bool,
+    local_supports_hevc: bool,
+    local_supports_hdr10: bool,
+    remote_video_capabilities: Option<nndesk_application::HostVideoCapabilities>,
+    format_pending: bool,
+) -> Option<&'static str> {
+    if checked {
+        hdr10_switch_disabled_reason(
+            hw_enabled,
+            local_supports_hevc,
+            local_supports_hdr10,
+            remote_video_capabilities,
+            format_pending,
+        )
+    } else {
+        format_pending.then(|| crate::i18n::t("session.control_center.quality_codec_pending"))
+    }
+}

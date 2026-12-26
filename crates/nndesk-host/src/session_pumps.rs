@@ -26,7 +26,7 @@ pub(crate) use media::{
     prepare_host_media_encoder, spawn_prepared_host_media_runner, spawn_runner_bridges,
     start_host_media_runner_with_meta,
 };
-pub use running::RunningHostSession;
+pub use running::{RunningHostSession, run_video_capabilities_publisher};
 pub(crate) use subordinate::{SubscribeDisplayRequest, SyncSubordinatesRequest};
 
 use std::{
@@ -570,6 +570,45 @@ pub async fn spawn_session_pumps(
         }
     }
 
+    let advertised_video_caps_bits =
+        Arc::new(std::sync::atomic::AtomicU64::new(initial_video_caps_bits));
+    // 每个桌面视频会话仅派生一个串行能力发布任务并纳入 `tasks` 统一取消与回收，
+    // 消除异步广播乱序覆盖且确保首次发送完成后才允许触发后续重通告。
+    let video_caps_notify = if !video_free && app.is_none() {
+        let notify = Arc::new(Notify::new());
+        let orch_pub = Arc::clone(&deps.orchestrator);
+        let peer_pub = Arc::clone(&peer);
+        let webrtc_slot_pub = webrtc_slot.clone();
+        let hw_encode_pub = Arc::clone(&active_hw_encode);
+        let advertised_pub = Arc::clone(&advertised_video_caps_bits);
+        let notify_pub = Arc::clone(&notify);
+        let cancel_pub = session_cancel.clone();
+        tasks.push(tokio::spawn(run_video_capabilities_publisher(
+            notify_pub,
+            advertised_pub,
+            cancel_pub,
+            move || orch_pub.host_capabilities(),
+            move |host_caps| {
+                let msg = build_host_peer_capabilities_ext(
+                    hw_encode_pub.load(Ordering::Relaxed),
+                    capture_backend,
+                    &host_caps,
+                );
+                let webrtc_slot = webrtc_slot_pub.clone();
+                let peer = Arc::clone(&peer_pub);
+                async move {
+                    webrtc_slot
+                        .send_control_prefer_p2p(&peer, &msg)
+                        .await
+                        .is_ok()
+                }
+            },
+        )));
+        Some(notify)
+    } else {
+        None
+    };
+
     Ok(RunningHostSession {
         app,
         interactive,
@@ -578,11 +617,8 @@ pub async fn spawn_session_pumps(
         peer,
         webrtc_slot,
         granted_mode: record.granted_mode,
-        active_hw_encode,
-        capture_backend,
-        advertised_video_caps_bits: Arc::new(std::sync::atomic::AtomicU64::new(
-            initial_video_caps_bits,
-        )),
+        advertised_video_caps_bits,
+        video_caps_notify,
         cancel: session_cancel,
         reclaim_notify,
         media_runner,

@@ -7,9 +7,10 @@
 //! @author kongweiguang
 
 use std::{
+    future::Future,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -25,7 +26,10 @@ use nndesk_application::{
 use nndesk_domain::{AccessMode, SessionId};
 use nndesk_media::HostMediaRunner;
 use nndesk_transport::IrohPeerTransport;
-use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
+use tokio::{
+    sync::{Mutex as AsyncMutex, Notify},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::subordinate::SubordinateDisplayMap;
@@ -35,15 +39,46 @@ use crate::{
     session_vclip_bridge::HostVirtualClipboardMount,
 };
 
-/// 活跃桌面视频会话重通告 `PeerCapabilitiesExt` 所需的发送目标与能力位提交上下文。
-/// 使用类型别名保持既有解构调用点零改动，同时避免重复五元组签名触发 `clippy::type_complexity`。
-pub(crate) type VideoCapabilitiesExtTarget = (
-    Arc<IrohPeerTransport>,
-    WebRtcSessionSlot,
-    Arc<std::sync::atomic::AtomicU64>,
-    u64,
-    nndesk_protocol::ControlMessage,
-);
+/// 串行且合并地向单个桌面视频会话发布最新的动态视频能力扩展消息。
+///
+/// 设计原因与约束：
+/// - 同一会话全生命周期内仅允许本任务发送重测能力更新，消除异步发送乱序覆盖（旧 HEVC 晚于新 H.264 抵达）；
+/// - 每次发送前重新读取实时 `host_capabilities`，并在成功后继续检查是否发生并发漂移，自动合并中间状态；
+/// - 发送失败时保留旧 `advertised_bits` 并退出内循环，等待下一次唤醒或补发重试，避免无界自旋；
+/// - 取消令牌与发送 `Future` 通过 `select!` 协作退出，确保停机有界且不泄漏任务。
+pub async fn run_video_capabilities_publisher<ReadCaps, SendMsg, SendFut>(
+    notify: Arc<Notify>,
+    advertised_bits: Arc<AtomicU64>,
+    cancel: CancellationToken,
+    mut read_host_caps: ReadCaps,
+    mut send_msg: SendMsg,
+) where
+    ReadCaps: FnMut() -> nndesk_protocol::CodecCapabilities,
+    SendMsg: FnMut(nndesk_protocol::CodecCapabilities) -> SendFut,
+    SendFut: Future<Output = bool>,
+{
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = notify.notified() => {}
+        }
+        while !cancel.is_cancelled() {
+            let host_caps = read_host_caps();
+            let target_bits = nndesk_protocol::encode_host_video_capability_bits(&host_caps);
+            if advertised_bits.load(Ordering::Acquire) == target_bits {
+                break;
+            }
+            let sent = tokio::select! {
+                _ = cancel.cancelled() => return,
+                ok = send_msg(host_caps) => ok,
+            };
+            if !sent {
+                break;
+            }
+            advertised_bits.store(target_bits, Ordering::Release);
+        }
+    }
+}
 
 /// 单个入站会话运行句柄。
 pub struct RunningHostSession {
@@ -54,9 +89,8 @@ pub struct RunningHostSession {
     pub(super) peer: Arc<IrohPeerTransport>,
     pub(super) webrtc_slot: WebRtcSessionSlot,
     pub(super) granted_mode: AccessMode,
-    pub(super) active_hw_encode: Arc<AtomicBool>,
-    pub(super) capture_backend: &'static str,
-    pub(super) advertised_video_caps_bits: Arc<std::sync::atomic::AtomicU64>,
+    pub(super) advertised_video_caps_bits: Arc<AtomicU64>,
+    pub(super) video_caps_notify: Option<Arc<Notify>>,
     pub(super) cancel: CancellationToken,
     pub(super) reclaim_notify: CancellationToken,
     pub(super) media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
@@ -100,42 +134,18 @@ impl RunningHostSession {
         self.cancel.is_cancelled()
     }
 
-    /// 仅针对活跃桌面视频会话构造带最新动态视频能力位的 `PeerCapabilitiesExt` 重通告目标。
-    /// 不在此处预写 `advertised_video_caps_bits`，仅在确认入队或发送成功且能力未漂移后提交。
-    pub(crate) fn video_capabilities_ext_target(
-        &self,
-        host_caps: &nndesk_protocol::CodecCapabilities,
-    ) -> Option<VideoCapabilitiesExtTarget> {
+    /// 返回活跃桌面视频会话的 `PeerCapabilitiesExt` 串行发布唤醒句柄；免视频、独立应用或已取消会话返回 `None`。
+    pub(crate) fn video_caps_notify(&self) -> Option<Arc<Notify>> {
         if self.app.is_some() || self.video_free || self.is_cancelled() {
             return None;
         }
-        let bits = nndesk_protocol::encode_host_video_capability_bits(host_caps);
-        Some((
-            Arc::clone(&self.peer),
-            self.webrtc_slot.clone(),
-            Arc::clone(&self.advertised_video_caps_bits),
-            bits,
-            crate::host_net_diag::build_host_peer_capabilities_ext(
-                self.active_hw_encode.load(Ordering::Relaxed),
-                self.capture_backend,
-                host_caps,
-            ),
-        ))
+        self.video_caps_notify.clone()
     }
 
-    /// 若插入 `active_sessions` 前宿主动态视频能力位已变更，返回待补发的最新 `PeerCapabilitiesExt`。
-    pub(crate) fn catchup_video_capabilities_ext_if_stale(
-        &self,
-        host_caps: &nndesk_protocol::CodecCapabilities,
-    ) -> Option<VideoCapabilitiesExtTarget> {
-        if self.app.is_some() || self.video_free || self.is_cancelled() {
-            return None;
-        }
-        let current_bits = nndesk_protocol::encode_host_video_capability_bits(host_caps);
-        if self.advertised_video_caps_bits.load(Ordering::Acquire) == current_bits {
-            return None;
-        }
-        self.video_capabilities_ext_target(host_caps)
+    /// 若插入 `active_sessions` 前宿主动态视频能力位已变更（或初始发送未确认），返回待唤醒的串行发布句柄。
+    pub(crate) fn video_caps_notify_if_stale(&self, current_bits: u64) -> Option<Arc<Notify>> {
+        let notify = self.video_caps_notify()?;
+        (self.advertised_video_caps_bits.load(Ordering::Acquire) != current_bits).then_some(notify)
     }
 
     /// 按绝对截止时间执行正常退出的全量资源与系统状态有界回收。

@@ -13,10 +13,11 @@ use nndesk_ui::session::{
     PendingQualityCodecChange, QualityCodecSettlement,
     capabilities::{BannerTone, SYSTEM_CONTROL_ACK_TIMEOUT},
     chroma_444_pill_disabled_reason, collect_applicable_codec_adjustment_reasons,
-    collect_unseen_adjustment_reasons, effective_quality_format, hdr10_switch_disabled_reason,
-    hevc_pill_disabled_reason, hevc_pill_disabled_reason_for_endpoints,
-    resolve_quality_negotiation_feedback, settle_pending_quality_codec_change,
-    settle_pending_quality_codec_change_with_context, viewer_snapshot_visibly_equal,
+    collect_unseen_adjustment_reasons, effective_quality_format, hdr10_switch_disabled,
+    hdr10_switch_disabled_reason, hdr10_switch_toggle_block_reason, hevc_pill_disabled_reason,
+    hevc_pill_disabled_reason_for_endpoints, resolve_quality_negotiation_feedback,
+    settle_pending_quality_codec_change, settle_pending_quality_codec_change_with_context,
+    viewer_snapshot_visibly_equal,
 };
 
 /// 构造最小推流态快照夹具，供可见相等判定测试仅翻转单一字段。
@@ -600,4 +601,48 @@ fn lifecycle_repeated_fallback_and_legacy_empty_reasons_settle_with_single_info_
         nndesk_ui::i18n::t("session.control_center.quality_codec_timeout"),
         nndesk_ui::i18n::t("session.control_center.quality_codec_failed")
     );
+}
+
+/// 回归测试（N5）：当 10-bit HDR 已处于开启态且远端能力丢失时，开关仍须保持可关闭，
+/// 仅在协商变更在途（`format_pending == true`）时禁用；而尝试开启仍必须拒绝不受支持的能力。
+#[test]
+fn hdr10_switch_stays_enabled_to_turn_off_after_remote_capability_loss() {
+    let h264_only_host = Some(HostVideoCapabilities {
+        supports_hevc: false,
+        supports_yuv444: false,
+        supports_hdr10: false,
+    });
+    let hevc_only_host = Some(HostVideoCapabilities {
+        supports_hevc: true,
+        supports_yuv444: false,
+        supports_hdr10: false,
+    });
+
+    for remote in [h264_only_host, hevc_only_host] {
+        let reason = hdr10_switch_disabled_reason(true, true, true, remote, false);
+        assert!(reason.is_some(), "能力丢失时必须返回禁用原因");
+
+        // 已开启 HDR 且非 pending -> 允许关闭（disabled = false, toggle(false) = None）。
+        assert!(!hdr10_switch_disabled(true, false, reason));
+        assert_eq!(
+            hdr10_switch_toggle_block_reason(false, true, true, true, remote, false),
+            None
+        );
+
+        // 已开启 HDR 但协商在途 -> 锁定关闭（disabled = true, toggle(false) = pending 文案）。
+        assert!(hdr10_switch_disabled(true, true, reason));
+        assert_eq!(
+            hdr10_switch_toggle_block_reason(false, true, true, true, remote, true),
+            Some(nndesk_ui::i18n::t(
+                "session.control_center.quality_codec_pending"
+            ))
+        );
+
+        // 未开启 HDR -> 维持禁用且开启切换仍被拦截。
+        assert!(hdr10_switch_disabled(false, false, reason));
+        assert_eq!(
+            hdr10_switch_toggle_block_reason(true, true, true, true, remote, false),
+            reason
+        );
+    }
 }

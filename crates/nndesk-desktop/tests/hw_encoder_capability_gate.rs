@@ -1955,3 +1955,119 @@ async fn desktop_host_readvertises_updated_video_capabilities_to_viewer_snapshot
 
     h.teardown().await;
 }
+
+/// 回归测试（B4）：验证桌面内嵌宿主的单会话能力发布任务在更新 A（HEVC 开启）阻塞在途、
+/// 更新 B（仅 H.264）并发抵达时严格串行发送，且最终线上能力永远收敛为 B。
+#[tokio::test]
+async fn desktop_video_capabilities_publisher_prevents_stale_hevc_overwrite() {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicU64, AtomicUsize},
+    };
+
+    use nndesk_desktop::host_pumps::run_video_capabilities_publisher;
+    use nndesk_protocol::{HostVideoCapabilities, encode_host_video_capability_bits};
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    let hevc_caps = CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::H264, VideoCodecKind::Hevc],
+        supports_yuv444: true,
+        supports_hdr10: true,
+        ..h264_caps()
+    };
+    let h264_only = h264_caps();
+
+    let live = Arc::new(Mutex::new(h264_only.clone()));
+    let advertised = Arc::new(AtomicU64::new(encode_host_video_capability_bits(
+        &h264_only,
+    )));
+    let notify = Arc::new(Notify::new());
+    let cancel = CancellationToken::new();
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let delivered = Arc::new(Mutex::new(Vec::<HostVideoCapabilities>::new()));
+    let a_started = Arc::new(Notify::new());
+    let release_a = Arc::new(Notify::new());
+    let sends = Arc::new(AtomicUsize::new(0));
+
+    let live_r = Arc::clone(&live);
+    let in_flight_s = Arc::clone(&in_flight);
+    let max_in_flight_s = Arc::clone(&max_in_flight);
+    let delivered_s = Arc::clone(&delivered);
+    let a_started_s = Arc::clone(&a_started);
+    let release_a_s = Arc::clone(&release_a);
+    let sends_s = Arc::clone(&sends);
+
+    let task = tokio::spawn(run_video_capabilities_publisher(
+        Arc::clone(&notify),
+        Arc::clone(&advertised),
+        cancel.clone(),
+        move || live_r.lock().expect("live").clone(),
+        move |caps| {
+            let in_flight = Arc::clone(&in_flight_s);
+            let max_in_flight = Arc::clone(&max_in_flight_s);
+            let delivered = Arc::clone(&delivered_s);
+            let a_started = Arc::clone(&a_started_s);
+            let release_a = Arc::clone(&release_a_s);
+            let sends = Arc::clone(&sends_s);
+            async move {
+                let n = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(n, Ordering::SeqCst);
+                if sends.fetch_add(1, Ordering::SeqCst) == 0 {
+                    a_started.notify_one();
+                    release_a.notified().await;
+                }
+                let msg = nndesk_desktop::host_net_diag::build_host_peer_capabilities_ext(
+                    false, "DXGI", &caps,
+                );
+                let info =
+                    nndesk_protocol::PeerCapabilitiesExtInfo::from_message(&msg).expect("ext info");
+                delivered
+                    .lock()
+                    .expect("delivered")
+                    .push(info.host_video_capabilities().expect("video caps"));
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                true
+            }
+        },
+    ));
+
+    *live.lock().expect("live") = hevc_caps;
+    notify.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), a_started.notified())
+        .await
+        .expect("A started");
+
+    *live.lock().expect("live") = h264_only.clone();
+    notify.notify_one();
+    tokio::task::yield_now().await;
+    assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+
+    release_a.notify_one();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while delivered.lock().expect("delivered").len() < 2 {
+        assert!(Instant::now() < deadline, "wait for B delivered");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        delivered.lock().expect("delivered").last().copied(),
+        Some(HostVideoCapabilities {
+            supports_hevc: false,
+            supports_yuv444: false,
+            supports_hdr10: false,
+        })
+    );
+    assert_eq!(
+        advertised.load(Ordering::Acquire),
+        encode_host_video_capability_bits(&h264_only)
+    );
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("task exited")
+        .expect("join ok");
+}
