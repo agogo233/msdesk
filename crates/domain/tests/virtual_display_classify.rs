@@ -4,9 +4,11 @@
 
 use nndesk_domain::{
     DISPLAY_MONITOR_ACTIVE_FLAG, DxgiRawOutputMeta, GdiMonitorRecord, MS_BASIC_RENDER_DEVICE_ID,
-    MS_BASIC_RENDER_VENDOR_ID, VirtualDisplayDriverKind, classify_virtual_driver,
-    is_microsoft_basic_render_adapter, select_active_gdi_monitor,
-    select_two_pass_dxgi_device_names,
+    MS_BASIC_RENDER_VENDOR_ID, ResolvedWindowsDisplay, VirtualDisplayDriverKind,
+    WindowsDisplayCaptureSource, WindowsDxgiOutputCandidate, WindowsGdiDisplayCandidate,
+    classify_virtual_driver, is_microsoft_basic_render_adapter, resolve_windows_display_topology,
+    select_active_gdi_monitor, select_two_pass_dxgi_device_names,
+    should_include_dxgi_adapter_output_with_gdi,
 };
 
 /// 验证已知虚拟显示器驱动家族（NNDesk / GameViewer / UU / Parsec / Oray / ToDesk / SudoVDA / MttVDD / Amyuni / Spacedesk）精准归类。
@@ -309,4 +311,220 @@ fn portable_physical_mobile_monitor_not_misclassified_and_new_vdd_signatures_rec
         classify_virtual_driver("Generic Display", "Root\\Parsec\\VDA"),
         Some(VirtualDisplayDriverKind::ParsecVdd)
     );
+}
+
+/// Issue #65 回归：验证规范 Windows 拓扑归并同时满足：
+/// - 独立且被有效 GDI 佐证的非虚拟 `Microsoft Basic Render Driver` 保留为 `Dxgi`；
+/// - 重复 Basic Render、无 GDI 佐证幽灵 Basic Render 与镜像/断连/零尺寸 GDI 均被排除；
+/// - 剩余有效 GDI-only 设备按枚举顺序追加在硬件与软件 DXGI 之后并统一分配 `0, 1, 2, ...`；
+/// - 虚拟屏分类与 VM 唯一 Basic Render 兜底语义完好保留。
+#[test]
+fn resolve_windows_display_topology_merges_corroborated_basic_render_and_gdi_only_deterministically()
+ {
+    let dxgi = vec![
+        // Pass 1：软件 IddCx 虚拟屏，即使在 DXGI 输入里靠前也须排在硬件之后
+        WindowsDxgiOutputCandidate {
+            device_name: r"\\.\DISPLAY4".to_owned(),
+            vendor_id: MS_BASIC_RENDER_VENDOR_ID,
+            device_id: MS_BASIC_RENDER_DEVICE_ID,
+            adapter_flags: 2,
+            adapter_desc: "Virtual Display Driver".to_owned(),
+            is_software_adapter: true,
+            is_virtual_output: true,
+        },
+        // Pass 0：硬件 GPU 物理屏（ALECK-VM11 主屏 DISPLAY2）
+        WindowsDxgiOutputCandidate {
+            device_name: r"\\.\DISPLAY2".to_owned(),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            adapter_flags: 0,
+            adapter_desc: "NVIDIA GeForce RTX 4090".to_owned(),
+            is_software_adapter: false,
+            is_virtual_output: false,
+        },
+        // Pass 1：重复认领 DISPLAY2 的 Basic Render 须被去重剔除
+        WindowsDxgiOutputCandidate {
+            device_name: r" \\.\display2 ".to_owned(),
+            vendor_id: MS_BASIC_RENDER_VENDOR_ID,
+            device_id: MS_BASIC_RENDER_DEVICE_ID,
+            adapter_flags: 2,
+            adapter_desc: "Microsoft Basic Render Driver".to_owned(),
+            is_software_adapter: true,
+            is_virtual_output: false,
+        },
+        // Pass 1：独立且受有效 GDI 佐证的 Basic Render（ALECK-VM11 扩展屏 DISPLAY1）必须保留
+        WindowsDxgiOutputCandidate {
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            vendor_id: MS_BASIC_RENDER_VENDOR_ID,
+            device_id: MS_BASIC_RENDER_DEVICE_ID,
+            adapter_flags: 2,
+            adapter_desc: "Microsoft Basic Render Driver".to_owned(),
+            is_software_adapter: true,
+            is_virtual_output: false,
+        },
+        // Pass 1：无 GDI 佐证的幽灵 Basic Render 须被排除
+        WindowsDxgiOutputCandidate {
+            device_name: r"\\.\DISPLAY9".to_owned(),
+            vendor_id: MS_BASIC_RENDER_VENDOR_ID,
+            device_id: MS_BASIC_RENDER_DEVICE_ID,
+            adapter_flags: 2,
+            adapter_desc: "Microsoft Basic Render Driver".to_owned(),
+            is_software_adapter: true,
+            is_virtual_output: false,
+        },
+    ];
+    let gdi = vec![
+        WindowsGdiDisplayCandidate {
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            attached_to_desktop: true,
+            mirroring_driver: false,
+            has_positive_mode: true,
+            is_virtual: false,
+        },
+        // 镜像驱动、零尺寸与未附着设备均不得佐证 Basic Render 或进入 GDI-only
+        WindowsGdiDisplayCandidate {
+            device_name: r"\\.\DISPLAY9".to_owned(),
+            attached_to_desktop: true,
+            mirroring_driver: true,
+            has_positive_mode: true,
+            is_virtual: false,
+        },
+        WindowsGdiDisplayCandidate {
+            device_name: r"\\.\DISPLAY10".to_owned(),
+            attached_to_desktop: false,
+            mirroring_driver: false,
+            has_positive_mode: true,
+            is_virtual: false,
+        },
+        WindowsGdiDisplayCandidate {
+            device_name: r"\\.\DISPLAY11".to_owned(),
+            attached_to_desktop: true,
+            mirroring_driver: false,
+            has_positive_mode: false,
+            is_virtual: false,
+        },
+        // 有效 GDI-only 扩展屏必须按序追加并分配下一个连续 ID
+        WindowsGdiDisplayCandidate {
+            device_name: r"\\.\DISPLAY3".to_owned(),
+            attached_to_desktop: true,
+            mirroring_driver: false,
+            has_positive_mode: true,
+            is_virtual: false,
+        },
+        // 重复出现的 GDI-only 设备名去重
+        WindowsGdiDisplayCandidate {
+            device_name: r"\\.\display3".to_owned(),
+            attached_to_desktop: true,
+            mirroring_driver: false,
+            has_positive_mode: true,
+            is_virtual: true,
+        },
+    ];
+
+    let resolved = resolve_windows_display_topology(&dxgi, &gdi);
+    assert_eq!(
+        resolved,
+        vec![
+            ResolvedWindowsDisplay {
+                display_id: 0,
+                device_name: r"\\.\DISPLAY2".to_owned(),
+                is_virtual: false,
+                capture_source: WindowsDisplayCaptureSource::Dxgi,
+                dxgi_candidate_index: Some(1),
+                gdi_candidate_index: None,
+            },
+            ResolvedWindowsDisplay {
+                display_id: 1,
+                device_name: r"\\.\DISPLAY4".to_owned(),
+                is_virtual: true,
+                capture_source: WindowsDisplayCaptureSource::Dxgi,
+                dxgi_candidate_index: Some(0),
+                gdi_candidate_index: None,
+            },
+            ResolvedWindowsDisplay {
+                display_id: 2,
+                device_name: r"\\.\DISPLAY1".to_owned(),
+                is_virtual: false,
+                capture_source: WindowsDisplayCaptureSource::Dxgi,
+                dxgi_candidate_index: Some(3),
+                gdi_candidate_index: Some(0),
+            },
+            ResolvedWindowsDisplay {
+                display_id: 3,
+                device_name: r"\\.\DISPLAY3".to_owned(),
+                is_virtual: false,
+                capture_source: WindowsDisplayCaptureSource::GdiOnly,
+                dxgi_candidate_index: None,
+                gdi_candidate_index: Some(4),
+            },
+        ]
+    );
+
+    assert!(should_include_dxgi_adapter_output_with_gdi(
+        MS_BASIC_RENDER_VENDOR_ID,
+        MS_BASIC_RENDER_DEVICE_ID,
+        2,
+        "Microsoft Basic Render Driver",
+        false,
+        false,
+        true,
+        true,
+    ));
+    assert!(!should_include_dxgi_adapter_output_with_gdi(
+        MS_BASIC_RENDER_VENDOR_ID,
+        MS_BASIC_RENDER_DEVICE_ID,
+        2,
+        "Microsoft Basic Render Driver",
+        false,
+        false,
+        true,
+        false,
+    ));
+    assert!(!should_include_dxgi_adapter_output_with_gdi(
+        MS_BASIC_RENDER_VENDOR_ID,
+        MS_BASIC_RENDER_DEVICE_ID,
+        2,
+        "Microsoft Basic Render Driver",
+        false,
+        true,
+        true,
+        true,
+    ));
+}
+
+/// 验证当 DXGI 完全为空时仍保留真实 GDI-only 设备；当两者都为空时返回空切片而非合成记录。
+#[test]
+fn resolve_windows_display_topology_handles_dxgi_empty_and_preserves_gdi_virtual_flag() {
+    let gdi = vec![
+        WindowsGdiDisplayCandidate {
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            attached_to_desktop: true,
+            mirroring_driver: false,
+            has_positive_mode: true,
+            is_virtual: false,
+        },
+        WindowsGdiDisplayCandidate {
+            device_name: r"\\.\DISPLAY2".to_owned(),
+            attached_to_desktop: true,
+            mirroring_driver: false,
+            has_positive_mode: true,
+            is_virtual: true,
+        },
+    ];
+    let resolved = resolve_windows_display_topology(&[], &gdi);
+    assert_eq!(resolved.len(), 2);
+    assert_eq!(resolved[0].display_id, 0);
+    assert_eq!(
+        resolved[0].capture_source,
+        WindowsDisplayCaptureSource::GdiOnly
+    );
+    assert!(!resolved[0].is_virtual);
+    assert_eq!(resolved[1].display_id, 1);
+    assert_eq!(
+        resolved[1].capture_source,
+        WindowsDisplayCaptureSource::GdiOnly
+    );
+    assert!(resolved[1].is_virtual);
+
+    assert!(resolve_windows_display_topology(&[], &[]).is_empty());
 }

@@ -33,10 +33,10 @@ use windows::{
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
             DEVMODEW, DIB_RGB_COLORS, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
-            DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, DeleteDC, DeleteObject,
-            ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, EnumDisplayDevicesW,
-            EnumDisplaySettingsExW, GetDC, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
-            MonitorFromRect, ReleaseDC, SRCCOPY, SelectObject,
+            DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW,
+            DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
+            EnumDisplayDevicesW, EnumDisplaySettingsExW, GetDC, HBITMAP, HDC, HGDIOBJ,
+            MONITOR_DEFAULTTONEAREST, MonitorFromRect, ReleaseDC, SRCCOPY, SelectObject,
         },
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
@@ -48,9 +48,12 @@ use windows::{
 
 use crate::{
     capture::{
-        normalize_display_scale_percent,
+        evaluate_output_virtual_and_fallback_label, normalize_display_scale_percent,
         win_desktop_wake::sync_current_thread_to_input_desktop,
-        win_dxgi_enum::{enumerate_dxgi_displays, now_unix_micros, utf16_null_terminated},
+        win_dxgi_enum::{
+            enumerate_canonical_windows_displays_with_fallback, now_unix_micros,
+            utf16_null_terminated,
+        },
     },
     frame_pool::FrameBufferPool,
 };
@@ -227,14 +230,95 @@ fn query_gdi_device_geometry(device_name: &str) -> Option<(i32, i32, u32, u32)> 
     Some((x, y, mode.dmPelsWidth, mode.dmPelsHeight))
 }
 
-/// 通过纯 Win32 GDI (`EnumDisplayDevicesW` + `EnumDisplaySettingsExW`) 枚举当前所有附着桌面的显示器。
+/// 真实 GDI 显示设备原始记录（排除镜像驱动与零尺寸设备，严禁混入 `GetSystemMetrics` 合成兜底项）。
+#[derive(Clone, Debug)]
+pub(crate) struct RawGdiDisplayEntry {
+    pub device_name: String,
+    pub model_name: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u16,
+    pub x: i32,
+    pub y: i32,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+    pub scale_percent: u16,
+}
+
+impl RawGdiDisplayEntry {
+    /// 转换为领域层规范拓扑归并所需的纯 GDI 候选记录。
+    pub(crate) fn to_candidate(&self) -> nndesk_domain::WindowsGdiDisplayCandidate {
+        nndesk_domain::WindowsGdiDisplayCandidate {
+            device_name: self.device_name.clone(),
+            attached_to_desktop: true,
+            mirroring_driver: false,
+            has_positive_mode: self.width > 0 && self.height > 0,
+            is_virtual: self.is_virtual,
+        }
+    }
+
+    /// 结合全局唯一分配的 `display_id` 与可选 CCD EDID 友好型号构建 `DisplayInfo`。
+    pub(crate) fn to_display_info(
+        &self,
+        display_id: u16,
+        ccd_model_name: Option<String>,
+    ) -> DisplayInfo {
+        DisplayInfo {
+            id: display_id,
+            name: self.device_name.clone(),
+            model_name: ccd_model_name.or_else(|| self.model_name.clone()),
+            width: self.width,
+            height: self.height,
+            refresh_hz: self.refresh_hz,
+            x: self.x,
+            y: self.y,
+            is_primary: self.is_primary,
+            is_virtual: self.is_virtual,
+            scale_percent: self.scale_percent,
+            dpi_scale_percent: self.scale_percent,
+        }
+    }
+}
+
+/// 枚举单个 GDI 显示输出下的子监视器记录（最多 16 槽位），用于活跃虚拟屏分类与型号兜底。
+fn collect_gdi_monitor_records(device_name_wide: &[u16]) -> Vec<nndesk_domain::GdiMonitorRecord> {
+    const MAX_GDI_MONITORS_PER_OUTPUT: u32 = 16;
+    let mut monitors = Vec::new();
+    for mon_idx in 0..MAX_GDI_MONITORS_PER_OUTPUT {
+        let mut monitor_dev = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `device_name_wide` 来自 `DISPLAY_DEVICEW::DeviceName`（以 NUL 结尾的 UTF-16 缓冲区）。
+        let has_monitor = unsafe {
+            EnumDisplayDevicesW(
+                PCWSTR(device_name_wide.as_ptr()),
+                mon_idx,
+                &mut monitor_dev,
+                0,
+            )
+            .as_bool()
+        };
+        if !has_monitor {
+            break;
+        }
+        monitors.push(nndesk_domain::GdiMonitorRecord {
+            device_string: utf16_null_terminated(&monitor_dev.DeviceString),
+            device_id: utf16_null_terminated(&monitor_dev.DeviceID),
+            state_flags: monitor_dev.StateFlags.0,
+        });
+    }
+    monitors
+}
+
+/// 枚举本机真实有效的 GDI 桌面显示设备（上限 128，与 `nndesk-infrastructure` 严格对齐）。
 ///
-/// 设计原因：当宿主机无 DXGI 活跃输出（如部分 RDP/纯基础显示驱动/无 GPU 虚拟机）时，
-/// 仍能准确获取多屏坐标、物理分辨率、刷新率与 DPI 缩放比，兜底 `CaptureFactory::enumerate_displays()`。
-pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
-    const MAX_GDI_DEVICES: u32 = 64;
-    let mut displays = Vec::new();
-    let mut next_id = 0u16;
+/// 准入约束：必须同时满足 `DISPLAY_DEVICE_ATTACHED_TO_DESKTOP`、非 `DISPLAY_DEVICE_MIRRORING_DRIVER`、
+/// `DeviceName` 非空且 `EnumDisplaySettingsExW(ENUM_CURRENT_SETTINGS)` 宽高均大于 0；
+/// 本函数永不混入 `GetSystemMetrics` 合成兜底记录，确保规范拓扑归并可信。
+pub(crate) fn collect_real_gdi_display_entries() -> Vec<RawGdiDisplayEntry> {
+    const MAX_GDI_DEVICES: u32 = 128;
+    let mut entries = Vec::new();
 
     for dev_idx in 0..MAX_GDI_DEVICES {
         let mut dev = DISPLAY_DEVICEW {
@@ -246,7 +330,15 @@ pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
         if !ok {
             break;
         }
-        if (dev.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP.0) == 0 {
+        let flags = dev.StateFlags.0;
+        if (flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP.0) == 0
+            || (flags & DISPLAY_DEVICE_MIRRORING_DRIVER.0) != 0
+        {
+            continue;
+        }
+        let name = utf16_null_terminated(&dev.DeviceName);
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
             continue;
         }
         let mut mode = DEVMODEW {
@@ -266,12 +358,15 @@ pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
         if !has_mode || mode.dmPelsWidth == 0 || mode.dmPelsHeight == 0 {
             continue;
         }
-        let name = utf16_null_terminated(&dev.DeviceName);
         let device_string = utf16_null_terminated(&dev.DeviceString);
         let device_id = utf16_null_terminated(&dev.DeviceID);
-        let is_virtual =
-            nndesk_domain::classify_virtual_driver(&device_string, &device_id).is_some();
-        let is_primary = (dev.StateFlags.0 & DISPLAY_DEVICE_PRIMARY_DEVICE.0) != 0;
+        let monitors = collect_gdi_monitor_records(&dev.DeviceName);
+        let (is_virtual, model_name) = evaluate_output_virtual_and_fallback_label(
+            &device_string,
+            Some((&device_string, &device_id)),
+            &monitors,
+        );
+        let is_primary = (flags & DISPLAY_DEVICE_PRIMARY_DEVICE.0) != 0;
         let refresh_hz =
             if mode.dmDisplayFrequency > 0 && mode.dmDisplayFrequency <= u32::from(u16::MAX) {
                 mode.dmDisplayFrequency as u16
@@ -286,14 +381,9 @@ pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
             )
         };
         let scale_percent = query_gdi_rect_scale_percent(x, y, mode.dmPelsWidth, mode.dmPelsHeight);
-        displays.push(DisplayInfo {
-            id: next_id,
-            name: if name.is_empty() {
-                format!("显示屏 {}", next_id + 1)
-            } else {
-                name
-            },
-            model_name: None,
+        entries.push(RawGdiDisplayEntry {
+            device_name: trimmed_name.to_owned(),
+            model_name,
             width: mode.dmPelsWidth,
             height: mode.dmPelsHeight,
             refresh_hz,
@@ -302,44 +392,60 @@ pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
             is_primary,
             is_virtual,
             scale_percent,
-            dpi_scale_percent: scale_percent,
         });
-        next_id = next_id.saturating_add(1);
     }
-
-    if displays.is_empty() {
-        // 极端受限会话下用主屏系统度量构造兜底显示器描述符，保证仍可尝试 `BitBlt`。
-        // SAFETY: 只读查询主显示器像素宽高。
-        let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-        if w > 0 && h > 0 {
-            let scale_percent = query_gdi_rect_scale_percent(0, 0, w as u32, h as u32);
-            displays.push(DisplayInfo {
-                id: 0,
-                name: "显示屏 1".to_owned(),
-                model_name: None,
-                width: w as u32,
-                height: h as u32,
-                refresh_hz: 60,
-                x: 0,
-                y: 0,
-                is_primary: true,
-                is_virtual: false,
-                scale_percent,
-                dpi_scale_percent: scale_percent,
-            });
-        }
-    }
-    displays
+    entries
 }
 
-/// 结合 DXGI（优先保留精确 EDID 型号与 DPI 缩放）与纯 GDI 枚举当前可用显示器列表。
-fn resolve_available_displays() -> Vec<DisplayInfo> {
-    if let Ok(dxgi) = enumerate_dxgi_displays()
-        && !dxgi.is_empty()
-    {
-        return dxgi;
+/// 仅当真实 DXGI+GDI 归并拓扑为空时，在极端受限会话下用主屏 `GetSystemMetrics` 构造合成兜底描述符。
+pub(crate) fn synthetic_primary_gdi_fallback() -> Option<DisplayInfo> {
+    // SAFETY: 只读查询主显示器像素宽高。
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    if w <= 0 || h <= 0 {
+        return None;
     }
-    enumerate_gdi_displays()
+    let scale_percent = query_gdi_rect_scale_percent(0, 0, w as u32, h as u32);
+    Some(DisplayInfo {
+        id: 0,
+        name: "显示屏 1".to_owned(),
+        model_name: None,
+        width: w as u32,
+        height: h as u32,
+        refresh_hz: 60,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        is_virtual: false,
+        scale_percent,
+        dpi_scale_percent: scale_percent,
+    })
+}
+
+/// 仅枚举真实附着桌面、非镜像驱动、正像素尺寸的 GDI 显示器（不含 `GetSystemMetrics` 合成兜底项）。
+pub fn enumerate_real_gdi_displays() -> Vec<DisplayInfo> {
+    collect_real_gdi_display_entries()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            u16::try_from(idx)
+                .ok()
+                .map(|id| entry.to_display_info(id, None))
+        })
+        .collect()
+}
+
+/// 通过纯 Win32 GDI 枚举当前所有可用显示器；仅在无任何真实活跃设备时追加 `GetSystemMetrics` 合成主屏兜底。
+pub fn enumerate_gdi_displays() -> Vec<DisplayInfo> {
+    let real = enumerate_real_gdi_displays();
+    if !real.is_empty() {
+        return real;
+    }
+    synthetic_primary_gdi_fallback().into_iter().collect()
+}
+
+/// 通过规范 DXGI+GDI 归并拓扑（仅空拓扑时回退合成主屏）获取当前可用显示器列表。
+fn resolve_available_displays() -> Vec<DisplayInfo> {
+    enumerate_canonical_windows_displays_with_fallback()
 }
 
 /// 单遍将 32bpp BGRA 源缓冲拷贝至目标缓冲并将每像素 Alpha 通道统一置为 `0xFF`，消除二次全帧内存遍历。
@@ -386,6 +492,49 @@ impl WinGdiScreenCapturer {
             width = selected_display.width,
             height = selected_display.height,
             "已初始化 Windows GDI 降级屏幕采集器"
+        );
+        Ok(Self {
+            pool,
+            selected_display,
+            surface: None,
+            last_raw_frame: Vec::new(),
+            last_geometry_check_at: Instant::now(),
+        })
+    }
+
+    /// 按显式 `(display_id, device_name)` 精确构造 GDI 采集器（供 `GdiOnly` 目标与切屏降级使用）。
+    ///
+    /// 约束：仅接受大小写不敏感 `DeviceName` 精确匹配的实时目标（绝不回落主屏或 `None`），
+    /// 防止枚举瞬间重编号导致静默串采其他显示器。
+    pub fn new_for_device(
+        display_id: u16,
+        device_name: &str,
+        pool: FrameBufferPool,
+    ) -> Result<Self, AppError> {
+        let _ = sync_current_thread_to_input_desktop();
+        let trimmed = device_name.trim();
+        if trimmed.is_empty() {
+            return Self::new(Some(display_id), pool);
+        }
+        let displays = resolve_available_displays();
+        let selected_display = displays
+            .iter()
+            .find(|d| d.id == display_id && d.name.eq_ignore_ascii_case(trimmed))
+            .or_else(|| {
+                displays
+                    .iter()
+                    .find(|d| d.name.eq_ignore_ascii_case(trimmed))
+            })
+            .cloned()
+            .ok_or_else(|| {
+                AppError::NotFound(format!("未找到 GDI 显示器 #{display_id} ({trimmed})"))
+            })?;
+        debug!(
+            display_id = selected_display.id,
+            device_name = %selected_display.name,
+            width = selected_display.width,
+            height = selected_display.height,
+            "已按精确设备名初始化 Windows GDI 屏幕采集器"
         );
         Ok(Self {
             pool,

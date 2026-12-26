@@ -19,7 +19,6 @@ mod win_impl {
     };
 
     use nndesk_application::ports::system::DisplayModeDescriptor;
-    use nndesk_domain::classify_virtual_driver;
     use windows::Win32::Graphics::Gdi::DISP_CHANGE_SUCCESSFUL;
 
     use crate::{
@@ -36,7 +35,9 @@ mod win_impl {
                 PhysicalDpiRecoveryStore, PhysicalDpiRestoreReport,
                 resolve_default_physical_dpi_state_path,
             },
-            win_display_dxgi_enum::enumerate_dxgi_active_devices,
+            win_display_dxgi_enum::{
+                collect_valid_gdi_display_candidates, enumerate_dxgi_active_devices,
+            },
             win_display_mode::{
                 DisplayRestoreTracker, PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE,
                 filter_and_sort_display_modes, select_closest_physical_mode,
@@ -88,14 +89,9 @@ mod win_impl {
             ));
         }
 
-        let active: Vec<_> = enumerate_host_display_adapters()?
-            .into_iter()
-            .filter(|item| item.active && !item.mirroring_driver && !item.device_name.is_empty())
-            .collect();
+        let active = collect_valid_gdi_display_candidates();
         if let Some(found) = active.get(usize::from(display_id)) {
-            let is_virtual = found.detected_virtual_driver.is_some()
-                || classify_virtual_driver(&found.device_string, &found.device_id).is_some();
-            return Ok((found.device_name.clone(), is_virtual));
+            return Ok((found.device_name.clone(), found.is_virtual));
         }
         Err(InfraError::invalid_input(
             "display_id",

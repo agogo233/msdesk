@@ -83,7 +83,9 @@ pub use traversal_policy::{
 };
 pub use virtual_display_classify::{
     DISPLAY_MONITOR_ACTIVE_FLAG, DxgiRawOutputMeta, GdiMonitorRecord, MS_BASIC_RENDER_DEVICE_ID,
-    MS_BASIC_RENDER_VENDOR_ID, VirtualDisplayDriverKind, classify_virtual_driver,
-    is_microsoft_basic_render_adapter, select_active_gdi_monitor,
-    select_two_pass_dxgi_device_names, should_include_dxgi_adapter_output,
+    MS_BASIC_RENDER_VENDOR_ID, ResolvedWindowsDisplay, VirtualDisplayDriverKind,
+    WindowsDisplayCaptureSource, WindowsDxgiOutputCandidate, WindowsGdiDisplayCandidate,
+    classify_virtual_driver, is_microsoft_basic_render_adapter, resolve_windows_display_topology,
+    select_active_gdi_monitor, select_two_pass_dxgi_device_names,
+    should_include_dxgi_adapter_output, should_include_dxgi_adapter_output_with_gdi,
 };

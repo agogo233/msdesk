@@ -600,12 +600,18 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                             match action {
                                 DisplaySwitchAction::Confirmed => runner.request_idr(),
                                 DisplaySwitchAction::Exhausted => {
+                                    let actual_display_id = runner.active_display_id();
+                                    drift_sync.orchestrator.reconcile_active_display_if_matches(
+                                        drift_sync.session_id,
+                                        target_display,
+                                        actual_display_id,
+                                    );
                                     tracing::warn!(
                                         session_id = %drift_sync.session_id,
                                         display_id = target_display,
-                                        actual_display_id = runner.active_display_id(),
+                                        actual_display_id,
                                         max_retries = MAX_DISPLAY_SWITCH_RETRIES,
-                                        "无头被控端切屏重试耗尽仍未确认，保留实际主屏并停止重发"
+                                        "无头被控端切屏重试耗尽仍未确认，已回退逻辑目标至实际主屏并停止重发"
                                     );
                                 }
                                 DisplaySwitchAction::Send => {

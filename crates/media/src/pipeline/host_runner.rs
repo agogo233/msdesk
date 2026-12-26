@@ -1148,6 +1148,8 @@ struct HostLoopState {
     missing_display_retry_since: Option<Instant>,
     #[cfg(windows)]
     missing_display_fallback_used: bool,
+    #[cfg(windows)]
+    pending_switch_rollback_capturer: Option<(Box<dyn ScreenCapturer>, Option<&'static str>)>,
     capture_lease_suspended: bool,
 }
 
@@ -1190,14 +1192,121 @@ impl HostLoopState {
         self.arm_idr_reencode();
     }
 
+    /// 仅当当前后端是 DXGI 且错误属于可降级失败（含合法 `GdiOnly` 目标或 `0x887A0004`）时，
+    /// 构造针对**精确 `display_id`** 的 GDI 采集器；严禁传入 `None` 回落主屏。
+    #[cfg(windows)]
+    fn build_exact_target_gdi_for_switch(
+        &self,
+        display_id: u16,
+        dxgi_err: AppError,
+    ) -> Result<Box<dyn ScreenCapturer>, AppError> {
+        if self.capturer.backend_label() != Some("DXGI")
+            || !is_degradable_dxgi_capture_failure(&dxgi_err)
+        {
+            return Err(dxgi_err);
+        }
+        let pool = self.recycle_pool.clone().unwrap_or_else(|| {
+            FrameBufferPool::new(4, crate::frame_pool::DEFAULT_FRAME_POOL_MAX_BYTES)
+        });
+        match crate::capture::win_gdi::WinGdiScreenCapturer::new(Some(display_id), pool) {
+            Ok(gdi) => Ok(Box::new(gdi)),
+            Err(gdi_err) => {
+                warn!(
+                    display_id,
+                    dxgi_error = %dxgi_err,
+                    gdi_error = %gdi_err,
+                    "显式切屏回退精确目标 GDI 采集器失败（严禁回落主屏）"
+                );
+                if matches!(gdi_err, AppError::NotFound(_)) {
+                    Err(gdi_err)
+                } else {
+                    Err(dxgi_err)
+                }
+            }
+        }
+    }
+
     /// 在采集器确认目标拓扑后复位旧显示器状态，并返回此次确认的实际 ID。
     /// 共享 ID 仍仅由真实捕获帧发布，保留旧 `active_display_id` 的强确认语义。
     fn confirm_display_switch(&mut self, display_id: u16) -> Result<u16, AppError> {
-        self.capturer.select_display(display_id)?;
-        if !capturer_display_confirmed(self.capturer.as_ref(), display_id)? {
-            return Err(AppError::InvalidState(format!(
-                "采集器未确认显示器 #{display_id}，保留原实际采集 ID"
-            )));
+        #[cfg(windows)]
+        let previous_display_id = self.active_display_id;
+        #[cfg(windows)]
+        let pending_rollback = self.pending_switch_rollback_capturer.take();
+        if let Err(err) = self.capturer.select_display(display_id) {
+            #[cfg(windows)]
+            {
+                let gdi = match self.build_exact_target_gdi_for_switch(display_id, err) {
+                    Ok(cap) => cap,
+                    Err(switch_err) => {
+                        if let Some((prev_cap, prev_label)) = pending_rollback {
+                            self.capturer = prev_cap;
+                            *self
+                                .capture_backend_label
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner()) = prev_label;
+                        } else {
+                            let _ = self.capturer.select_display(previous_display_id);
+                        }
+                        return Err(switch_err);
+                    }
+                };
+                self.capturer = gdi;
+                *self
+                    .capture_backend_label
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some("GDI");
+                let epoch = self.cursor_mode.commit_forced_transition(
+                    CursorCaptureMode::Excluded,
+                    self.counters.next_frame_seq.load(Ordering::Acquire).max(1),
+                );
+                self.active_display_id = display_id;
+                self.reset_display_switch_state();
+                self.begin_cursor_epoch(epoch);
+                return Ok(self.active_display_id);
+            }
+            #[cfg(not(windows))]
+            return Err(err);
+        }
+        match capturer_display_confirmed(self.capturer.as_ref(), display_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                #[cfg(windows)]
+                if let Some((prev_cap, prev_label)) = pending_rollback {
+                    self.capturer = prev_cap;
+                    *self
+                        .capture_backend_label
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = prev_label;
+                }
+                return Err(AppError::InvalidState(format!(
+                    "采集器未确认显示器 #{display_id}，保留原实际采集 ID"
+                )));
+            }
+            Err(err) => {
+                #[cfg(windows)]
+                if let Some((prev_cap, prev_label)) = pending_rollback {
+                    self.capturer = prev_cap;
+                    *self
+                        .capture_backend_label
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = prev_label;
+                }
+                return Err(err);
+            }
+        }
+        #[cfg(windows)]
+        if pending_rollback.is_some() && self.capturer.backend_label() == Some("GDI") {
+            // 若前一条未确认的 DXGI→GDI 切屏被本条无确认切屏取代，必须同步提交后端标签与光标模式，防止状态撕裂。
+            *self
+                .capture_backend_label
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some("GDI");
+            let epoch = self.cursor_mode.commit_forced_transition(
+                CursorCaptureMode::Excluded,
+                self.counters.next_frame_seq.load(Ordering::Acquire).max(1),
+            );
+            self.begin_cursor_epoch(epoch);
         }
         self.active_display_id = display_id;
         self.reset_display_switch_state();
@@ -1206,8 +1315,36 @@ impl HostLoopState {
 
     /// 受确认切屏只负责选择并复位旧状态；拓扑枚举可能滞后，实际 ID 必须由首个真实帧确认。
     /// 返回的请求 ID 仅表示 `select_display` 已接受，不会更新局部或共享的实际显示器 ID。
+    ///
+    /// Windows 事务约束：若 DXGI 对合法 `GdiOnly` 或不支持的目标失败，则暂存原采集器并切至精确目标 GDI，
+    /// 仅在首个真实帧确认后才提交 GDI 后端标签与光标模式；超时或失败时原样恢复旧采集器。
     fn prepare_confirmed_display_switch(&mut self, display_id: u16) -> Result<u16, AppError> {
-        self.capturer.select_display(display_id)?;
+        #[cfg(windows)]
+        let previous_display_id = self.active_display_id;
+        if let Err(err) = self.capturer.select_display(display_id) {
+            #[cfg(windows)]
+            {
+                let gdi = match self.build_exact_target_gdi_for_switch(display_id, err) {
+                    Ok(cap) => cap,
+                    Err(switch_err) => {
+                        let _ = self.capturer.select_display(previous_display_id);
+                        return Err(switch_err);
+                    }
+                };
+                let prev_label = *self
+                    .capture_backend_label
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let prev_cap = std::mem::replace(&mut self.capturer, gdi);
+                if self.pending_switch_rollback_capturer.is_none() {
+                    self.pending_switch_rollback_capturer = Some((prev_cap, prev_label));
+                }
+                self.reset_display_switch_state();
+                return Ok(display_id);
+            }
+            #[cfg(not(windows))]
+            return Err(err);
+        }
         self.reset_display_switch_state();
         Ok(display_id)
     }
@@ -1215,7 +1352,22 @@ impl HostLoopState {
     /// 放弃未确认切换并恢复上次真实确认的显示器；回复失败本身也会触发同一回滚。
     fn rollback_display_switch(&mut self, pending: PendingDisplaySwitch, notify_caller: bool) {
         let previous_display_id = pending.previous_display_id;
-        if let Err(err) = self.capturer.select_display(previous_display_id) {
+        #[cfg(windows)]
+        let restored_capturer =
+            if let Some((prev_cap, prev_label)) = self.pending_switch_rollback_capturer.take() {
+                self.capturer = prev_cap;
+                *self
+                    .capture_backend_label
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = prev_label;
+                true
+            } else {
+                false
+            };
+        #[cfg(not(windows))]
+        let restored_capturer = false;
+
+        if !restored_capturer && let Err(err) = self.capturer.select_display(previous_display_id) {
             warn!(
                 display_id = previous_display_id,
                 error = %err,
@@ -1269,6 +1421,18 @@ impl HostLoopState {
         {
             self.rollback_display_switch(pending, false);
             return false;
+        }
+        #[cfg(windows)]
+        if self.pending_switch_rollback_capturer.take().is_some() {
+            *self
+                .capture_backend_label
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some("GDI");
+            let epoch = self.cursor_mode.commit_forced_transition(
+                CursorCaptureMode::Excluded,
+                self.counters.next_frame_seq.load(Ordering::Acquire).max(1),
+            );
+            self.cursor_capture_epoch = epoch;
         }
         true
     }
@@ -1812,6 +1976,8 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         missing_display_retry_since: None,
         #[cfg(windows)]
         missing_display_fallback_used: false,
+        #[cfg(windows)]
+        pending_switch_rollback_capturer: None,
         capture_lease_suspended: false,
     };
     // 新会话首帧必须为 IDR，即使外部启动补发请求在调度前丢失或首帧恰逢静止。

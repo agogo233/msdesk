@@ -23,8 +23,9 @@ use windows::{
 };
 
 use crate::{
-    capture::win_dxgi::DxgiScreenCapturer,
+    capture::{win_dxgi::DxgiScreenCapturer, win_gdi::WinGdiScreenCapturer},
     codec::win_mf_enc_vram::VramEncoderBackend,
+    frame_pool::FrameBufferPool,
     input::CursorStateTracker,
     pipeline::{
         PendingDisplaySwitch, cancel_pending_display_switch,
@@ -35,8 +36,9 @@ use crate::{
         host_recovery::{EncoderFailureKind, HostEncoderFailure},
         host_runner::{
             EncoderPipelineShape, HostBudgetGate, HostPipelineCommand,
-            commit_suspend_capture_lease, pin_reconfigure_to_captured_dimensions,
-            target_frame_interval, track_captured_dimensions,
+            commit_suspend_capture_lease, is_degradable_dxgi_capture_failure,
+            pin_reconfigure_to_captured_dimensions, target_frame_interval,
+            track_captured_dimensions,
         },
         is_pending_display_switch_expired, register_pending_display_switch,
         still_keepalive::{
@@ -47,6 +49,22 @@ use crate::{
 };
 
 const VRAM_ENCODE_REBUILD_ERROR_THRESHOLD: u32 = 3;
+
+/// VRAM 显式切屏交接至 CPU GDI 管线的完整载荷（装箱以保持 `VramDrainOutcome` 轻量）。
+pub(crate) struct VramGdiHandoff {
+    pub(crate) gdi: WinGdiScreenCapturer,
+    pub(crate) pool: FrameBufferPool,
+    pub(crate) target_display_id: u16,
+    pub(crate) previous_display_id: u16,
+    pub(crate) pending_display_switch: Option<PendingDisplaySwitch>,
+}
+
+/// VRAM 控制命令排空结果：支持原地继续、终止线程，或将显式切屏精确切换至 CPU GDI 管线交接。
+pub(crate) enum VramDrainOutcome {
+    Continue,
+    Stop,
+    HandoffToCpuGdi(Box<VramGdiHandoff>),
+}
 
 pub(crate) struct StillFrameCache {
     pub(crate) texture: ID3D11Texture2D,
@@ -126,10 +144,36 @@ impl VramLoopState {
     }
 
     /// 受确认切屏只选择并复位，实际 ID 留待首个真实 GPU 帧确认。
+    /// 若目标为合法 `GdiOnly` 或 DXGI 复制不支持，返回 `Err` 交由调用方精确构造 GDI 交接（绝不回落主屏）。
     fn prepare_confirmed_display_switch(&mut self, display_id: u16) -> Result<u16, AppError> {
         self.capturer.select_display(display_id)?;
         self.reset_display_switch_state();
         Ok(display_id)
+    }
+
+    /// 显式切屏遇可降级 DXGI 错误时构造针对**精确 `display_id`** 的 GDI 采集器；
+    /// 严禁回落 `None`/主屏，且 `NotFound` 或访问拒绝原样返回交由上层保留原显示器。
+    fn try_exact_target_gdi_for_switch(
+        &self,
+        display_id: u16,
+        dxgi_err: &AppError,
+    ) -> Option<(WinGdiScreenCapturer, FrameBufferPool)> {
+        if !is_degradable_dxgi_capture_failure(dxgi_err) {
+            return None;
+        }
+        let pool = FrameBufferPool::new(4, crate::frame_pool::DEFAULT_FRAME_POOL_MAX_BYTES);
+        match WinGdiScreenCapturer::new(Some(display_id), pool.clone()) {
+            Ok(gdi) => Some((gdi, pool)),
+            Err(gdi_err) => {
+                warn!(
+                    display_id,
+                    dxgi_error = %dxgi_err,
+                    gdi_error = %gdi_err,
+                    "VRAM 显式切屏回退精确目标 GDI 采集器失败（严禁回落主屏）"
+                );
+                None
+            }
+        }
     }
 
     /// 超时或回复失败时恢复上次真实确认的显示器及共享路由 ID。
@@ -507,7 +551,7 @@ impl VramLoopState {
         &mut self,
         cmd_rx: &Receiver<HostPipelineCommand>,
         fatal_exit: &watch::Sender<Option<String>>,
-    ) -> bool {
+    ) -> VramDrainOutcome {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 HostPipelineCommand::RequestIdr => self.arm_idr_reencode(),
@@ -585,7 +629,25 @@ impl VramLoopState {
                     cancel_pending_display_switch(&mut self.pending_display_switch);
                     self.missing_display_retries = 0;
                     self.missing_display_retry_since = None;
+                    let previous_display_id = self.active_display_id.load(Ordering::Acquire);
                     if let Err(err) = self.confirm_display_switch(display_id) {
+                        if let Some((gdi, pool)) =
+                            self.try_exact_target_gdi_for_switch(display_id, &err)
+                        {
+                            warn!(
+                                display_id,
+                                error = %err,
+                                "VRAM 切屏遇 DXGI 不支持或 GdiOnly 目标，事务切换至精确目标 GDI 管线"
+                            );
+                            return VramDrainOutcome::HandoffToCpuGdi(Box::new(VramGdiHandoff {
+                                gdi,
+                                pool,
+                                target_display_id: display_id,
+                                previous_display_id,
+                                pending_display_switch: None,
+                            }));
+                        }
+                        let _ = self.capturer.select_display(previous_display_id);
                         warn!("VRAM 采集切换显示器 #{display_id} 失败：{err}");
                     }
                 }
@@ -600,6 +662,34 @@ impl VramLoopState {
                     self.missing_display_retry_since = None;
                     let previous_display_id = self.active_display_id.load(Ordering::Acquire);
                     let result = self.prepare_confirmed_display_switch(display_id);
+                    if let Err(ref err) = result
+                        && let Some((gdi, pool)) =
+                            self.try_exact_target_gdi_for_switch(display_id, err)
+                    {
+                        cancel_pending_display_switch(&mut self.pending_display_switch);
+                        warn!(
+                            display_id,
+                            error = %err,
+                            "VRAM 确认切屏遇 DXGI 不支持或 GdiOnly 目标，事务交接至精确目标 GDI 管线等待首帧确认"
+                        );
+                        let pending = PendingDisplaySwitch {
+                            command_id,
+                            reply,
+                            previous_display_id,
+                            deadline,
+                            cancelled,
+                        };
+                        return VramDrainOutcome::HandoffToCpuGdi(Box::new(VramGdiHandoff {
+                            gdi,
+                            pool,
+                            target_display_id: display_id,
+                            previous_display_id,
+                            pending_display_switch: Some(pending),
+                        }));
+                    }
+                    if result.is_err() {
+                        let _ = self.capturer.select_display(previous_display_id);
+                    }
                     let pending = PendingDisplaySwitch {
                         command_id,
                         reply,
@@ -639,11 +729,11 @@ impl VramLoopState {
                                     },
                                 );
                                 if should_stop {
-                                    return true;
+                                    return VramDrainOutcome::Stop;
                                 }
                                 if self.capture_lease_suspended {
                                     // 立即交还主循环进入暂停等待，防止同轮继续抓取或误触发编码恢复。
-                                    return false;
+                                    return VramDrainOutcome::Continue;
                                 }
                             }
                             Err(err) => {
@@ -669,15 +759,15 @@ impl VramLoopState {
                                     "被控端恢复屏幕采集失败，无法继续共享画面，请重新连接；若问题持续，请检查显卡驱动或系统显示状态"
                                         .to_owned(),
                                 ));
-                                return true;
+                                return VramDrainOutcome::Stop;
                             }
                         }
                     }
                 }
-                HostPipelineCommand::Stop => return true,
+                HostPipelineCommand::Stop => return VramDrainOutcome::Stop,
             }
         }
-        false
+        VramDrainOutcome::Continue
     }
 }
 

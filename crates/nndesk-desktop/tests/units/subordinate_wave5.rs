@@ -3772,3 +3772,91 @@ async fn subordinate_display_rebuild_uses_exclusive_lease_handoff() {
 
 #[path = "../../../nndesk-host/tests/shared/cursor_wave13_unit_shared.rs"]
 mod wave13_contract;
+
+/// Issue #65 Phase D 回归：验证桌面内嵌被控端在启动期已有 1 块显示器非空的情况下，
+/// 第二块扩展屏于应用启动后激活时，会话接纳/唤醒后刷新必须更新编排器拓扑并推进代际；
+/// 当 `allow_live_enumerate == false` 时跳过枚举保护测试隔离。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_admission_refresh_discovers_secondary_display_activated_after_startup() {
+    let orchestrator = test_orchestrator();
+    let (gen_before, displays_before) = orchestrator.displays_with_generation();
+    assert_eq!(displays_before.len(), 1);
+    let peers = loopback_peers().await;
+    let peer_transport = crate::shared_peer::SharedPeerTransport::new(Arc::clone(&peers.host));
+
+    // 关闭实时枚举时不得触碰或修改既有拓扑
+    let skipped = crate::host_service::headless_display::refresh_live_displays_after_auth(
+        &orchestrator,
+        &peer_transport,
+        false,
+        || panic!("关闭实时枚举时严禁调用枚举回调"),
+    )
+    .await;
+    assert!(skipped.is_none());
+    assert_eq!(orchestrator.displays_with_generation().0, gen_before);
+
+    // 模拟应用启动后新增第二块扩展屏（含负坐标 GDI-only 屏）
+    let refreshed = crate::host_service::headless_display::refresh_live_displays_after_auth(
+        &orchestrator,
+        &peer_transport,
+        true,
+        || {
+            vec![
+                DisplayInfo {
+                    id: 0,
+                    name: r"\\.\DISPLAY2".to_owned(),
+                    model_name: Some("Hardware Primary".to_owned()),
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    x: 0,
+                    y: 0,
+                    is_primary: true,
+                    is_virtual: false,
+                    scale_percent: 100,
+                    dpi_scale_percent: 100,
+                },
+                DisplayInfo {
+                    id: 1,
+                    name: r"\\.\DISPLAY1".to_owned(),
+                    model_name: None,
+                    width: 1280,
+                    height: 1024,
+                    refresh_hz: 60,
+                    x: -1280,
+                    y: 0,
+                    is_primary: false,
+                    is_virtual: false,
+                    scale_percent: 100,
+                    dpi_scale_percent: 100,
+                },
+            ]
+        },
+    )
+    .await
+    .expect("应返回刷新后的实时拓扑");
+    assert_eq!(refreshed.len(), 2);
+
+    let (gen_after, displays_after) = orchestrator.displays_with_generation();
+    assert!(
+        gen_after > gen_before,
+        "拓扑变更必须推进 topology_generation"
+    );
+    assert_eq!(displays_after.len(), 2);
+    assert_eq!(displays_after[0].id, 0);
+    assert_eq!(displays_after[0].name, r"\\.\DISPLAY2");
+    assert_eq!(displays_after[1].id, 1);
+    assert_eq!(displays_after[1].name, r"\\.\DISPLAY1");
+
+    // 再次刷新相同拓扑时幂等，不重复推进代际
+    let _ = crate::host_service::headless_display::refresh_live_displays_after_auth(
+        &orchestrator,
+        &peer_transport,
+        true,
+        move || refreshed,
+    )
+    .await;
+    assert_eq!(orchestrator.displays_with_generation().0, gen_after);
+
+    peers.close().await;
+}

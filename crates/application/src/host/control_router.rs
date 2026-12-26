@@ -145,6 +145,33 @@ fn rollback_media_profile_transaction_entry(
 }
 
 impl HostSessionOrchestrator {
+    /// 仅当编排器逻辑 `active_display_id` 仍停留在失败目标上时，将其回退至采集线程实际仍在抓取的
+    /// `actual_display_id` 并重算会话协商参数。
+    ///
+    /// 并发约束：通过比较 `expected_failed_target` 避免晚到的旧切屏失败覆写用户随后发起的新切屏目标。
+    pub fn reconcile_active_display_if_matches(
+        &self,
+        session_id: SessionId,
+        expected_failed_target: u16,
+        actual_display_id: u16,
+    ) -> bool {
+        if expected_failed_target == actual_display_id {
+            return false;
+        }
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let host_caps = guard.config.capabilities.clone();
+        let displays_snapshot = guard.config.displays.clone();
+        let Some(entry) = guard.sessions.get_mut(&session_id) else {
+            return false;
+        };
+        if entry.record.active_display_id != expected_failed_target {
+            return false;
+        }
+        entry.record.active_display_id = actual_display_id;
+        recompute_session_negotiation(entry, None, &host_caps, &displays_snapshot, None);
+        true
+    }
+
     /// 返回最后成功提交的媒体配置及当前候选 revision fence，不会把未提交候选当成已提交配置。
     pub fn committed_host_media_profile(
         &self,

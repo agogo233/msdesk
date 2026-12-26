@@ -48,7 +48,7 @@ use crate::{
         still_keepalive::{SharedHostCounters, StillPacingTracker},
     },
 };
-use state::{StillFrameCache, VramLoopState};
+use state::{StillFrameCache, VramDrainOutcome, VramLoopState};
 
 impl HostMediaRunner {
     /// 启动基于 Media Foundation 硬件 MFT 的 Windows 纯显存（VRAM）零拷贝采集 + 硬编管线运行器。
@@ -261,6 +261,89 @@ fn try_degrade_vram_capture_failure<T>(
     }
 }
 
+/// 为 VRAM 采集或切屏失败构造 GDI 降级采集器：
+/// - 处于显式切屏（`has_pending_switch`）或目标为合法 `GdiOnly` 时，**严禁**回落 `None`/主屏，
+///   仅允许构造精确 `display_id`；
+/// - 其余非切屏运行期故障仍保留精确目标优先、不可用时回退主屏的兼容恢复。
+pub(crate) fn build_gdi_fallback_for_vram_error<T>(
+    display_id: u16,
+    has_pending_switch: bool,
+    is_gdi_only_target: bool,
+    build_exact: impl FnOnce(u16) -> Result<T, AppError>,
+    build_primary: impl FnOnce() -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    let exact = build_exact(display_id);
+    if has_pending_switch || is_gdi_only_target {
+        return exact;
+    }
+    exact.or_else(|_| build_primary())
+}
+
+/// 将 VRAM 零拷贝状态无损交接至 CPU `run_host_loop`（延续编码器、帧序号、预算门控与待确认切屏）。
+fn handoff_vram_to_cpu_gdi(
+    ctx: VramHandoffCtx,
+    state: VramLoopState,
+    gdi: crate::capture::win_gdi::WinGdiScreenCapturer,
+    pool: FrameBufferPool,
+    initial_display_id: u16,
+    pending_display_switch: Option<crate::pipeline::PendingDisplaySwitch>,
+) {
+    *ctx.capture_backend_label
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some("GDI");
+    ctx.cursor_mailbox.reset();
+    ctx.cursor_mode
+        .commit_forced_transition(CursorCaptureMode::Excluded, state.frame_seq.max(1));
+    let mut fallback_config = ctx.config;
+    fallback_config.initial_display_id = initial_display_id;
+    fallback_config.initial_frame_seq = state.frame_seq.max(1);
+    fallback_config.cursor_capture_mode = CursorCaptureMode::Excluded;
+    let fallback_ctx = HostLoopContext {
+        capturer: Box::new(gdi),
+        encoder: Box::new(state.encoder),
+        config: fallback_config,
+        recycle_pool: Some(pool),
+        cmd_rx: ctx.cmd_rx,
+        encoded_tx: state.encoded_tx,
+        cursor_tx: ctx.cursor_tx,
+        cursor_mailbox: ctx.cursor_mailbox,
+        cursor_mode: ctx.cursor_mode,
+        stop_flag: ctx.stop_flag,
+        pending_idr: ctx.pending_idr,
+        budget_paused: ctx.budget_paused,
+        budget_generation: ctx.budget_generation,
+        min_active_seq: ctx.min_active_seq,
+        active_display_id: ctx.active_display_id,
+        counters: state.counters,
+        capture_backend_label: ctx.capture_backend_label,
+        fatal_exit: ctx.fatal_exit,
+        encoder_recovery: ctx.encoder_recovery,
+        startup_gate: None,
+        require_fresh_cursor_frame: true,
+        pending_display_switch,
+    };
+    run_host_loop(fallback_ctx);
+}
+
+/// 剥离已移入 `VramLoopState` 的 `capturer`/`encoder`/`encoded_tx`/`counters` 后保留的交接上下文，
+/// 避免部分移动 `VramHostLoopContext` 时重复克隆原子句柄。
+struct VramHandoffCtx {
+    config: HostMediaConfig,
+    cmd_rx: Receiver<HostPipelineCommand>,
+    cursor_tx: Sender<CursorInfo>,
+    cursor_mailbox: Arc<CursorMailbox>,
+    cursor_mode: Arc<CursorModeControl>,
+    stop_flag: Arc<AtomicBool>,
+    pending_idr: Arc<AtomicBool>,
+    budget_paused: Arc<AtomicBool>,
+    budget_generation: Arc<AtomicU64>,
+    min_active_seq: Arc<AtomicU64>,
+    active_display_id: Arc<AtomicU16>,
+    capture_backend_label: Arc<Mutex<Option<&'static str>>>,
+    fatal_exit: watch::Sender<Option<String>>,
+    encoder_recovery: watch::Sender<Option<HostEncoderFailure>>,
+}
+
 /// 将真实 GPU 采集帧的显示器 ID 发布给 runner；切屏候选和 capturer 查询都不具备确认语义。
 fn publish_captured_display_id(display_id: u16, active: &AtomicU16) {
     active.store(display_id, Ordering::Release);
@@ -305,6 +388,22 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
         missing_display_fallback_used: false,
         capture_lease_suspended: false,
     };
+    let ctx = VramHandoffCtx {
+        config: ctx.config,
+        cmd_rx: ctx.cmd_rx,
+        cursor_tx: ctx.cursor_tx,
+        cursor_mailbox: ctx.cursor_mailbox,
+        cursor_mode: ctx.cursor_mode,
+        stop_flag: ctx.stop_flag,
+        pending_idr: ctx.pending_idr,
+        budget_paused: ctx.budget_paused,
+        budget_generation: ctx.budget_generation,
+        min_active_seq: ctx.min_active_seq,
+        active_display_id: ctx.active_display_id,
+        capture_backend_label: ctx.capture_backend_label,
+        fatal_exit: ctx.fatal_exit,
+        encoder_recovery: ctx.encoder_recovery,
+    };
     // 新会话首帧必须为 IDR，确保即使首个外部 RequestIdr 丢失或首帧静止也立即出画。
     state.arm_idr_reencode();
     let mut was_budget_paused = false;
@@ -313,9 +412,25 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
         if state.rollback_expired_display_switch() {
             continue;
         }
-        let should_stop = state.drain_commands(&ctx.cmd_rx, &ctx.fatal_exit);
-        if should_stop {
-            break;
+        match state.drain_commands(&ctx.cmd_rx, &ctx.fatal_exit) {
+            VramDrainOutcome::Continue => {}
+            VramDrainOutcome::Stop => break,
+            VramDrainOutcome::HandoffToCpuGdi(handoff) => {
+                let initial_display_id = if handoff.pending_display_switch.is_some() {
+                    handoff.previous_display_id
+                } else {
+                    handoff.target_display_id
+                };
+                handoff_vram_to_cpu_gdi(
+                    ctx,
+                    state,
+                    handoff.gdi,
+                    handoff.pool,
+                    initial_display_id,
+                    handoff.pending_display_switch,
+                );
+                return;
+            }
         }
         if state.capture_lease_suspended {
             let outcome = {
@@ -485,8 +600,25 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                     &mut state.missing_display_retry_since,
                     Instant::now(),
                 ) {
-                    if state.drain_commands(&ctx.cmd_rx, &ctx.fatal_exit) {
-                        break;
+                    match state.drain_commands(&ctx.cmd_rx, &ctx.fatal_exit) {
+                        VramDrainOutcome::Continue => {}
+                        VramDrainOutcome::Stop => break,
+                        VramDrainOutcome::HandoffToCpuGdi(handoff) => {
+                            let initial_display_id = if handoff.pending_display_switch.is_some() {
+                                handoff.previous_display_id
+                            } else {
+                                handoff.target_display_id
+                            };
+                            handoff_vram_to_cpu_gdi(
+                                ctx,
+                                state,
+                                handoff.gdi,
+                                handoff.pool,
+                                initial_display_id,
+                                handoff.pending_display_switch,
+                            );
+                            return;
+                        }
                     }
                     if state.capture_lease_suspended {
                         continue;
@@ -517,6 +649,8 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                     state.reset_display_switch_state();
                     continue;
                 }
+                let has_pending_switch = state.pending_display_switch.is_some();
+                let is_gdi_only_target = crate::capture::is_dxgi_gdi_only_target_error(&err);
                 let pool = FrameBufferPool::new(4, crate::frame_pool::DEFAULT_FRAME_POOL_MAX_BYTES);
                 let gdi = try_degrade_vram_capture_failure(
                     &err,
@@ -524,51 +658,37 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                     &ctx.capture_backend_label,
                     &ctx.fatal_exit,
                     |id| {
-                        crate::capture::win_gdi::WinGdiScreenCapturer::new(Some(id), pool.clone())
-                            .or_else(|_| {
+                        build_gdi_fallback_for_vram_error(
+                            id,
+                            has_pending_switch,
+                            is_gdi_only_target,
+                            |exact_id| {
+                                crate::capture::win_gdi::WinGdiScreenCapturer::new(
+                                    Some(exact_id),
+                                    pool.clone(),
+                                )
+                            },
+                            || {
                                 crate::capture::win_gdi::WinGdiScreenCapturer::new(
                                     None,
                                     pool.clone(),
                                 )
-                            })
+                            },
+                        )
                     },
                 );
                 let Some(gdi) = gdi else {
+                    if let Some(pending) = state.pending_display_switch.take() {
+                        let _ = pending.reply.try_send((pending.command_id, Err(err)));
+                    }
                     break;
                 };
                 let gdi_display_id = gdi.selected_display_id();
-                ctx.cursor_mailbox.reset();
-                ctx.cursor_mode
-                    .commit_forced_transition(CursorCaptureMode::Excluded, state.frame_seq.max(1));
-                let mut fallback_config = ctx.config;
-                fallback_config.initial_display_id = gdi_display_id;
-                fallback_config.initial_frame_seq = state.frame_seq.max(1);
-                fallback_config.cursor_capture_mode = CursorCaptureMode::Excluded;
-                let fallback_ctx = HostLoopContext {
-                    capturer: Box::new(gdi),
-                    encoder: Box::new(state.encoder),
-                    config: fallback_config,
-                    recycle_pool: Some(pool),
-                    cmd_rx: ctx.cmd_rx,
-                    encoded_tx: state.encoded_tx,
-                    cursor_tx: ctx.cursor_tx,
-                    cursor_mailbox: ctx.cursor_mailbox,
-                    cursor_mode: ctx.cursor_mode,
-                    stop_flag: ctx.stop_flag,
-                    pending_idr: ctx.pending_idr,
-                    budget_paused: ctx.budget_paused,
-                    budget_generation: ctx.budget_generation,
-                    min_active_seq: ctx.min_active_seq,
-                    active_display_id: ctx.active_display_id,
-                    counters: state.counters,
-                    capture_backend_label: ctx.capture_backend_label,
-                    fatal_exit: ctx.fatal_exit,
-                    encoder_recovery: ctx.encoder_recovery,
-                    startup_gate: None,
-                    require_fresh_cursor_frame: true,
-                    pending_display_switch: state.pending_display_switch.take(),
-                };
-                run_host_loop(fallback_ctx);
+                let pending = state.pending_display_switch.take();
+                let initial_display_id = pending
+                    .as_ref()
+                    .map_or(gdi_display_id, |p| p.previous_display_id);
+                handoff_vram_to_cpu_gdi(ctx, state, gdi, pool, initial_display_id, pending);
                 return;
             }
         }

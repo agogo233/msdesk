@@ -10,7 +10,7 @@
 //!
 //! @author kongweiguang
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -187,14 +187,42 @@ pub fn is_microsoft_basic_render_adapter(
         && classify_virtual_driver(adapter_desc, "").is_none()
 }
 
-/// 判定单个附着桌面的 DXGI 输出是否应纳入活跃显示器拓扑序列。
+/// 判定单个附着桌面的 DXGI 输出是否应纳入活跃显示器拓扑序列（无 GDI 交叉核验版本）。
 ///
-/// 设计取舍：
+/// 设计取舍：保留原有 7 参数签名供未提供 GDI 快照的调用方复用；
+/// 无 GDI 活跃佐证时，仍严格拒绝非虚拟纯 `Microsoft Basic Render Driver` 与其他活跃输出并存。
+pub fn should_include_dxgi_adapter_output(
+    vendor_id: u32,
+    device_id: u32,
+    adapter_flags: u32,
+    adapter_desc: &str,
+    is_virtual_output: bool,
+    already_claimed_device_name: bool,
+    has_other_active_outputs: bool,
+) -> bool {
+    should_include_dxgi_adapter_output_with_gdi(
+        vendor_id,
+        device_id,
+        adapter_flags,
+        adapter_desc,
+        is_virtual_output,
+        already_claimed_device_name,
+        has_other_active_outputs,
+        false,
+    )
+}
+
+/// 判定单个附着桌面的 DXGI 输出是否应纳入活跃显示器拓扑序列（支持 GDI 活跃佐证）。
+///
+/// 设计原因与约束：
 /// 1. 允许携带 `DXGI_ADAPTER_FLAG_SOFTWARE` 的 IddCx 虚拟屏适配器进入候选（于 Pass 1 扫描）；
 /// 2. 严格按小写 GDI `DeviceName`（如 `\\.\display1`）去重，防止同一桌面输出被硬件与软件适配器重复认领；
-/// 3. 仅当已存在其他活跃输出且当前适配器为非虚拟屏纯 `Microsoft Basic Render Driver` 时跳过冗余项，
-///    同时保留无 GPU 虚拟机中 Basic Display 作为唯一主屏的兜底能力。
-pub fn should_include_dxgi_adapter_output(
+/// 3. 对非虚拟屏纯 `Microsoft Basic Render Driver (0x1414:0x008C)`：
+///    - 若不存在其他活跃输出（如无 GPU 虚拟机唯一主屏），直接保留兜底；
+///    - 若已存在其他活跃输出，仅当其 `DeviceName` 未被认领 **且** 受到有效附着、非镜像、正尺寸的 GDI 设备佐证时才保留，
+///      既修复混合环境扩展屏（如 Issue #65）被静默吞掉的缺陷，又继续拦截无佐证的幽灵 Basic Render 输出。
+#[allow(clippy::too_many_arguments)]
+pub fn should_include_dxgi_adapter_output_with_gdi(
     vendor_id: u32,
     device_id: u32,
     _adapter_flags: u32,
@@ -202,6 +230,7 @@ pub fn should_include_dxgi_adapter_output(
     is_virtual_output: bool,
     already_claimed_device_name: bool,
     has_other_active_outputs: bool,
+    corroborated_by_valid_gdi: bool,
 ) -> bool {
     if already_claimed_device_name {
         return false;
@@ -209,6 +238,7 @@ pub fn should_include_dxgi_adapter_output(
     if is_microsoft_basic_render_adapter(vendor_id, device_id, adapter_desc)
         && !is_virtual_output
         && has_other_active_outputs
+        && !corroborated_by_valid_gdi
     {
         return false;
     }
@@ -240,6 +270,154 @@ pub fn select_active_gdi_monitor(monitors: &[GdiMonitorRecord]) -> Option<&GdiMo
     monitors.iter().take(16).find(|record| record.is_active())
 }
 
+/// 规范化 Windows 显示拓扑中每块显示器的底层采集源分类。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum WindowsDisplayCaptureSource {
+    /// 存在可用 DXGI 输出绑定（硬件或软件/IddCx/GDI 佐证 Basic Render）。
+    Dxgi,
+    /// 仅在 GDI 活跃桌面枚举中可见、无对应 DXGI 输出绑定，采集时须直连 GDI。
+    GdiOnly,
+}
+
+/// 供规范拓扑归并算法消费的单条已附着桌面 DXGI 输出候选记录（不含任何 Win32 句柄）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WindowsDxgiOutputCandidate {
+    pub device_name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub adapter_flags: u32,
+    pub adapter_desc: String,
+    pub is_software_adapter: bool,
+    pub is_virtual_output: bool,
+}
+
+/// 供规范拓扑归并算法消费的单条真实 GDI 显示器候选记录（严禁混入 `GetSystemMetrics` 合成兜底项）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WindowsGdiDisplayCandidate {
+    pub device_name: String,
+    pub attached_to_desktop: bool,
+    pub mirroring_driver: bool,
+    pub has_positive_mode: bool,
+    pub is_virtual: bool,
+}
+
+impl WindowsGdiDisplayCandidate {
+    /// 判断该 GDI 条目是否为可采信的真实活跃桌面显示器（附着桌面、非镜像驱动、正像素尺寸且设备名非空）。
+    pub fn is_valid_desktop_display(&self) -> bool {
+        self.attached_to_desktop
+            && !self.mirroring_driver
+            && self.has_positive_mode
+            && !self.device_name.trim().is_empty()
+    }
+}
+
+/// 经 `resolve_windows_display_topology` 归并去重并统一编号后的规范 Windows 显示器条目。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedWindowsDisplay {
+    pub display_id: u16,
+    pub device_name: String,
+    pub is_virtual: bool,
+    pub capture_source: WindowsDisplayCaptureSource,
+    /// 若来源为 `Dxgi`，记录在输入 `dxgi_candidates` 中的原始索引。
+    pub dxgi_candidate_index: Option<usize>,
+    /// 若在输入 `gdi_candidates` 中存在有效同设备名佐证或来源为 `GdiOnly`，记录首个有效索引。
+    pub gdi_candidate_index: Option<usize>,
+}
+
+/// 将真实 DXGI 输出候选与真实 GDI 显示器候选归并为全局唯一的规范 Windows 显示拓扑。
+///
+/// 排序、准入与编号单一真值契约（供 `nndesk-media` 采集/输入与 `nndesk-infrastructure` 分辨率/DPI 共享）：
+/// 1. Pass 0 保留硬件 DXGI 适配器输出顺序；
+/// 2. Pass 1 保留软件/IddCx DXGI 适配器输出顺序；
+/// 3. 按去首尾空白后的小写 Windows `DeviceName` 全局去重；
+/// 4. 当已存在其他活跃输出时，非虚拟纯 `Microsoft Basic Render Driver (0x1414:0x008C)` 仅在设备名未认领
+///    且受到有效 GDI 活跃非镜像正尺寸设备佐证时才保留，杜绝幽灵项与重复项；
+/// 5. 末尾按 GDI 枚举顺序追加剩余未被认领的有效 GDI-only 设备（标记为 `GdiOnly`）；
+/// 6. 全部归并完成后统一分配 `0, 1, 2, ...` 内部 `display_id`，严禁混入合成 `GetSystemMetrics` 记录。
+pub fn resolve_windows_display_topology(
+    dxgi_candidates: &[WindowsDxgiOutputCandidate],
+    gdi_candidates: &[WindowsGdiDisplayCandidate],
+) -> Vec<ResolvedWindowsDisplay> {
+    let mut valid_gdi_by_key: HashMap<String, (usize, bool)> = HashMap::new();
+    for (gdi_idx, gdi) in gdi_candidates.iter().enumerate() {
+        if !gdi.is_valid_desktop_display() {
+            continue;
+        }
+        let key = gdi.device_name.trim().to_ascii_lowercase();
+        valid_gdi_by_key
+            .entry(key)
+            .or_insert((gdi_idx, gdi.is_virtual));
+    }
+
+    let mut resolved = Vec::new();
+    let mut claimed = HashSet::<String>::new();
+
+    for software_pass in [false, true] {
+        for (dxgi_idx, item) in dxgi_candidates.iter().enumerate() {
+            if item.is_software_adapter != software_pass {
+                continue;
+            }
+            let trimmed_name = item.device_name.trim();
+            if trimmed_name.is_empty() {
+                continue;
+            }
+            let key = trimmed_name.to_ascii_lowercase();
+            let gdi_match = valid_gdi_by_key.get(&key).copied();
+            if should_include_dxgi_adapter_output_with_gdi(
+                item.vendor_id,
+                item.device_id,
+                item.adapter_flags,
+                &item.adapter_desc,
+                item.is_virtual_output,
+                claimed.contains(&key),
+                !resolved.is_empty(),
+                gdi_match.is_some(),
+            ) {
+                claimed.insert(key);
+                let Ok(display_id) = u16::try_from(resolved.len()) else {
+                    break;
+                };
+                let (gdi_candidate_index, gdi_is_virtual) = match gdi_match {
+                    Some((idx, is_virt)) => (Some(idx), is_virt),
+                    None => (None, false),
+                };
+                resolved.push(ResolvedWindowsDisplay {
+                    display_id,
+                    device_name: trimmed_name.to_owned(),
+                    is_virtual: item.is_virtual_output || gdi_is_virtual,
+                    capture_source: WindowsDisplayCaptureSource::Dxgi,
+                    dxgi_candidate_index: Some(dxgi_idx),
+                    gdi_candidate_index,
+                });
+            }
+        }
+    }
+
+    for (gdi_idx, gdi) in gdi_candidates.iter().enumerate() {
+        if !gdi.is_valid_desktop_display() {
+            continue;
+        }
+        let trimmed_name = gdi.device_name.trim();
+        let key = trimmed_name.to_ascii_lowercase();
+        if !claimed.insert(key) {
+            continue;
+        }
+        let Ok(display_id) = u16::try_from(resolved.len()) else {
+            break;
+        };
+        resolved.push(ResolvedWindowsDisplay {
+            display_id,
+            device_name: trimmed_name.to_owned(),
+            is_virtual: gdi.is_virtual,
+            capture_source: WindowsDisplayCaptureSource::GdiOnly,
+            dxgi_candidate_index: None,
+            gdi_candidate_index: Some(gdi_idx),
+        });
+    }
+
+    resolved
+}
+
 /// 供 DXGI 双遍枚举排序去重算法消费的单条已附着桌面输出原始元数据。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DxgiRawOutputMeta {
@@ -252,37 +430,32 @@ pub struct DxgiRawOutputMeta {
     pub is_virtual_output: bool,
 }
 
-/// 按与 `win_dxgi_enum` 完全一致的双遍规则生成活跃 DXGI 显示输出 `DeviceName` 序列。
-///
-/// 排序与去重契约：
-/// - Pass 0（`is_software_adapter == false`）：按硬件适配器与输出枚举顺序纳入所有物理/硬件渲染活跃输出，保持 `0..k` 稳定编号；
-/// - Pass 1（`is_software_adapter == true`）：纳入携带软件标志的 IddCx 虚拟屏输出，排除已有其他输出时的纯
-///   `Microsoft Basic Render Driver (0x1414:0x008C)`，并按小写 `DeviceName` 全局去重，保证抓屏与切分辨率 1:1 对齐。
-pub fn select_two_pass_dxgi_device_names(raw_outputs: &[DxgiRawOutputMeta]) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut claimed = HashSet::<String>::new();
-    for software_pass in [false, true] {
-        for item in raw_outputs {
-            if item.is_software_adapter != software_pass {
-                continue;
-            }
-            let key = item.device_name.trim().to_ascii_lowercase();
-            if key.is_empty() {
-                continue;
-            }
-            if should_include_dxgi_adapter_output(
-                item.vendor_id,
-                item.device_id,
-                item.adapter_flags,
-                &item.adapter_desc,
-                item.is_virtual_output,
-                claimed.contains(&key),
-                !names.is_empty(),
-            ) {
-                claimed.insert(key);
-                names.push(item.device_name.clone());
-            }
+impl From<&DxgiRawOutputMeta> for WindowsDxgiOutputCandidate {
+    /// 将既有 `DxgiRawOutputMeta` 无损转换为规范拓扑候选记录，确保两条入口共享单一实现。
+    fn from(meta: &DxgiRawOutputMeta) -> Self {
+        Self {
+            device_name: meta.device_name.clone(),
+            vendor_id: meta.vendor_id,
+            device_id: meta.device_id,
+            adapter_flags: meta.adapter_flags,
+            adapter_desc: meta.adapter_desc.clone(),
+            is_software_adapter: meta.is_software_adapter,
+            is_virtual_output: meta.is_virtual_output,
         }
     }
-    names
+}
+
+/// 按与 `resolve_windows_display_topology` 完全一致的双遍规则生成活跃 DXGI 显示输出 `DeviceName` 序列。
+///
+/// 设计约束：直接委托 `resolve_windows_display_topology(candidates, &[])`，消除重复排序/去重/过滤逻辑；
+/// 由于未传入 GDI 佐证，存在其他活跃输出时非虚拟纯 `Microsoft Basic Render Driver` 仍被排除。
+pub fn select_two_pass_dxgi_device_names(raw_outputs: &[DxgiRawOutputMeta]) -> Vec<String> {
+    let candidates: Vec<WindowsDxgiOutputCandidate> = raw_outputs
+        .iter()
+        .map(WindowsDxgiOutputCandidate::from)
+        .collect();
+    resolve_windows_display_topology(&candidates, &[])
+        .into_iter()
+        .map(|item| item.device_name)
+        .collect()
 }

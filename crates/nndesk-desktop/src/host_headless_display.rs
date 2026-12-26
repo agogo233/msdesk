@@ -348,7 +348,46 @@ pub(crate) async fn wait_and_publish_headless_displays(
     Ok(latest)
 }
 
-/// 仅在入站视频会话鉴权通过后核验是否存在活跃显示器；若为无头主机则自动挂载虚拟主屏并同步拓扑。
+/// 在会话接纳与唤醒后刷新真实显示器拓扑并同步至编排器及对端（供测试注入自定义枚举闭包）。
+///
+/// 设计原因：与 `nndesk-host/src/headless_host_sessions.rs` 对齐，确保应用启动后新点亮的扩展屏
+/// 在下一次会话接纳时无需重启桌面端即可出现在选择器与输入映射中；
+/// 当 `allow_live_enumerate == false`（测试显式注入假拓扑）时跳过实时枚举，保护测试隔离性。
+pub async fn refresh_live_displays_after_auth<F>(
+    orchestrator: &HostSessionOrchestrator,
+    peer: &dyn PeerTransport,
+    allow_live_enumerate: bool,
+    enumerate: F,
+) -> Option<Vec<DisplayInfo>>
+where
+    F: FnOnce() -> Vec<DisplayInfo> + Send + 'static,
+{
+    if !allow_live_enumerate {
+        return None;
+    }
+    let live_displays = tokio::task::spawn_blocking(enumerate).await.ok()?;
+    if live_displays.is_empty() {
+        return Some(live_displays);
+    }
+    let descriptors = display_infos_to_descriptors(&live_displays);
+    let (_, previous) = orchestrator.displays_with_generation();
+    let changed = previous != descriptors;
+    if changed {
+        orchestrator.update_displays(descriptors.clone());
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            peer.send_control(&ControlMessage::DisplayTopology(descriptors)),
+        )
+        .await;
+    }
+    Some(live_displays)
+}
+
+/// 仅在入站视频会话鉴权通过后刷新实时显示器拓扑；若为无头主机则自动挂载虚拟主屏并同步拓扑。
+///
+/// 根因修复（Issue #65）：不再在启动期 `effective_deps.displays` 非空时直接早退，
+/// 仅在生产实时枚举模式（`effective_deps.use_paired_capture_and_input == true`）下执行唤醒后刷新，
+/// 兼顾后激活扩展屏热发现与测试显式拓扑覆盖。
 pub(super) async fn prepare_headless_display_after_auth(
     coordinator: &HeadlessDisplayCoordinator,
     orchestrator: &HostSessionOrchestrator,
@@ -356,17 +395,40 @@ pub(super) async fn prepare_headless_display_after_auth(
     effective_deps: &mut super::HostRuntimeDeps,
     peer: &dyn PeerTransport,
 ) -> Result<(), AppError> {
+    let already_probed_live = if effective_deps.use_paired_capture_and_input {
+        if let Some(live) = refresh_live_displays_after_auth(orchestrator, peer, true, || {
+            CaptureFactory::enumerate_displays().unwrap_or_default()
+        })
+        .await
+            && !live.is_empty()
+        {
+            effective_deps.displays = live;
+            return Ok(());
+        }
+        true
+    } else {
+        false
+    };
     if !effective_deps.displays.is_empty() {
         return Ok(());
     }
-    let live_before = tokio::task::spawn_blocking(CaptureFactory::enumerate_displays)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    if !live_before.is_empty() {
-        effective_deps.displays = live_before;
-        return Ok(());
+    if !already_probed_live {
+        let live_before = tokio::task::spawn_blocking(CaptureFactory::enumerate_displays)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        if !live_before.is_empty() {
+            let descriptors = display_infos_to_descriptors(&live_before);
+            orchestrator.update_displays(descriptors.clone());
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                peer.send_control(&ControlMessage::DisplayTopology(descriptors)),
+            )
+            .await;
+            effective_deps.displays = live_before;
+            return Ok(());
+        }
     }
     match coordinator
         .ensure_display_after_auth(

@@ -115,7 +115,20 @@ pub(super) fn dispatch_authorized_control_side_effects(
                     .confirm_primary_display_switch(display_id, c_switch.capture_backend)
                     .await
                 {
-                    tracing::warn!(%err, display_id, "确认主屏切屏失败，保留旧绑定");
+                    let actual_id = c_switch
+                        .media_runner
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                        .map(|runner| runner.active_display_id());
+                    if let Some(actual_display_id) = actual_id {
+                        c_switch.orchestrator.reconcile_active_display_if_matches(
+                            c_switch.session_id,
+                            display_id,
+                            actual_display_id,
+                        );
+                    }
+                    tracing::warn!(%err, display_id, actual_id = ?actual_id, "确认主屏切屏失败，已回退逻辑目标至实际采集屏");
                 }
             });
         }

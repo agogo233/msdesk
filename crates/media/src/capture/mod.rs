@@ -297,10 +297,57 @@ impl CaptureBackendKind {
     }
 }
 
-/// 判定错误是否属于 DXGI / D3D11 桌面采集明确不支持（`0x887A0004` / `D3D11CreateDevice` 失败等），
-/// 供组合根在首个 VRAM 零拷贝路径遇阻时立即短路跳过后续冗余 DXGI 尝试，避免叠加多轮重试耗时。
+/// 判定错误是否属于 DXGI / D3D11 桌面采集明确不支持（`0x887A0004` / `D3D11CreateDevice` 失败等）
+/// 或目标属于有效 `GdiOnly` 规范显示器（无 DXGI 绑定），供组合根立即短路跳过后续冗余 DXGI 重试。
 pub fn is_dxgi_capture_unsupported_error(err: &AppError) -> bool {
-    nndesk_application::is_graphics_capture_unsupported_reason(&err.to_string())
+    is_dxgi_gdi_only_target_error(err)
+        || nndesk_application::is_graphics_capture_unsupported_reason(&err.to_string())
+}
+
+/// 标记“目标显示器在规范拓扑中有效，但无 DXGI 输出绑定、必须走 GDI 采集”的错误特征串。
+/// 与表示目标不存在/已断开的 `AppError::NotFound` 严格区分。
+pub const DXGI_GDI_ONLY_TARGET_MARKER: &str = "DXGI_GDI_ONLY_TARGET";
+
+/// 构造合法 `GdiOnly` 显示器缺少 DXGI 输出绑定时的确定性错误。
+pub fn dxgi_gdi_only_target_error(display_id: u16, device_name: &str) -> AppError {
+    AppError::Media(format!(
+        "{DXGI_GDI_ONLY_TARGET_MARKER}: 显示器 #{display_id} ({device_name}) 无 DXGI 桌面复制绑定，需改用 GDI 采集"
+    ))
+}
+
+/// 判断错误是否表示合法规范显示器仅支持 GDI 采集（非 `AppError::NotFound`）。
+pub fn is_dxgi_gdi_only_target_error(err: &AppError) -> bool {
+    !matches!(err, AppError::NotFound(_)) && err.to_string().contains(DXGI_GDI_ONLY_TARGET_MARKER)
+}
+
+/// 纯决策辅助：根据请求 `display_id` 与规范拓扑条目列表判定应直连 GDI、尝试 DXGI、还是返回 `NotFound`。
+///
+/// 设计约束：
+/// - 显式 `display_id` 在非空规范拓扑中不存在时必须返回 `Err(AppError::NotFound)`，绝不放宽或回落主屏；
+/// - 规范拓扑为空时返回 `Ok(None)`，允许调用方沿用原有 DXGI→合成主屏兜底逻辑。
+pub fn resolve_windows_capture_plan_for_target(
+    canonical: &[(
+        u16,
+        String,
+        bool,
+        nndesk_domain::WindowsDisplayCaptureSource,
+    )],
+    display_id: Option<u16>,
+) -> Result<Option<(u16, String, nndesk_domain::WindowsDisplayCaptureSource)>, AppError> {
+    if canonical.is_empty() {
+        return Ok(None);
+    }
+    let matched = match display_id {
+        Some(id) => canonical
+            .iter()
+            .find(|(cid, _, _, _)| *cid == id)
+            .ok_or_else(|| AppError::NotFound(format!("未找到显示器 #{id}")))?,
+        None => canonical
+            .iter()
+            .find(|(_, _, is_primary, _)| *is_primary)
+            .unwrap_or(&canonical[0]),
+    };
+    Ok(Some((matched.0, matched.1.clone(), matched.3)))
 }
 
 /// 判定 Windows DXGI 采集器初始化失败时是否应透明降级至原生 GDI (`BitBlt`) 采集后端。
@@ -351,10 +398,7 @@ impl CaptureFactory {
     pub fn enumerate_displays() -> Result<Vec<DisplayInfo>, AppError> {
         #[cfg(windows)]
         {
-            match win_dxgi::enumerate_dxgi_displays() {
-                Ok(displays) if !displays.is_empty() => Ok(displays),
-                Ok(_) | Err(_) => Ok(win_gdi::enumerate_gdi_displays()),
-            }
+            Ok(win_dxgi_enum::enumerate_canonical_windows_displays_with_fallback())
         }
         #[cfg(target_os = "macos")]
         {
@@ -431,6 +475,29 @@ impl CaptureFactory {
                     "检测到 Windows 远程桌面（RDP）会话，跳过不支持的 DXGI 桌面复制并直接启用 GDI 屏幕采集"
                 );
                 let gdi_capturer = win_gdi::WinGdiScreenCapturer::new(display_id, pool)?;
+                return Ok((CaptureBackendKind::WinGdi, Box::new(gdi_capturer)));
+            }
+            let canonical_plan = win_dxgi_enum::collect_canonical_windows_displays()
+                .ok()
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(|e| (e.info.id, e.info.name, e.info.is_primary, e.capture_source))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let resolved_target =
+                resolve_windows_capture_plan_for_target(&canonical_plan, display_id)?;
+            if let Some((target_id, target_name, source)) = resolved_target
+                && source == nndesk_domain::WindowsDisplayCaptureSource::GdiOnly
+            {
+                tracing::info!(
+                    display_id = target_id,
+                    device_name = %target_name,
+                    "目标显示器在规范拓扑中为 GdiOnly，跳过 DXGI 并直接启用精确目标 GDI 采集"
+                );
+                let gdi_capturer =
+                    win_gdi::WinGdiScreenCapturer::new_for_device(target_id, &target_name, pool)?;
                 return Ok((CaptureBackendKind::WinGdi, Box::new(gdi_capturer)));
             }
             match win_dxgi::DxgiScreenCapturer::new(display_id, pool.clone()) {

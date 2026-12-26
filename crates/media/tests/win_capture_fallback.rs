@@ -113,6 +113,72 @@ fn windows_dxgi_to_gdi_fallback_policy_protects_access_denied_and_not_found() {
 
     let not_found = AppError::NotFound("未找到 DXGI 显示器 #9".to_owned());
     assert!(!should_fallback_windows_dxgi_to_gdi(&not_found));
+
+    // 合法 GdiOnly 规范目标必须可与 NotFound 严格区分，并允许透明走 GDI 且短路跳过冗余 DXGI 重试
+    let gdi_only = nndesk_media::dxgi_gdi_only_target_error(1, r"\\.\DISPLAY1");
+    assert!(nndesk_media::is_dxgi_gdi_only_target_error(&gdi_only));
+    assert!(is_dxgi_capture_unsupported_error(&gdi_only));
+    assert!(should_fallback_windows_dxgi_to_gdi(&gdi_only));
+    assert!(!nndesk_media::is_dxgi_gdi_only_target_error(&not_found));
+    assert!(!nndesk_media::is_dxgi_gdi_only_target_error(&access_denied));
+}
+
+/// Issue #65 回归：验证规范拓扑采集计划对 `GdiOnly` 目标直连 GDI、对 `Dxgi` 目标优先 DXGI，
+/// 且对不存在的显式 `display_id` 严格返回 `AppError::NotFound` 而绝不回落主屏。
+#[test]
+fn resolve_windows_capture_plan_routes_gdi_only_and_preserves_not_found() {
+    use nndesk_domain::WindowsDisplayCaptureSource;
+    use nndesk_media::resolve_windows_capture_plan_for_target;
+
+    let canonical = vec![
+        (
+            0u16,
+            r"\\.\DISPLAY2".to_owned(),
+            true,
+            WindowsDisplayCaptureSource::Dxgi,
+        ),
+        (
+            1u16,
+            r"\\.\DISPLAY1".to_owned(),
+            false,
+            WindowsDisplayCaptureSource::GdiOnly,
+        ),
+    ];
+    assert_eq!(
+        resolve_windows_capture_plan_for_target(&canonical, Some(0)).expect("dxgi target"),
+        Some((
+            0,
+            r"\\.\DISPLAY2".to_owned(),
+            WindowsDisplayCaptureSource::Dxgi
+        ))
+    );
+    assert_eq!(
+        resolve_windows_capture_plan_for_target(&canonical, Some(1)).expect("gdi-only target"),
+        Some((
+            1,
+            r"\\.\DISPLAY1".to_owned(),
+            WindowsDisplayCaptureSource::GdiOnly
+        ))
+    );
+    assert_eq!(
+        resolve_windows_capture_plan_for_target(&canonical, None).expect("default primary"),
+        Some((
+            0,
+            r"\\.\DISPLAY2".to_owned(),
+            WindowsDisplayCaptureSource::Dxgi
+        ))
+    );
+    assert!(
+        matches!(
+            resolve_windows_capture_plan_for_target(&canonical, Some(9)),
+            Err(AppError::NotFound(_))
+        ),
+        "不存在的显式 display_id 必须严格返回 AppError::NotFound"
+    );
+    assert_eq!(
+        resolve_windows_capture_plan_for_target(&[], Some(0)).expect("empty topology"),
+        None
+    );
 }
 
 /// 验证 `HostMediaRunner::spawn_with_capturer_builder` 同步透传采集器真实后端短标签（如 `"GDI"`），

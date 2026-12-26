@@ -66,11 +66,13 @@ pub use capture::win_desktop_wake::{
 };
 #[cfg(feature = "desktop")]
 pub use capture::{
-    CaptureBackendKind, CaptureFactory, HostCaptureAndInput, MS_BASIC_RENDER_DEVICE_ID,
-    MS_BASIC_RENDER_VENDOR_ID, compute_display_scale_percent, is_dxgi_capture_unsupported_error,
+    CaptureBackendKind, CaptureFactory, DXGI_GDI_ONLY_TARGET_MARKER, HostCaptureAndInput,
+    MS_BASIC_RENDER_DEVICE_ID, MS_BASIC_RENDER_VENDOR_ID, compute_display_scale_percent,
+    dxgi_gdi_only_target_error, is_dxgi_capture_unsupported_error, is_dxgi_gdi_only_target_error,
     is_microsoft_basic_render_adapter, is_virtual_display_device_string,
     normalize_display_scale_percent, normalize_monitor_model_name,
-    should_fallback_windows_dxgi_to_gdi, should_include_dxgi_adapter_output,
+    resolve_windows_capture_plan_for_target, should_fallback_windows_dxgi_to_gdi,
+    should_include_dxgi_adapter_output,
 };
 #[cfg(all(feature = "desktop", windows))]
 pub use capture::{
@@ -83,7 +85,7 @@ pub use capture::{
         GpuCopyTextureCache, d3d11_capture_device_creation_tiers,
         d3d11_capture_feature_level_values,
     },
-    win_gdi::{WinGdiScreenCapturer, enumerate_gdi_displays},
+    win_gdi::{WinGdiScreenCapturer, enumerate_gdi_displays, enumerate_real_gdi_displays},
 };
 pub use codec::annex_b::{
     ANNEX_B_START_CODE, AccessUnitSummary, AnnexBNal, ParameterSetCache, ParameterSetUpdate,

@@ -5,7 +5,8 @@
 use nndesk_application::ports::system::DisplayModeDescriptor;
 use nndesk_domain::{
     DxgiRawOutputMeta, MS_BASIC_RENDER_DEVICE_ID, MS_BASIC_RENDER_VENDOR_ID,
-    select_two_pass_dxgi_device_names,
+    WindowsDisplayCaptureSource, WindowsDxgiOutputCandidate, WindowsGdiDisplayCandidate,
+    resolve_windows_display_topology, select_two_pass_dxgi_device_names,
 };
 use nndesk_infrastructure::{
     DisplayAdapterInfo, DisplayModeCandidate, VirtualDisplayDriverKind, classify_virtual_driver,
@@ -307,6 +308,83 @@ fn portrait_display_modes_survive_filter_and_receive_symmetric_dpi_recommendatio
     assert_eq!(recommended_dpi_for_resolution(1440, 2560), 100);
     assert_eq!(recommended_dpi_for_resolution(2160, 3840), 150);
     assert_eq!(recommended_dpi_for_resolution(2880, 5120), 200);
+}
+
+/// Issue #65 回归：验证基础设施层与媒体层共用 `resolve_windows_display_topology` 后，
+/// 硬件 DXGI、IddCx 虚拟屏、GDI 佐证 Basic Render 与 GDI-only 设备分配完全一致的 0-based `display_id`。
+#[test]
+fn canonical_windows_topology_aligns_infra_and_media_ordering_across_mixed_backends() {
+    let dxgi = vec![
+        WindowsDxgiOutputCandidate {
+            device_name: r"\\.\DISPLAY5".to_owned(),
+            vendor_id: MS_BASIC_RENDER_VENDOR_ID,
+            device_id: MS_BASIC_RENDER_DEVICE_ID,
+            adapter_flags: 2,
+            adapter_desc: "Virtual Display Driver".to_owned(),
+            is_software_adapter: true,
+            is_virtual_output: true,
+        },
+        WindowsDxgiOutputCandidate {
+            device_name: r"\\.\DISPLAY2".to_owned(),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            adapter_flags: 0,
+            adapter_desc: "NVIDIA RTX".to_owned(),
+            is_software_adapter: false,
+            is_virtual_output: false,
+        },
+        WindowsDxgiOutputCandidate {
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            vendor_id: MS_BASIC_RENDER_VENDOR_ID,
+            device_id: MS_BASIC_RENDER_DEVICE_ID,
+            adapter_flags: 2,
+            adapter_desc: "Microsoft Basic Render Driver".to_owned(),
+            is_software_adapter: true,
+            is_virtual_output: false,
+        },
+    ];
+    let gdi = vec![
+        WindowsGdiDisplayCandidate {
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            attached_to_desktop: true,
+            mirroring_driver: false,
+            has_positive_mode: true,
+            is_virtual: false,
+        },
+        WindowsGdiDisplayCandidate {
+            device_name: r"\\.\DISPLAY3".to_owned(),
+            attached_to_desktop: true,
+            mirroring_driver: false,
+            has_positive_mode: true,
+            is_virtual: false,
+        },
+    ];
+    let resolved = resolve_windows_display_topology(&dxgi, &gdi);
+    let summary: Vec<(u16, &str, bool, WindowsDisplayCaptureSource)> = resolved
+        .iter()
+        .map(|d| {
+            (
+                d.display_id,
+                d.device_name.as_str(),
+                d.is_virtual,
+                d.capture_source,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (0, r"\\.\DISPLAY2", false, WindowsDisplayCaptureSource::Dxgi),
+            (1, r"\\.\DISPLAY5", true, WindowsDisplayCaptureSource::Dxgi),
+            (2, r"\\.\DISPLAY1", false, WindowsDisplayCaptureSource::Dxgi),
+            (
+                3,
+                r"\\.\DISPLAY3",
+                false,
+                WindowsDisplayCaptureSource::GdiOnly
+            ),
+        ]
+    );
 }
 
 /// Windows 真机只读冒烟验证：活跃主屏模式列表枚举成功，且结果严格满足宽度降序、同宽高度降序不变量。

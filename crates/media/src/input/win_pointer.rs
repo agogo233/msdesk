@@ -36,7 +36,7 @@ impl WinSendInputInjector {
     ) -> (PointerPlan, VirtualDesktopBounds) {
         let bounds = query_virtual_desktop_bounds();
         let plan = self.plan_pointer(display_id, bounds, Instant::now(), intent, || {
-            let displays = crate::capture::win_dxgi_enum::enumerate_dxgi_displays()?;
+            let displays = crate::capture::win_dxgi_enum::enumerate_real_windows_displays()?;
             if query_virtual_desktop_bounds() != bounds {
                 return Err(AppError::Media("核验输入期间虚拟桌面边界已改变".into()));
             }

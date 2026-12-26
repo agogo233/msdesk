@@ -836,3 +836,66 @@ fn display_input_cache_updates_sub_display_height_when_virtual_desktop_bounds_un
     assert_eq!(vx, i32::from(u16::MAX));
     assert!((vy - expected_vy).abs() <= 1);
 }
+
+/// Issue #65 回归：验证混合 DXGI 主屏 + GDI-only 负坐标扩展屏的指针核验与坐标映射，
+/// 同时保留编号复用与过期几何拦截保护。
+#[cfg(windows)]
+#[test]
+fn mixed_dxgi_and_gdi_only_pointer_validation_supports_negative_coords_and_rejects_stale_id() {
+    use nndesk_media::input::win_sendinput::{PointerIntent, PointerPlan, WinSendInputInjector};
+
+    let now = Instant::now();
+    let dxgi_primary = DisplayInfo {
+        id: 0,
+        name: r"\\.\DISPLAY2".to_owned(),
+        model_name: Some("Hardware Primary".to_owned()),
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        is_virtual: false,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+    };
+    let gdi_left = DisplayInfo {
+        id: 1,
+        name: r"\\.\DISPLAY1".to_owned(),
+        model_name: None,
+        width: 1280,
+        height: 1024,
+        refresh_hz: 60,
+        x: -1280,
+        y: 0,
+        is_primary: false,
+        is_virtual: false,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+    };
+    let combined = vec![dxgi_primary.clone(), gdi_left.clone()];
+    let vdesk = VirtualDesktopBounds {
+        left: -1280,
+        top: 0,
+        width: 3200,
+        height: 1080,
+    };
+    let mut injector = WinSendInputInjector::new(combined.clone());
+    // 点击负坐标 GDI-only 扩展屏必须放行并返回其真实桌面矩形
+    let plan = injector.plan_pointer(1, vdesk, now, PointerIntent::Press, || Ok(combined.clone()));
+    assert_eq!(
+        plan,
+        PointerPlan::Target(DesktopRect::from_display(&gdi_left))
+    );
+
+    // 若 ID=1 被替换为不同设备名（例如拔插后复用 ID），仍须严格拦截
+    let replaced = vec![
+        dxgi_primary,
+        DisplayInfo {
+            name: r"\\.\DISPLAY9".to_owned(),
+            ..gdi_left
+        },
+    ];
+    let blocked = injector.plan_pointer(1, vdesk, now, PointerIntent::Press, || Ok(replaced));
+    assert_eq!(blocked, PointerPlan::Skip);
+}

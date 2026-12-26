@@ -111,7 +111,7 @@ fn evaluate_output_virtual_detects_active_iddcx_adapter_and_active_virtual_monit
     assert!(is_virtual_b);
     assert_eq!(label_b.as_deref(), Some("Parsec Virtual Display Adapter"));
 
-    // 场景 C：验证 Basic Render Driver 与 DXGI 输出纳入规则联动无误
+    // 场景 C：验证 Basic Render Driver 在无 GDI 佐证时仍被排除、有有效 GDI 佐证且未重复认领时被保留
     assert!(is_microsoft_basic_render_adapter(
         0x1414,
         0x008C,
@@ -124,6 +124,26 @@ fn evaluate_output_virtual_detects_active_iddcx_adapter_and_active_virtual_monit
         "Microsoft Basic Render Driver",
         false,
         false,
+        true
+    ));
+    assert!(nndesk_domain::should_include_dxgi_adapter_output_with_gdi(
+        0x1414,
+        0x008C,
+        2,
+        "Microsoft Basic Render Driver",
+        false,
+        false,
+        true,
+        true
+    ));
+    assert!(!nndesk_domain::should_include_dxgi_adapter_output_with_gdi(
+        0x1414,
+        0x008C,
+        2,
+        "Microsoft Basic Render Driver",
+        false,
+        true,
+        true,
         true
     ));
     assert!(should_include_dxgi_adapter_output(

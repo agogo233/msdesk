@@ -269,3 +269,76 @@ fn explicit_topology_reset_allows_exclusive_virtual_display_to_reuse_display_id_
     cache.update_displays(vec![phys]);
     assert_eq!(cache.resolve_input_target(0, virt_bounds), None);
 }
+
+/// Issue #65 回归：显式切屏（`has_pending_switch == true`）或合法 `GdiOnly` 目标回退 GDI 时，
+/// **严禁**调用 `None`/主屏兜底构造器；仅在非切屏常规运行期异常时允许保留旧主屏兼容回退。
+#[test]
+fn vram_gdi_fallback_never_falls_back_to_primary_on_explicit_switch_or_gdi_only_target() {
+    use super::build_gdi_fallback_for_vram_error;
+
+    // 1. 显式切屏期间精确目标失败 -> 直接返回错误，绝不调用 primary 构造器
+    let mut primary_called = false;
+    let res = build_gdi_fallback_for_vram_error(
+        1,
+        true,
+        false,
+        |id| {
+            assert_eq!(id, 1);
+            Err::<u16, AppError>(AppError::NotFound("target missing".to_owned()))
+        },
+        || {
+            primary_called = true;
+            Ok(0)
+        },
+    );
+    assert!(matches!(res, Err(AppError::NotFound(_))));
+    assert!(
+        !primary_called,
+        "显式切屏回退 GDI 失败时严禁静默抓 primary/None"
+    );
+
+    // 2. GdiOnly 目标精确构造失败 -> 同样绝不调用 primary 构造器
+    let mut primary_called = false;
+    let res = build_gdi_fallback_for_vram_error(
+        2,
+        false,
+        true,
+        |id| {
+            assert_eq!(id, 2);
+            Err::<u16, AppError>(AppError::Media("gdi init failed".to_owned()))
+        },
+        || {
+            primary_called = true;
+            Ok(0)
+        },
+    );
+    assert!(res.is_err());
+    assert!(
+        !primary_called,
+        "GdiOnly 目标回退失败时严禁静默抓 primary/None"
+    );
+
+    // 3. 精确目标成功 -> 直接返回精确目标且不调用 primary
+    let mut primary_called = false;
+    let res = build_gdi_fallback_for_vram_error(1, true, true, Ok, || {
+        primary_called = true;
+        Ok(0)
+    });
+    assert_eq!(res.expect("exact target"), 1);
+    assert!(!primary_called);
+
+    // 4. 非切屏且非 GdiOnly 常规异常 -> 仍保留兼容主屏兜底
+    let mut primary_called = false;
+    let res = build_gdi_fallback_for_vram_error(
+        1,
+        false,
+        false,
+        |_| Err::<u16, AppError>(AppError::NotFound("gone".to_owned())),
+        || {
+            primary_called = true;
+            Ok(0)
+        },
+    );
+    assert_eq!(res.expect("primary fallback"), 0);
+    assert!(primary_called);
+}

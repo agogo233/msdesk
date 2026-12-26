@@ -3713,3 +3713,112 @@ async fn subordinate_display_rebuild_uses_exclusive_lease_handoff() {
 
 #[path = "../shared/cursor_wave13_unit_shared.rs"]
 mod wave13_contract;
+
+/// Issue #65 回归：验证确认主屏切屏失败或重试耗尽后，仅当编排器逻辑 `active_display_id`
+/// 仍停留在失败目标时才回退至采集线程实际仍在抓取的显示器 ID；且不覆写不存在会话或更新切屏目标。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orchestrator_reconcile_active_display_rolls_back_failed_target_without_clobbering_newer_switch()
+ {
+    use nndesk_application::{ControlMessage, ViewerConnectRequest, ViewerSessionOrchestrator};
+    use nndesk_domain::{AccessMode, SessionId};
+    use nndesk_protocol::AuthMethod;
+
+    let orchestrator = test_orchestrator();
+    orchestrator.update_displays(vec![
+        test_descriptor(0, 1920, 1080),
+        test_descriptor(1, 1280, 720),
+        test_descriptor(2, 1600, 900),
+    ]);
+    let now = chrono::Utc::now();
+    let pin = orchestrator
+        .rotate_temporary_pin([1, 2, 3, 4, 5, 6, 7, 8], now, 600, false)
+        .expect("pin");
+
+    let host_ep = Arc::new(
+        IrohTransportEndpoint::bind(EndpointConfig::loopback())
+            .await
+            .expect("host ep"),
+    );
+    let viewer_ep = Arc::new(
+        IrohTransportEndpoint::bind(EndpointConfig::loopback())
+            .await
+            .expect("viewer ep"),
+    );
+    let target = host_ep.local_peer_address().expect("host addr");
+    let host_id = host_ep.local_endpoint_id();
+
+    let host_clone = Arc::clone(&orchestrator);
+    let host_ep_clone = Arc::clone(&host_ep);
+    let accept_task = tokio::spawn(async move {
+        let incoming = host_ep_clone.accept().await.expect("accept");
+        host_clone
+            .handle_incoming_peer(
+                incoming,
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(5)),
+            )
+            .await
+            .expect("host handshake")
+    });
+
+    let viewer = ViewerSessionOrchestrator::new(
+        viewer_ep.clone(),
+        host_id,
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer");
+    let _viewer_session = viewer
+        .connect(
+            ViewerConnectRequest {
+                target,
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::balanced(),
+                auth_method: AuthMethod::TemporaryPin,
+                credential: pin.code().as_bytes().to_vec(),
+                capabilities: CodecCapabilities::baseline(),
+                client_name: "viewer-reconcile".to_owned(),
+                client_os: DeviceOs::Windows,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .expect("viewer connect");
+    let record = accept_task.await.expect("accept task");
+    let sid = record.session_id;
+
+    assert!(!orchestrator.reconcile_active_display_if_matches(SessionId::new(), 1, 0));
+    assert!(!orchestrator.reconcile_active_display_if_matches(sid, 0, 0));
+
+    let mut injector = NoopInputInjector;
+    orchestrator
+        .handle_control_message(
+            sid,
+            &ControlMessage::SwitchDisplay { display_id: 1 },
+            &mut injector,
+        )
+        .expect("switch to display 1");
+    assert_eq!(orchestrator.active_display_id(sid), Some(1));
+    assert!(
+        !orchestrator.reconcile_active_display_if_matches(sid, 2, 0),
+        "过期失败目标 2 不得覆盖当前逻辑目标 1"
+    );
+    assert_eq!(orchestrator.active_display_id(sid), Some(1));
+    assert!(
+        orchestrator.reconcile_active_display_if_matches(sid, 1, 0),
+        "匹配失败目标 1 时必须回退至实际采集屏 0"
+    );
+    assert_eq!(orchestrator.active_display_id(sid), Some(0));
+
+    let _ = orchestrator
+        .disconnect_session(
+            sid,
+            "done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await;
+    drop(viewer_ep);
+    drop(host_ep);
+}
