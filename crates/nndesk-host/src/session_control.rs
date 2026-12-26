@@ -105,6 +105,7 @@ pub(crate) struct ControlRxArgs {
     pub(crate) cancel: CancellationToken,
     pub(crate) reclaim_notify: CancellationToken,
     pub(crate) voice_op_lock: Arc<AsyncMutex<()>>,
+    pub(crate) runner_op_lock: Arc<AsyncMutex<()>>,
     pub(crate) input_uipi_blocked: Arc<AtomicBool>,
     /// 启动时主屏媒体运行器的可恢复编码故障监听接收端（由控制任务立即接管）。
     pub(crate) primary_recovery_rx: Option<nndesk_media::HostEncoderRecoveryReceiver>,
@@ -154,7 +155,7 @@ pub(crate) struct ControlContext {
     pub(crate) cancel: CancellationToken,
     pub(crate) reclaim_notify: CancellationToken,
     pub(crate) display_op_lock: AsyncMutex<()>,
-    pub(crate) runner_op_lock: AsyncMutex<()>,
+    pub(crate) runner_op_lock: Arc<AsyncMutex<()>>,
     /// 每会话发射互斥锁：串行化正常 Tracked ACK 发送与主动安全状态推送的采样/入队。
     pub(crate) security_ack_tx_lock: Arc<AsyncMutex<()>>,
     /// 会话级主动安全状态推送邮箱；正常 ACK 成功清理陈旧脏标记后由此发布。
@@ -221,7 +222,7 @@ impl From<ControlRxArgs> for ControlContext {
             cancel: args.cancel,
             reclaim_notify: args.reclaim_notify,
             display_op_lock: new_async_op_lock(),
-            runner_op_lock: new_async_op_lock(),
+            runner_op_lock: args.runner_op_lock,
             security_ack_tx_lock: Arc::new(AsyncMutex::new(())),
             proactive_push_mailbox: proactive_push::ProactiveSecurityMailbox::default(),
             primary_runner_generation,

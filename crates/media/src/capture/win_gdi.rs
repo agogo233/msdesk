@@ -654,12 +654,29 @@ impl ScreenCapturer for WinGdiScreenCapturer {
         Ok(resolve_available_displays())
     }
 
+    /// 仅在真实显示器集合中切换目标 ID，严禁借用 `GetSystemMetrics` 合成主屏兜底。
     fn select_display(&mut self, display_id: u16) -> Result<(), AppError> {
-        let displays = resolve_available_displays();
-        let next = displays
-            .into_iter()
-            .find(|d| d.id == display_id)
-            .ok_or_else(|| AppError::NotFound(format!("未找到 GDI 显示器 #{display_id}")))?;
+        let real_displays = enumerate_real_windows_displays().unwrap_or_default();
+        let next = select_gdi_display_for_request(
+            real_displays,
+            Some(display_id),
+            synthetic_primary_gdi_fallback,
+        )?;
+        self.selected_display = next;
+        self.surface = None;
+        self.last_raw_frame.clear();
+        self.last_geometry_check_at = Instant::now();
+        Ok(())
+    }
+
+    /// 按 `(display_id, device_name)` 在真实显示器集合中精确切换，拒绝空设备名或他屏占槽重编号。
+    fn select_display_for_device(
+        &mut self,
+        display_id: u16,
+        device_name: &str,
+    ) -> Result<(), AppError> {
+        let real_displays = enumerate_real_windows_displays().unwrap_or_default();
+        let next = select_gdi_display_for_device(real_displays, display_id, device_name)?;
         self.selected_display = next;
         self.surface = None;
         self.last_raw_frame.clear();

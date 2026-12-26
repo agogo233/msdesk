@@ -365,6 +365,15 @@ pub trait ScreenCapturer: Send {
     /// 切换目标采集显示器，热切换后下一帧应触发 IDR 同步。
     fn select_display(&mut self, display_id: u16) -> Result<(), AppError>;
 
+    /// 按 `(display_id, device_name)` 精确切换显示器；未重写的适配器退化为 `select_display`。
+    fn select_display_for_device(
+        &mut self,
+        display_id: u16,
+        _device_name: &str,
+    ) -> Result<(), AppError> {
+        self.select_display(display_id)
+    }
+
     /// 非阻塞或带短超时抓取下一帧；无画面变化返回 `Ok(CaptureOutcome::Unchanged)`。
     fn capture_next(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, AppError>;
 

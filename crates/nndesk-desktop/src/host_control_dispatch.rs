@@ -232,37 +232,55 @@ pub(super) fn dispatch_authorized_side_effects(
                     .subordinate_runners
                     .unsubscribe_display(display_id)
                     .await;
-                if let Err(err) = c_switch
+                match c_switch
                     .subordinate_runners
                     .confirm_primary_display_switch(display_id, c_switch.capture_backend)
                     .await
                 {
-                    let actual_id = c_switch
-                        .runner_for_ctrl
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .as_ref()
-                        .map(|runner| runner.active_display_id());
-                    if let Some(actual_display_id) = actual_id
-                        && let Some(restored_neg) =
-                            c_switch.orchestrator.reconcile_active_display_if_matches(
-                                c_switch.session_id,
-                                display_id,
-                                actual_display_id,
-                            )
-                        && let Some(latest_neg) =
-                            c_switch.orchestrator.session_negotiated_if_active_display(
-                                c_switch.session_id,
-                                restored_neg.display_id,
-                            )
-                    {
-                        let msg = ControlMessage::NegotiateStream(latest_neg);
-                        let _ = c_switch
-                            .webrtc_slot
-                            .send_control_prefer_p2p(&c_switch.peer_ctrl, &msg)
-                            .await;
+                    Ok(_) => {
+                        if let Some(latest_neg) = c_switch
+                            .orchestrator
+                            .session_negotiated_if_active_display(c_switch.session_id, display_id)
+                        {
+                            let msg = ControlMessage::NegotiateStream(latest_neg);
+                            let _ = c_switch
+                                .webrtc_slot
+                                .send_control_prefer_p2p(&c_switch.peer_ctrl, &msg)
+                                .await;
+                        }
                     }
-                    tracing::warn!(%err, display_id, actual_id = ?actual_id, "确认主屏切屏失败，已回退逻辑目标至实际采集屏");
+                    Err(err) => {
+                        let actual_id = c_switch
+                            .runner_for_ctrl
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .map(|runner| runner.active_display_id());
+                        if let Some(actual_display_id) = actual_id
+                            && let Some(restored_neg) =
+                                c_switch.orchestrator.reconcile_active_display_if_matches(
+                                    c_switch.session_id,
+                                    display_id,
+                                    actual_display_id,
+                                )
+                        {
+                            if let Some(latest_neg) =
+                                c_switch.orchestrator.session_negotiated_if_active_display(
+                                    c_switch.session_id,
+                                    restored_neg.display_id,
+                                )
+                            {
+                                let msg = ControlMessage::NegotiateStream(latest_neg);
+                                let _ = c_switch
+                                    .webrtc_slot
+                                    .send_control_prefer_p2p(&c_switch.peer_ctrl, &msg)
+                                    .await;
+                            }
+                            tracing::warn!(%err, display_id, actual_display_id, "确认主屏切屏失败，已回退逻辑目标至实际采集屏");
+                        } else {
+                            tracing::warn!(%err, display_id, actual_id = ?actual_id, "确认主屏切屏失败，跳过回退（可能已被更新切屏取代或无活跃运行器）");
+                        }
+                    }
                 }
             });
         }

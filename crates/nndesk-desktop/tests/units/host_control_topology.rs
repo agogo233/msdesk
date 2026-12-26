@@ -507,6 +507,7 @@ async fn build_harness() -> TestHarness {
         cancel_ctrl: CancellationToken::new(),
         reclaim_notify: CancellationToken::new(),
         voice_op_lock: Arc::new(AsyncMutex::new(())),
+        runner_op_lock: Arc::new(AsyncMutex::new(())),
         input_uipi_blocked: Arc::new(AtomicBool::new(false)),
         elevation_in_progress: Arc::new(AtomicBool::new(false)),
         window_cmd_tx: None,

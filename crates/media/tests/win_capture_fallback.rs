@@ -385,7 +385,19 @@ fn win_gdi_explicit_id_rejects_synthetic_primary_and_new_for_device_enforces_ide
         Err(AppError::NotFound(_))
     ));
     assert!(matches!(
-        WinGdiScreenCapturer::new_for_device(0, r"\\.\NNDESK_MISSING_MONITOR_99", pool),
+        WinGdiScreenCapturer::new_for_device(0, r"\\.\NNDESK_MISSING_MONITOR_99", pool.clone()),
         Err(AppError::NotFound(_))
     ));
+
+    // 5. 已创建的 WinGdiScreenCapturer 调用 select_display 必须走真实拓扑而拒绝不存在或合成主屏 ID
+    if let Ok(mut capturer) = WinGdiScreenCapturer::new(None, pool) {
+        assert!(matches!(
+            capturer.select_display(u16::MAX),
+            Err(AppError::NotFound(_))
+        ));
+        assert!(matches!(
+            capturer.select_display_for_device(0, ""),
+            Err(AppError::NotFound(_))
+        ));
+    }
 }

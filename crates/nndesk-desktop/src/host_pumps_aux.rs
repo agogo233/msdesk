@@ -890,6 +890,7 @@ pub(crate) struct AbrLoopArgs {
     pub abr: Arc<Mutex<AbrController>>,
     pub relay_cap_policy_provider: Arc<dyn Fn() -> RelayCapPolicy + Send + Sync>,
     pub cfg_abr: Arc<Mutex<EncoderConfig>>,
+    pub runner_op_lock: Arc<tokio::sync::Mutex<()>>,
     pub session_id: SessionId,
     pub orchestrator: Arc<HostSessionOrchestrator>,
     pub injector: Arc<Mutex<Box<dyn InputInjector>>>,
@@ -912,6 +913,7 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
             abr,
             relay_cap_policy_provider,
             cfg_abr,
+            runner_op_lock,
             session_id,
             orchestrator,
             injector,
@@ -951,7 +953,8 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                         }
                     }
                     let mut switch_to_confirm = None;
-                    let mut rollback_negotiation = None;
+                    let mut confirmed_display_to_publish = None;
+                    let mut rollback_target = None;
                     let (is_deferred_recovery, captured_dims, effective_primary_id) = {
                         let runner_guard = runner_abr.lock().unwrap_or_else(|p| p.into_inner());
                         let current_runner = runner_guard
@@ -991,22 +994,13 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                                 )
                             };
                             match action {
-                                DisplaySwitchAction::Confirmed => runner.request_idr(),
+                                DisplaySwitchAction::Confirmed => {
+                                    runner.request_idr();
+                                    confirmed_display_to_publish = Some(target_display);
+                                }
                                 DisplaySwitchAction::Exhausted => {
-                                    let actual_display_id = runner.active_display_id();
-                                    rollback_negotiation =
-                                        orchestrator.reconcile_active_display_if_matches(
-                                            session_id,
-                                            target_display,
-                                            actual_display_id,
-                                        );
-                                    tracing::warn!(
-                                        session_id = %session_id,
-                                        display_id = target_display,
-                                        actual_display_id,
-                                        max_retries = MAX_DISPLAY_SWITCH_RETRIES,
-                                        "被控端切屏重试耗尽仍未确认，已回退逻辑目标至实际主屏并停止重发"
-                                    );
+                                    rollback_target =
+                                        Some((target_display, runner.active_display_id()));
                                 }
                                 DisplaySwitchAction::Send => {
                                     switch_to_confirm = Some(target_display);
@@ -1038,24 +1032,75 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                             });
                         (is_deferred_recovery, captured_dims, effective_primary_id)
                     };
-                    if let Some(restored_neg) = rollback_negotiation
-                        && let Some(latest_neg) = orchestrator
-                            .session_negotiated_if_active_display(
+                    if let Some(confirmed_display) = confirmed_display_to_publish {
+                        let _runner_guard = runner_op_lock.lock().await;
+                        if let Some(latest_neg) = orchestrator
+                            .session_negotiated_if_active_display(session_id, confirmed_display)
+                        {
+                            let msg = ControlMessage::NegotiateStream(latest_neg);
+                            let _ = webrtc_slot.send_control_prefer_p2p(&peer_abr, &msg).await;
+                        }
+                    }
+                    if let Some((target_display, initial_actual_id)) = rollback_target {
+                        let _runner_guard = runner_op_lock.lock().await;
+                        let actual_display_id = runner_abr
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .map_or(initial_actual_id, HostMediaRunner::active_display_id);
+                        if let Some(restored_neg) = orchestrator
+                            .reconcile_active_display_if_matches(
                                 session_id,
-                                restored_neg.display_id,
+                                target_display,
+                                actual_display_id,
                             )
-                    {
-                        let msg = ControlMessage::NegotiateStream(latest_neg);
-                        let _ = webrtc_slot.send_control_prefer_p2p(&peer_abr, &msg).await;
+                        {
+                            if let Some(latest_neg) = orchestrator
+                                .session_negotiated_if_active_display(
+                                    session_id,
+                                    restored_neg.display_id,
+                                )
+                            {
+                                let msg = ControlMessage::NegotiateStream(latest_neg);
+                                let _ = webrtc_slot.send_control_prefer_p2p(&peer_abr, &msg).await;
+                            }
+                            tracing::warn!(
+                                session_id = %session_id,
+                                display_id = target_display,
+                                actual_display_id,
+                                max_retries = MAX_DISPLAY_SWITCH_RETRIES,
+                                "被控端切屏重试耗尽仍未确认，已回退逻辑目标至实际主屏并停止重发"
+                            );
+                        } else {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                display_id = target_display,
+                                actual_display_id,
+                                max_retries = MAX_DISPLAY_SWITCH_RETRIES,
+                                "被控端切屏重试耗尽仍未确认，跳过回退（可能已被更新切屏取代）"
+                            );
+                        }
                     }
                     if let Some(target_display) = switch_to_confirm {
+                        let _runner_guard = runner_op_lock.lock().await;
                         display_switch_retries = display_switch_retries.saturating_add(1);
                         match streams.confirm_primary_display_switch(target_display, "").await {
-                            Ok(_) => settle_display_switch(
-                                DisplaySwitchAction::Confirmed,
-                                &mut pending_display_switch,
-                                &mut display_switch_retries,
-                            ),
+                            Ok(_) => {
+                                settle_display_switch(
+                                    DisplaySwitchAction::Confirmed,
+                                    &mut pending_display_switch,
+                                    &mut display_switch_retries,
+                                );
+                                if let Some(latest_neg) = orchestrator
+                                    .session_negotiated_if_active_display(
+                                        session_id,
+                                        target_display,
+                                    )
+                                {
+                                    let msg = ControlMessage::NegotiateStream(latest_neg);
+                                    let _ = webrtc_slot.send_control_prefer_p2p(&peer_abr, &msg).await;
+                                }
+                            }
                             Err(err) => tracing::warn!(
                                 session_id = %session_id,
                                 display_id = target_display,

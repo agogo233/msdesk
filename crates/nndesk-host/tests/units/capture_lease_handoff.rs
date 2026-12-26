@@ -657,6 +657,7 @@ async fn build_harness(initial_codec: VideoCodecKind) -> LeaseTestHarness {
         cancel: CancellationToken::new(),
         reclaim_notify: CancellationToken::new(),
         voice_op_lock: Arc::new(AsyncMutex::new(())),
+        runner_op_lock: Arc::new(AsyncMutex::new(())),
         input_uipi_blocked: Arc::new(AtomicBool::new(false)),
         primary_recovery_rx: None,
     }));

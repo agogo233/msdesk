@@ -437,6 +437,7 @@ pub async fn spawn_session_pumps(
             }),
         })
     });
+    let runner_op_lock = Arc::new(tokio::sync::Mutex::new(()));
     let video_caps_notify = (!video_free && app.is_none()).then(|| Arc::new(Notify::new()));
     let video_caps_force_publish =
         (!video_free && app.is_none()).then(|| Arc::new(AtomicBool::new(false)));
@@ -463,6 +464,7 @@ pub async fn spawn_session_pumps(
         voice_intercom_enabled: Arc::clone(&voice_intercom_enabled),
         mic_player: Arc::clone(&mic_player),
         voice_op_lock: Arc::clone(&voice_op_lock),
+        runner_op_lock: Arc::clone(&runner_op_lock),
         input_uipi_blocked: Arc::clone(&input_uipi_blocked),
         control_state: Arc::clone(&control_state),
         system_control: deps.system_control.clone(),
@@ -563,6 +565,7 @@ pub async fn spawn_session_pumps(
             abr: Arc::clone(&abr),
             relay_cap_policy_provider: Arc::clone(&deps.relay_cap_policy_provider),
             active_enc_cfg: Arc::clone(&active_enc_cfg),
+            runner_op_lock: Arc::clone(&runner_op_lock),
             drift_sync: TopologyDriftSync {
                 session_id: record.session_id,
                 orchestrator: Arc::clone(&deps.orchestrator),

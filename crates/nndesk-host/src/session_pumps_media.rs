@@ -497,6 +497,7 @@ pub(super) struct AbrTaskArgs {
     pub abr: Arc<Mutex<AbrController>>,
     pub relay_cap_policy_provider: Arc<dyn Fn() -> RelayCapPolicy + Send + Sync>,
     pub active_enc_cfg: Arc<Mutex<EncoderConfig>>,
+    pub runner_op_lock: Arc<tokio::sync::Mutex<()>>,
     pub drift_sync: TopologyDriftSync,
     pub cancel: CancellationToken,
 }
@@ -516,6 +517,7 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
             abr,
             relay_cap_policy_provider,
             active_enc_cfg,
+            runner_op_lock,
             drift_sync,
             cancel,
         } = args;
@@ -559,7 +561,8 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                         }
                     }
                     let mut switch_to_confirm = None;
-                    let mut rollback_negotiation = None;
+                    let mut confirmed_display_to_publish = None;
+                    let mut rollback_target = None;
                     let (is_deferred_recovery, captured_dims, effective_primary_id) = {
                         let runner_guard = media_runner.lock().unwrap_or_else(|p| p.into_inner());
                         let current_runner = runner_guard
@@ -599,23 +602,13 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                                 )
                             };
                             match action {
-                                DisplaySwitchAction::Confirmed => runner.request_idr(),
+                                DisplaySwitchAction::Confirmed => {
+                                    runner.request_idr();
+                                    confirmed_display_to_publish = Some(target_display);
+                                }
                                 DisplaySwitchAction::Exhausted => {
-                                    let actual_display_id = runner.active_display_id();
-                                    rollback_negotiation = drift_sync
-                                        .orchestrator
-                                        .reconcile_active_display_if_matches(
-                                            drift_sync.session_id,
-                                            target_display,
-                                            actual_display_id,
-                                        );
-                                    tracing::warn!(
-                                        session_id = %drift_sync.session_id,
-                                        display_id = target_display,
-                                        actual_display_id,
-                                        max_retries = MAX_DISPLAY_SWITCH_RETRIES,
-                                        "无头被控端切屏重试耗尽仍未确认，已回退逻辑目标至实际主屏并停止重发"
-                                    );
+                                    rollback_target =
+                                        Some((target_display, runner.active_display_id()));
                                 }
                                 DisplaySwitchAction::Send => {
                                     switch_to_confirm = Some(target_display);
@@ -647,28 +640,85 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                             });
                         (is_deferred_recovery, captured_dims, effective_primary_id)
                     };
-                    if let Some(restored_neg) = rollback_negotiation
-                        && let Some(latest_neg) = drift_sync
+                    if let Some(confirmed_display) = confirmed_display_to_publish {
+                        let _runner_guard = runner_op_lock.lock().await;
+                        if let Some(latest_neg) = drift_sync
                             .orchestrator
                             .session_negotiated_if_active_display(
                                 drift_sync.session_id,
-                                restored_neg.display_id,
+                                confirmed_display,
                             )
-                    {
-                        let msg = ControlMessage::NegotiateStream(latest_neg);
-                        let _ = webrtc_slot.send_control_prefer_p2p(&peer, &msg).await;
+                        {
+                            let msg = ControlMessage::NegotiateStream(latest_neg);
+                            let _ = webrtc_slot.send_control_prefer_p2p(&peer, &msg).await;
+                        }
+                    }
+                    if let Some((target_display, initial_actual_id)) = rollback_target {
+                        let _runner_guard = runner_op_lock.lock().await;
+                        let actual_display_id = media_runner
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .map_or(initial_actual_id, HostMediaRunner::active_display_id);
+                        if let Some(restored_neg) = drift_sync
+                            .orchestrator
+                            .reconcile_active_display_if_matches(
+                                drift_sync.session_id,
+                                target_display,
+                                actual_display_id,
+                            )
+                        {
+                            if let Some(latest_neg) = drift_sync
+                                .orchestrator
+                                .session_negotiated_if_active_display(
+                                    drift_sync.session_id,
+                                    restored_neg.display_id,
+                                )
+                            {
+                                let msg = ControlMessage::NegotiateStream(latest_neg);
+                                let _ = webrtc_slot.send_control_prefer_p2p(&peer, &msg).await;
+                            }
+                            tracing::warn!(
+                                session_id = %drift_sync.session_id,
+                                display_id = target_display,
+                                actual_display_id,
+                                max_retries = MAX_DISPLAY_SWITCH_RETRIES,
+                                "无头被控端切屏重试耗尽仍未确认，已回退逻辑目标至实际主屏并停止重发"
+                            );
+                        } else {
+                            tracing::warn!(
+                                session_id = %drift_sync.session_id,
+                                display_id = target_display,
+                                actual_display_id,
+                                max_retries = MAX_DISPLAY_SWITCH_RETRIES,
+                                "无头被控端切屏重试耗尽仍未确认，跳过回退（可能已被更新切屏取代）"
+                            );
+                        }
                     }
                     if let Some(target_display) = switch_to_confirm {
+                        let _runner_guard = runner_op_lock.lock().await;
                         display_switch_retries = display_switch_retries.saturating_add(1);
                         match streams
                             .confirm_primary_display_switch(target_display, "")
                             .await
                         {
-                            Ok(_) => settle_display_switch(
-                                DisplaySwitchAction::Confirmed,
-                                &mut pending_display_switch,
-                                &mut display_switch_retries,
-                            ),
+                            Ok(_) => {
+                                settle_display_switch(
+                                    DisplaySwitchAction::Confirmed,
+                                    &mut pending_display_switch,
+                                    &mut display_switch_retries,
+                                );
+                                if let Some(latest_neg) = drift_sync
+                                    .orchestrator
+                                    .session_negotiated_if_active_display(
+                                        drift_sync.session_id,
+                                        target_display,
+                                    )
+                                {
+                                    let msg = ControlMessage::NegotiateStream(latest_neg);
+                                    let _ = webrtc_slot.send_control_prefer_p2p(&peer, &msg).await;
+                                }
+                            }
                             Err(err) => tracing::warn!(
                                 session_id = %drift_sync.session_id,
                                 display_id = target_display,

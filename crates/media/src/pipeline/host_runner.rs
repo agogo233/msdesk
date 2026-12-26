@@ -1166,8 +1166,19 @@ struct HostLoopState {
     #[cfg(windows)]
     missing_display_fallback_used: bool,
     #[cfg(windows)]
-    pending_switch_rollback_capturer: Option<(Box<dyn ScreenCapturer>, Option<&'static str>)>,
+    pending_switch_rollback_capturer: Option<PendingSwitchRollbackCapturer>,
     capture_lease_suspended: bool,
+}
+
+/// 切屏临时切至 GDI 后暂存的原采集器及其回滚重选标记。
+///
+/// 约束：`recover_capture_failure_to_gdi` 触发前原采集器可能已经完成 `select_display(B)`，
+/// 回滚时必须根据 `needs_reselect_previous` 显式重选 `previous_display_id`，防止采集停留在 B 而状态回退为 A。
+#[cfg(windows)]
+struct PendingSwitchRollbackCapturer {
+    capturer: Box<dyn ScreenCapturer>,
+    backend_label: Option<&'static str>,
+    needs_reselect_previous: bool,
 }
 
 impl HostLoopState {
@@ -1257,6 +1268,45 @@ impl HostLoopState {
         }
     }
 
+    /// 恢复切屏暂存的原采集器；若暂存前原采集器可能已切向目标屏，必须显式重选 `previous_display_id`。
+    #[cfg(windows)]
+    fn restore_pending_switch_rollback_capturer(
+        &mut self,
+        saved: PendingSwitchRollbackCapturer,
+        previous_display_id: u16,
+    ) {
+        self.capturer = saved.capturer;
+        *self
+            .capture_backend_label
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = saved.backend_label;
+        if saved.needs_reselect_previous
+            && let Err(err) = self.capturer.select_display(previous_display_id)
+        {
+            warn!(
+                display_id = previous_display_id,
+                error = %err,
+                "恢复原采集器后重选旧显示器失败"
+            );
+        }
+    }
+
+    /// 针对 GDI 后端且存在有效目标设备名时强制按 `(display_id, device_name)` 精确切屏，
+    /// 避免仅凭数字 ID 在重编号或空拓扑时误选中他屏或合成主屏。
+    fn select_display_for_switch(
+        &mut self,
+        display_id: u16,
+        #[cfg(windows)] target_device_name: Option<&str>,
+    ) -> Result<(), AppError> {
+        #[cfg(windows)]
+        if self.capturer.backend_label() == Some("GDI")
+            && let Some(name) = target_device_name.filter(|n| !n.trim().is_empty())
+        {
+            return self.capturer.select_display_for_device(display_id, name);
+        }
+        self.capturer.select_display(display_id)
+    }
+
     /// 在采集器确认目标拓扑后复位旧显示器状态，并返回此次确认的实际 ID。
     /// 共享 ID 仍仅由真实捕获帧发布，保留旧 `active_display_id` 的强确认语义。
     fn confirm_display_switch(&mut self, display_id: u16) -> Result<u16, AppError> {
@@ -1267,7 +1317,11 @@ impl HostLoopState {
             crate::capture::win_dxgi_enum::resolve_canonical_device_name_for_id(display_id);
         #[cfg(windows)]
         let pending_rollback = self.pending_switch_rollback_capturer.take();
-        if let Err(err) = self.capturer.select_display(display_id) {
+        if let Err(err) = self.select_display_for_switch(
+            display_id,
+            #[cfg(windows)]
+            target_device_name.as_deref(),
+        ) {
             #[cfg(windows)]
             {
                 let reselect_previous = should_reselect_previous_after_switch_error(
@@ -1281,12 +1335,11 @@ impl HostLoopState {
                 ) {
                     Ok(cap) => cap,
                     Err(switch_err) => {
-                        if let Some((prev_cap, prev_label)) = pending_rollback {
-                            self.capturer = prev_cap;
-                            *self
-                                .capture_backend_label
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner()) = prev_label;
+                        if let Some(saved) = pending_rollback {
+                            self.restore_pending_switch_rollback_capturer(
+                                saved,
+                                previous_display_id,
+                            );
                         } else if reselect_previous {
                             let _ = self.capturer.select_display(previous_display_id);
                         }
@@ -1314,12 +1367,8 @@ impl HostLoopState {
             Ok(true) => {}
             Ok(false) => {
                 #[cfg(windows)]
-                if let Some((prev_cap, prev_label)) = pending_rollback {
-                    self.capturer = prev_cap;
-                    *self
-                        .capture_backend_label
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = prev_label;
+                if let Some(saved) = pending_rollback {
+                    self.restore_pending_switch_rollback_capturer(saved, previous_display_id);
                 }
                 return Err(AppError::InvalidState(format!(
                     "采集器未确认显示器 #{display_id}，保留原实际采集 ID"
@@ -1327,12 +1376,8 @@ impl HostLoopState {
             }
             Err(err) => {
                 #[cfg(windows)]
-                if let Some((prev_cap, prev_label)) = pending_rollback {
-                    self.capturer = prev_cap;
-                    *self
-                        .capture_backend_label
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()) = prev_label;
+                if let Some(saved) = pending_rollback {
+                    self.restore_pending_switch_rollback_capturer(saved, previous_display_id);
                 }
                 return Err(err);
             }
@@ -1367,7 +1412,11 @@ impl HostLoopState {
     ) -> Result<u16, AppError> {
         #[cfg(windows)]
         let previous_display_id = self.active_display_id;
-        if let Err(err) = self.capturer.select_display(display_id) {
+        if let Err(err) = self.select_display_for_switch(
+            display_id,
+            #[cfg(windows)]
+            target_device_name,
+        ) {
             #[cfg(windows)]
             {
                 let reselect_previous = should_reselect_previous_after_switch_error(
@@ -1393,7 +1442,11 @@ impl HostLoopState {
                     .unwrap_or_else(|p| p.into_inner());
                 let prev_cap = std::mem::replace(&mut self.capturer, gdi);
                 if self.pending_switch_rollback_capturer.is_none() {
-                    self.pending_switch_rollback_capturer = Some((prev_cap, prev_label));
+                    self.pending_switch_rollback_capturer = Some(PendingSwitchRollbackCapturer {
+                        capturer: prev_cap,
+                        backend_label: prev_label,
+                        needs_reselect_previous: reselect_previous,
+                    });
                 }
                 self.reset_display_switch_state();
                 return Ok(display_id);
@@ -1424,17 +1477,12 @@ impl HostLoopState {
     ) {
         let previous_display_id = pending.previous_display_id;
         #[cfg(windows)]
-        let restored_capturer =
-            if let Some((prev_cap, prev_label)) = self.pending_switch_rollback_capturer.take() {
-                self.capturer = prev_cap;
-                *self
-                    .capture_backend_label
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = prev_label;
-                true
-            } else {
-                false
-            };
+        let restored_capturer = if let Some(saved) = self.pending_switch_rollback_capturer.take() {
+            self.restore_pending_switch_rollback_capturer(saved, previous_display_id);
+            true
+        } else {
+            false
+        };
         #[cfg(not(windows))]
         let restored_capturer = false;
 
@@ -1807,7 +1855,12 @@ impl HostLoopState {
                         .unwrap_or_else(|p| p.into_inner());
                     let prev_cap = std::mem::replace(&mut self.capturer, Box::new(capturer));
                     if self.pending_switch_rollback_capturer.is_none() {
-                        self.pending_switch_rollback_capturer = Some((prev_cap, prev_label));
+                        self.pending_switch_rollback_capturer =
+                            Some(PendingSwitchRollbackCapturer {
+                                capturer: prev_cap,
+                                backend_label: prev_label,
+                                needs_reselect_previous: true,
+                            });
                     }
                     self.pending_display_switch = Some(pending);
                     self.reset_display_switch_state();
@@ -2379,3 +2432,7 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
     }
     state.clear_still_frame();
 }
+
+#[cfg(all(test, windows))]
+#[path = "../../tests/suites/display_switch_identity.rs"]
+mod display_switch_identity_tests;

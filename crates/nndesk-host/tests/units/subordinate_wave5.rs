@@ -3897,3 +3897,193 @@ async fn orchestrator_reconcile_active_display_rolls_back_failed_target_without_
     drop(viewer_ep);
     drop(host_ep);
 }
+
+/// Issue #65 B2 回归：使用 `Notify` 屏障将滞留在传输层中的旧回滚 `NegotiateStream(A)` 阻塞到
+/// 观看端已切换至 `C` 之后再释放，并随后下发已确认切屏的权威 `NegotiateStream(C)`，
+/// 证明观看端最终确定性地收敛到 `Some(C)`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_rollback_negotiate_is_overridden_by_ordered_confirmed_switch_negotiate() {
+    use nndesk_application::{ControlMessage, ViewerConnectRequest, ViewerSessionOrchestrator};
+    use nndesk_domain::{AccessMode, SessionId};
+    use nndesk_protocol::AuthMethod;
+
+    let orchestrator = test_orchestrator();
+    orchestrator.update_displays(vec![
+        test_descriptor(0, 1920, 1080),
+        test_descriptor(1, 1280, 720),
+        test_descriptor(2, 2560, 1440),
+    ]);
+    let now = chrono::Utc::now();
+    let pin = orchestrator
+        .rotate_temporary_pin([1, 2, 3, 4, 5, 6, 7, 8], now, 600, false)
+        .expect("pin");
+
+    let host_ep = Arc::new(
+        IrohTransportEndpoint::bind(EndpointConfig::loopback())
+            .await
+            .expect("bind host endpoint"),
+    );
+    let viewer_ep = Arc::new(
+        IrohTransportEndpoint::bind(EndpointConfig::loopback())
+            .await
+            .expect("bind viewer endpoint"),
+    );
+    let target = host_ep.local_peer_address().expect("host addr");
+    let host_id = host_ep.local_endpoint_id();
+
+    let host_clone = Arc::clone(&orchestrator);
+    let host_ep_clone = Arc::clone(&host_ep);
+    let accept_task = tokio::spawn(async move {
+        let incoming = host_ep_clone.accept().await.expect("accept");
+        host_clone
+            .handle_incoming_peer(
+                incoming,
+                now,
+                ShutdownDeadline::from_timeout(Duration::from_secs(5)),
+            )
+            .await
+            .expect("host handshake")
+    });
+
+    let viewer = ViewerSessionOrchestrator::new(
+        viewer_ep.clone(),
+        host_id,
+        None,
+        AccessMode::FullControl,
+        StreamProfile::balanced(),
+    )
+    .expect("viewer");
+    let viewer_session = viewer
+        .connect(
+            ViewerConnectRequest {
+                target,
+                device_id: None,
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::balanced(),
+                auth_method: AuthMethod::TemporaryPin,
+                credential: pin.code().as_bytes().to_vec(),
+                capabilities: CodecCapabilities::baseline(),
+                client_name: "viewer-b2-barrier".to_owned(),
+                client_os: DeviceOs::Windows,
+            },
+            ShutdownDeadline::from_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .expect("viewer connect");
+    let record = accept_task.await.expect("accept task");
+    let sid = record.session_id;
+    let mut injector = NoopInputInjector;
+    let peers = loopback_peers().await;
+    let (webrtc_slot, _ctrl_rx, _dgram_rx) = crate::host_ext_handlers::WebRtcSessionSlot::new();
+
+    // 1. A(0) -> B(1) 切屏失败并回滚到 A(0)，但模拟在途回滚 NegotiateStream(0) 被网络屏障延迟。
+    orchestrator
+        .handle_control_message(
+            sid,
+            &ControlMessage::SwitchDisplay { display_id: 1 },
+            &mut injector,
+        )
+        .expect("switch to B");
+    let restored_a = orchestrator
+        .reconcile_active_display_if_matches(sid, 1, 0)
+        .expect("rollback B -> A");
+    let delayed_a_neg = orchestrator
+        .session_negotiated_if_active_display(sid, restored_a.display_id)
+        .expect("negotiated A before delay");
+    assert_eq!(delayed_a_neg.display_id, 0);
+
+    let rollback_entered = Arc::new(Notify::new());
+    let release_rollback = Arc::new(Notify::new());
+    let entered_tx = Arc::clone(&rollback_entered);
+    let release_rx = Arc::clone(&release_rollback);
+    let host_for_delayed = Arc::clone(&peers.host);
+    let slot_for_delayed = webrtc_slot.clone();
+    let delayed_send_task = tokio::spawn(async move {
+        entered_tx.notify_one();
+        release_rx.notified().await;
+        let msg = ControlMessage::NegotiateStream(delayed_a_neg);
+        slot_for_delayed
+            .send_control_prefer_p2p(&host_for_delayed, &msg)
+            .await
+            .expect("send delayed rollback NegotiateStream(A)");
+    });
+    rollback_entered.notified().await;
+
+    // 2. 在旧回滚 NegotiateStream(A) 尚未抵达观看端时，观看端切换至 C(2) 并由宿主机确认成功。
+    orchestrator
+        .handle_control_message(
+            sid,
+            &ControlMessage::SwitchDisplay { display_id: 2 },
+            &mut injector,
+        )
+        .expect("switch to C");
+    let mut optimistic_c = record.negotiated.clone();
+    optimistic_c.display_id = 2;
+    viewer
+        .update_negotiated(viewer_session.generation, optimistic_c)
+        .expect("viewer switches to C");
+    assert_eq!(viewer.snapshot().active_display_id, Some(2));
+    assert_eq!(orchestrator.active_display_id(sid), Some(2));
+
+    let authoritative_c_neg = orchestrator
+        .session_negotiated_if_active_display(sid, 2)
+        .expect("authoritative NegotiateStream(C) after confirm");
+    assert_eq!(authoritative_c_neg.display_id, 2);
+
+    // 3. 释放被屏障拦截的旧回滚 NegotiateStream(A)，随后在 runner_op_lock 下发出权威 NegotiateStream(C)。
+    release_rollback.notify_one();
+    delayed_send_task.await.expect("delayed rollback task");
+    let first_msg = tokio::time::timeout(Duration::from_secs(2), peers.viewer.recv_control())
+        .await
+        .expect("recv delayed A timeout")
+        .expect("recv delayed A err");
+    match first_msg {
+        Some(ControlMessage::NegotiateStream(neg_a)) => {
+            assert_eq!(neg_a.display_id, 0);
+            viewer
+                .update_negotiated(viewer_session.generation, neg_a)
+                .expect("viewer processes delayed A");
+            assert_eq!(viewer.snapshot().active_display_id, Some(0));
+        }
+        other => panic!("期望先收到滞后的 NegotiateStream(A=0)，实际：{other:?}"),
+    }
+
+    webrtc_slot
+        .send_control_prefer_p2p(
+            &peers.host,
+            &ControlMessage::NegotiateStream(authoritative_c_neg),
+        )
+        .await
+        .expect("send authoritative NegotiateStream(C)");
+    let second_msg = tokio::time::timeout(Duration::from_secs(2), peers.viewer.recv_control())
+        .await
+        .expect("recv authoritative C timeout")
+        .expect("recv authoritative C err");
+    match second_msg {
+        Some(ControlMessage::NegotiateStream(neg_c)) => {
+            assert_eq!(neg_c.display_id, 2);
+            viewer
+                .update_negotiated(viewer_session.generation, neg_c)
+                .expect("viewer converges to authoritative C");
+        }
+        other => panic!("期望后收到权威 NegotiateStream(C=2)，实际：{other:?}"),
+    }
+    assert_eq!(
+        viewer.snapshot().active_display_id,
+        Some(2),
+        "权威 NegotiateStream(C) 到达后观看端必须确定性收敛到 C(2)"
+    );
+    assert_eq!(orchestrator.active_display_id(sid), Some(2));
+    assert_ne!(sid, SessionId::new());
+
+    peers.close().await;
+    let _ = orchestrator
+        .disconnect_session(
+            sid,
+            "done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await;
+    drop(viewer_ep);
+    drop(host_ep);
+}
