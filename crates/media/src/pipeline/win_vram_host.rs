@@ -49,6 +49,8 @@ use crate::{
     },
 };
 use state::{StillFrameCache, VramDrainOutcome, VramLoopState};
+#[cfg(test)]
+pub(crate) use state::{VramRollbackOutcome, apply_vram_rollback_outcome};
 
 impl HostMediaRunner {
     /// 启动基于 Media Foundation 硬件 MFT 的 Windows 纯显存（VRAM）零拷贝采集 + 硬编管线运行器。
@@ -387,6 +389,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
         missing_display_retry_since: None,
         missing_display_fallback_used: false,
         capture_lease_suspended: false,
+        capture_suspended_after_rollback_failure: false,
     };
     let ctx = VramHandoffCtx {
         config: ctx.config,
@@ -478,6 +481,16 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
             state.arm_idr_reencode();
         }
         was_budget_paused = false;
+        if state.capture_suspended_after_rollback_failure {
+            state.counters.record_capture_access_lost();
+            sleep_for_frame_pacing(
+                Instant::now(),
+                Duration::from_millis(25),
+                &ctx.stop_flag,
+                &ctx.cmd_rx,
+            );
+            continue;
+        }
         let tick_start = Instant::now();
         let backpressured = ctx.config.is_backpressured();
         let capture_result = state

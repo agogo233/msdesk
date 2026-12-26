@@ -401,3 +401,73 @@ fn win_gdi_explicit_id_rejects_synthetic_primary_and_new_for_device_enforces_ide
         ));
     }
 }
+
+/// B3.1 回归：`resolve_selected_gdi_geometry` 仅按大小写不敏感、去空白后的 `DeviceName` 匹配，
+/// 原显示器 B 失联且新屏 C 复用其数字 ID 时绝不误用 C 的几何；合法重编号时同步返回新 ID。
+#[cfg(windows)]
+#[test]
+fn resolve_selected_gdi_geometry_matches_strictly_by_device_name() {
+    use nndesk_media::capture::win_gdi::resolve_selected_gdi_geometry;
+
+    let monitor_c_reusing_id = DisplayInfo {
+        id: 1,
+        name: r"\\.\DISPLAY3".to_owned(),
+        x: 3840,
+        y: 0,
+        width: 2560,
+        height: 1440,
+        ..DisplayInfo::default()
+    };
+
+    // 1. B 消失且 queried=None，即使 C 复用了 B 的数字 ID(1) 也必须返回 None
+    assert_eq!(
+        resolve_selected_gdi_geometry(
+            r"\\.\DISPLAY2",
+            None,
+            std::slice::from_ref(&monitor_c_reusing_id),
+        ),
+        None
+    );
+
+    // 2. B 仍在线但发生合法重编号与几何变化（允许大小写与首尾空白差异）
+    let monitor_b_renumbered = DisplayInfo {
+        id: 0,
+        name: r"  \\.\DISPLAY2  ".to_owned(),
+        x: 1920,
+        y: 120,
+        width: 1280,
+        height: 720,
+        ..DisplayInfo::default()
+    };
+    assert_eq!(
+        resolve_selected_gdi_geometry(
+            r"  \\.\display2 ",
+            None,
+            &[monitor_c_reusing_id, monitor_b_renumbered.clone()],
+        ),
+        Some((Some(0), 1920, 120, 1280, 720))
+    );
+
+    // 3. queried=Some(...) 时优先采用 queried 几何，同时带上按设备名匹配的合法重编号 ID
+    assert_eq!(
+        resolve_selected_gdi_geometry(
+            r"\\.\display2",
+            Some((100, 200, 1600, 900)),
+            &[monitor_b_renumbered],
+        ),
+        Some((Some(0), 100, 200, 1600, 900))
+    );
+
+    // 4. queried=Some(...) 但真实拓扑暂未包含同设备名时保留 queried 几何且 ID 为 None
+    assert_eq!(
+        resolve_selected_gdi_geometry(r"\\.\DISPLAY2", Some((0, 0, 800, 600)), &[]),
+        Some((None, 0, 0, 800, 600))
+    );
+
+    // 5. 空/空白设备名必须直接返回 None
+    assert_eq!(
+        resolve_selected_gdi_geometry("   ", Some((0, 0, 1920, 1080)), &[]),
+        None
+    );
+    assert_eq!(resolve_selected_gdi_geometry("", None, &[]), None);
+}

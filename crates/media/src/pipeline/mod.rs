@@ -203,6 +203,9 @@ pub(crate) struct PendingDisplaySwitch {
     pub(crate) target_display_id: u16,
     #[cfg(windows)]
     pub(crate) target_device_name: Option<String>,
+    /// 发起切屏前原采集器绑定的真实 Windows `DeviceName`，供回滚时在 GDI 后端按身份精确重选。
+    #[cfg(windows)]
+    pub(crate) previous_device_name: Option<String>,
     pub(crate) reply: crossbeam_channel::Sender<(u64, Result<u16, AppError>)>,
     /// 发起切换前最后一个真实帧确认的显示器，超时后必须恢复到该 ID。
     pub(crate) previous_display_id: u16,

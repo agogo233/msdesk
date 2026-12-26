@@ -228,6 +228,18 @@ pub(super) fn dispatch_authorized_side_effects(
             let c_switch = Arc::clone(ctx);
             tokio::spawn(async move {
                 let _runner_guard = c_switch.runner_op_lock.lock().await;
+                if c_switch
+                    .orchestrator
+                    .session_negotiated_if_active_display(c_switch.session_id, display_id)
+                    .is_none()
+                {
+                    tracing::debug!(
+                        session_id = %c_switch.session_id,
+                        display_id,
+                        "桌面被控端显式切屏获得 runner_op_lock 前已被更新目标取代或会话已结束，跳过物理切屏"
+                    );
+                    return;
+                }
                 c_switch
                     .subordinate_runners
                     .unsubscribe_display(display_id)
@@ -237,10 +249,13 @@ pub(super) fn dispatch_authorized_side_effects(
                     .confirm_primary_display_switch(display_id, c_switch.capture_backend)
                     .await
                 {
-                    Ok(_) => {
-                        if let Some(latest_neg) = c_switch
-                            .orchestrator
-                            .session_negotiated_if_active_display(c_switch.session_id, display_id)
+                    Ok(actual_display_id) => {
+                        if let Some(latest_neg) =
+                            c_switch.orchestrator.confirm_active_display_if_matches(
+                                c_switch.session_id,
+                                display_id,
+                                actual_display_id,
+                            )
                         {
                             let msg = ControlMessage::NegotiateStream(latest_neg);
                             let _ = c_switch

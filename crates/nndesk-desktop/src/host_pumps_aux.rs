@@ -1034,8 +1034,18 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                     };
                     if let Some(confirmed_display) = confirmed_display_to_publish {
                         let _runner_guard = runner_op_lock.lock().await;
-                        if let Some(latest_neg) = orchestrator
-                            .session_negotiated_if_active_display(session_id, confirmed_display)
+                        let actual_display_id = runner_abr
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .map(HostMediaRunner::active_display_id);
+                        if let Some(actual_display_id) = actual_display_id
+                            && let Some(latest_neg) = orchestrator
+                                .confirm_active_display_if_matches(
+                                    session_id,
+                                    confirmed_display,
+                                    actual_display_id,
+                                )
                         {
                             let msg = ControlMessage::NegotiateStream(latest_neg);
                             let _ = webrtc_slot.send_control_prefer_p2p(&peer_abr, &msg).await;
@@ -1083,31 +1093,79 @@ pub(crate) fn spawn_abr_loop_task(args: AbrLoopArgs) -> JoinHandle<()> {
                     }
                     if let Some(target_display) = switch_to_confirm {
                         let _runner_guard = runner_op_lock.lock().await;
-                        display_switch_retries = display_switch_retries.saturating_add(1);
-                        match streams.confirm_primary_display_switch(target_display, "").await {
-                            Ok(_) => {
+                        if orchestrator
+                            .session_negotiated_if_active_display(session_id, target_display)
+                            .is_none()
+                        {
+                            if pending_display_switch == Some(target_display) {
+                                pending_display_switch = None;
+                                display_switch_retries = 0;
+                            }
+                            debug!(
+                                session_id = %session_id,
+                                display_id = target_display,
+                                "桌面被控端 ABR 切屏获得 runner_op_lock 前已被取代或会话已结束，跳过物理切屏"
+                            );
+                        } else {
+                            let current_runner_display = runner_abr
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .as_ref()
+                                .map(HostMediaRunner::active_display_id);
+                            if current_runner_display == Some(target_display)
+                                && !streams.primary_cursor_route_needs_recovery(target_display)
+                            {
                                 settle_display_switch(
                                     DisplaySwitchAction::Confirmed,
                                     &mut pending_display_switch,
                                     &mut display_switch_retries,
                                 );
                                 if let Some(latest_neg) = orchestrator
-                                    .session_negotiated_if_active_display(
+                                    .confirm_active_display_if_matches(
                                         session_id,
+                                        target_display,
                                         target_display,
                                     )
                                 {
                                     let msg = ControlMessage::NegotiateStream(latest_neg);
-                                    let _ = webrtc_slot.send_control_prefer_p2p(&peer_abr, &msg).await;
+                                    let _ = webrtc_slot
+                                        .send_control_prefer_p2p(&peer_abr, &msg)
+                                        .await;
+                                }
+                            } else {
+                                display_switch_retries = display_switch_retries.saturating_add(1);
+                                match streams
+                                    .confirm_primary_display_switch(target_display, "")
+                                    .await
+                                {
+                                    Ok(actual_display_id) => {
+                                        settle_display_switch(
+                                            DisplaySwitchAction::Confirmed,
+                                            &mut pending_display_switch,
+                                            &mut display_switch_retries,
+                                        );
+                                        if let Some(latest_neg) = orchestrator
+                                            .confirm_active_display_if_matches(
+                                                session_id,
+                                                target_display,
+                                                actual_display_id,
+                                            )
+                                        {
+                                            let msg = ControlMessage::NegotiateStream(latest_neg);
+                                            let _ = webrtc_slot
+                                                .send_control_prefer_p2p(&peer_abr, &msg)
+                                                .await;
+                                        }
+                                    }
+                                    Err(err) => tracing::warn!(
+                                        session_id = %session_id,
+                                        display_id = target_display,
+                                        attempt = display_switch_retries,
+                                        max_retries = MAX_DISPLAY_SWITCH_RETRIES,
+                                        "被控端确认切屏失败，保留待确认状态：{err}"
+                                    ),
                                 }
                             }
-                            Err(err) => tracing::warn!(
-                                session_id = %session_id,
-                                display_id = target_display,
-                                attempt = display_switch_retries,
-                                max_retries = MAX_DISPLAY_SWITCH_RETRIES,
-                                "被控端确认切屏失败，保留待确认状态：{err}"
-                            ),
                         }
                     }
                     let resync_requested = injector

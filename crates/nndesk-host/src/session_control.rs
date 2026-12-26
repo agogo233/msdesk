@@ -10,6 +10,8 @@ mod guard_ops;
 mod proactive_push;
 
 use dispatch::dispatch_authorized_control_side_effects;
+#[cfg(test)]
+pub(crate) use dispatch::{ExplicitSwitchArgs, run_locked_explicit_display_switch};
 pub(crate) use guard_ops::{
     ClipboardTxArgs, SessionControlState, enforce_software_codec_clamp,
     restore_system_control_bounded, spawn_clipboard_tx_task,

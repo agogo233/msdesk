@@ -502,6 +502,107 @@ pub(super) struct AbrTaskArgs {
     pub cancel: CancellationToken,
 }
 
+/// ABR `switch_to_confirm` 锁定执行依赖包，供主循环与回归测试复用同一套生产锁序。
+pub(crate) struct AbrSwitchConfirmArgs<'a> {
+    pub(crate) runner_op_lock: &'a tokio::sync::Mutex<()>,
+    pub(crate) orchestrator: &'a HostSessionOrchestrator,
+    pub(crate) session_id: SessionId,
+    pub(crate) media_runner: &'a Mutex<Option<HostMediaRunner>>,
+    pub(crate) streams: &'a SubordinateDisplayMap,
+    pub(crate) webrtc_slot: &'a crate::host_ext_handlers::WebRtcSessionSlot,
+    pub(crate) peer: &'a Arc<IrohPeerTransport>,
+}
+
+/// 在持有 `runner_op_lock` 下复核目标有效性后执行 ABR 确认切屏。
+///
+/// 约束：获取锁后若编排器目标已变更为其他屏或会话已结束，立即跳过物理切屏并仅清理匹配的 `pending_display_switch`；
+/// 若当前运行器已在目标屏且光标路由无需恢复，直接提交确认而不重复下发；否则消费真实返回的 `actual_display_id`。
+pub(crate) async fn run_locked_abr_display_switch_confirm(
+    args: AbrSwitchConfirmArgs<'_>,
+    target_display: u16,
+    pending_display_switch: &mut Option<u16>,
+    display_switch_retries: &mut u8,
+) {
+    let _runner_guard = args.runner_op_lock.lock().await;
+    if args
+        .orchestrator
+        .session_negotiated_if_active_display(args.session_id, target_display)
+        .is_none()
+    {
+        if *pending_display_switch == Some(target_display) {
+            *pending_display_switch = None;
+            *display_switch_retries = 0;
+        }
+        debug!(
+            session_id = %args.session_id,
+            display_id = target_display,
+            "无头被控端 ABR 切屏获得 runner_op_lock 前已被取代或会话已结束，跳过物理切屏"
+        );
+        return;
+    }
+    let current_runner_display = args
+        .media_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map(HostMediaRunner::active_display_id);
+    if current_runner_display == Some(target_display)
+        && !args
+            .streams
+            .primary_cursor_route_needs_recovery(target_display)
+    {
+        settle_display_switch(
+            DisplaySwitchAction::Confirmed,
+            pending_display_switch,
+            display_switch_retries,
+        );
+        if let Some(latest_neg) = args.orchestrator.confirm_active_display_if_matches(
+            args.session_id,
+            target_display,
+            target_display,
+        ) {
+            let msg = ControlMessage::NegotiateStream(latest_neg);
+            let _ = args
+                .webrtc_slot
+                .send_control_prefer_p2p(args.peer, &msg)
+                .await;
+        }
+        return;
+    }
+    *display_switch_retries = display_switch_retries.saturating_add(1);
+    match args
+        .streams
+        .confirm_primary_display_switch(target_display, "")
+        .await
+    {
+        Ok(actual_display_id) => {
+            settle_display_switch(
+                DisplaySwitchAction::Confirmed,
+                pending_display_switch,
+                display_switch_retries,
+            );
+            if let Some(latest_neg) = args.orchestrator.confirm_active_display_if_matches(
+                args.session_id,
+                target_display,
+                actual_display_id,
+            ) {
+                let msg = ControlMessage::NegotiateStream(latest_neg);
+                let _ = args
+                    .webrtc_slot
+                    .send_control_prefer_p2p(args.peer, &msg)
+                    .await;
+            }
+        }
+        Err(err) => tracing::warn!(
+            session_id = %args.session_id,
+            display_id = target_display,
+            attempt = *display_switch_retries,
+            max_retries = MAX_DISPLAY_SWITCH_RETRIES,
+            "无头被控端确认切屏失败，保留待确认状态：{err}"
+        ),
+    }
+}
+
 /// 复用 250ms ABR 循环重试拓扑探测，保留漂移设备身份，避免旧帧阻塞拔屏后的输入恢复。
 ///
 /// 设计约束：启动、切屏及每次码率决策落地后，均通过 `rebalance_with_peer` 将编码端
@@ -642,12 +743,19 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                     };
                     if let Some(confirmed_display) = confirmed_display_to_publish {
                         let _runner_guard = runner_op_lock.lock().await;
-                        if let Some(latest_neg) = drift_sync
-                            .orchestrator
-                            .session_negotiated_if_active_display(
-                                drift_sync.session_id,
-                                confirmed_display,
-                            )
+                        let actual_display_id = media_runner
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            .map(HostMediaRunner::active_display_id);
+                        if let Some(actual_display_id) = actual_display_id
+                            && let Some(latest_neg) = drift_sync
+                                .orchestrator
+                                .confirm_active_display_if_matches(
+                                    drift_sync.session_id,
+                                    confirmed_display,
+                                    actual_display_id,
+                                )
                         {
                             let msg = ControlMessage::NegotiateStream(latest_neg);
                             let _ = webrtc_slot.send_control_prefer_p2p(&peer, &msg).await;
@@ -696,37 +804,21 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                         }
                     }
                     if let Some(target_display) = switch_to_confirm {
-                        let _runner_guard = runner_op_lock.lock().await;
-                        display_switch_retries = display_switch_retries.saturating_add(1);
-                        match streams
-                            .confirm_primary_display_switch(target_display, "")
-                            .await
-                        {
-                            Ok(_) => {
-                                settle_display_switch(
-                                    DisplaySwitchAction::Confirmed,
-                                    &mut pending_display_switch,
-                                    &mut display_switch_retries,
-                                );
-                                if let Some(latest_neg) = drift_sync
-                                    .orchestrator
-                                    .session_negotiated_if_active_display(
-                                        drift_sync.session_id,
-                                        target_display,
-                                    )
-                                {
-                                    let msg = ControlMessage::NegotiateStream(latest_neg);
-                                    let _ = webrtc_slot.send_control_prefer_p2p(&peer, &msg).await;
-                                }
-                            }
-                            Err(err) => tracing::warn!(
-                                session_id = %drift_sync.session_id,
-                                display_id = target_display,
-                                attempt = display_switch_retries,
-                                max_retries = MAX_DISPLAY_SWITCH_RETRIES,
-                                "无头被控端确认切屏失败，保留待确认状态：{err}"
-                            ),
-                        }
+                        run_locked_abr_display_switch_confirm(
+                            AbrSwitchConfirmArgs {
+                                runner_op_lock: &runner_op_lock,
+                                orchestrator: &drift_sync.orchestrator,
+                                session_id: drift_sync.session_id,
+                                media_runner: &media_runner,
+                                streams: &streams,
+                                webrtc_slot: &webrtc_slot,
+                                peer: &peer,
+                            },
+                            target_display,
+                            &mut pending_display_switch,
+                            &mut display_switch_retries,
+                        )
+                        .await;
                     }
                     let resync_requested = drift_sync
                         .injector

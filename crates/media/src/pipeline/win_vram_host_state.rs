@@ -108,6 +108,61 @@ pub(crate) struct VramLoopState {
     pub(crate) missing_display_retry_since: Option<Instant>,
     pub(crate) missing_display_fallback_used: bool,
     pub(crate) capture_lease_suspended: bool,
+    /// 回滚恢复原显示器失败后置位，挂起采集输出直到后续显式切屏成功。
+    pub(crate) capture_suspended_after_rollback_failure: bool,
+}
+
+/// VRAM 确认切屏回滚后的纯状态转移结果，便于在无 DXGI 实机的环境下单元测试 fail-safe 不变量。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum VramRollbackOutcome {
+    Restored {
+        display_id: u16,
+    },
+    Suspended {
+        previous_display_id: u16,
+        error: String,
+    },
+}
+
+/// 执行 VRAM 切屏回滚的状态转移决策：仅在 `restore_result` 为 `Ok(())` 时发布 `previous_display_id`
+/// 并保持采集运行；任何恢复错误都置位挂起标志且绝不覆写 `active_display_id` 或声称“已恢复显示器”。
+pub(crate) fn apply_vram_rollback_outcome(
+    restore_result: Result<(), AppError>,
+    previous_display_id: u16,
+    active_display_id: &AtomicU16,
+    capture_suspended_after_rollback_failure: &mut bool,
+    notify_caller: bool,
+) -> (VramRollbackOutcome, Option<AppError>) {
+    match restore_result {
+        Ok(()) => {
+            *capture_suspended_after_rollback_failure = false;
+            active_display_id.store(previous_display_id, Ordering::Release);
+            let err = notify_caller.then(|| {
+                AppError::Timeout(format!("确认切屏超时，已恢复显示器 #{previous_display_id}"))
+            });
+            (
+                VramRollbackOutcome::Restored {
+                    display_id: previous_display_id,
+                },
+                err,
+            )
+        }
+        Err(restore_err) => {
+            *capture_suspended_after_rollback_failure = true;
+            let err = notify_caller.then(|| {
+                AppError::InvalidState(format!(
+                    "确认切屏回滚失败，无法恢复原显示器 #{previous_display_id}：{restore_err}"
+                ))
+            });
+            (
+                VramRollbackOutcome::Suspended {
+                    previous_display_id,
+                    error: restore_err.to_string(),
+                },
+                err,
+            )
+        }
+    }
 }
 
 impl VramLoopState {
@@ -139,6 +194,7 @@ impl VramLoopState {
     /// 确认 VRAM 切屏并复位旧光标与纹理状态，返回采集器实际选中的显示器 ID。
     pub(crate) fn confirm_display_switch(&mut self, display_id: u16) -> Result<u16, AppError> {
         self.capturer.select_display(display_id)?;
+        self.capture_suspended_after_rollback_failure = false;
         let actual = self.capturer.selected_display_info().id;
         self.reset_display_switch_state();
         Ok(actual)
@@ -148,6 +204,7 @@ impl VramLoopState {
     /// 若目标为合法 `GdiOnly` 或 DXGI 复制不支持，返回 `Err` 交由调用方精确构造 GDI 交接（绝不回落主屏）。
     fn prepare_confirmed_display_switch(&mut self, display_id: u16) -> Result<u16, AppError> {
         self.capturer.select_display(display_id)?;
+        self.capture_suspended_after_rollback_failure = false;
         self.reset_display_switch_state();
         Ok(display_id)
     }
@@ -188,26 +245,28 @@ impl VramLoopState {
         }
     }
 
-    /// 超时或回复失败时恢复上次真实确认的显示器及共享路由 ID。
+    /// 超时或回复失败时恢复上次真实确认的显示器及共享路由 ID；恢复失败时挂起采集且绝不覆写共享 ID。
     fn rollback_display_switch(&mut self, pending: PendingDisplaySwitch, notify_caller: bool) {
         let previous_display_id = pending.previous_display_id;
-        if let Err(err) = self.capturer.select_display(previous_display_id) {
+        let restore_result = self.capturer.select_display(previous_display_id);
+        let (outcome, reply_err) = apply_vram_rollback_outcome(
+            restore_result,
+            previous_display_id,
+            &self.active_display_id,
+            &mut self.capture_suspended_after_rollback_failure,
+            notify_caller,
+        );
+        if let VramRollbackOutcome::Suspended { error, .. } = outcome {
             warn!(
                 display_id = previous_display_id,
-                error = %err,
-                "VRAM 确认切屏回滚时恢复旧采集显示器失败"
+                error = %error,
+                "VRAM 确认切屏回滚时恢复旧采集显示器失败，挂起采集等待后续显式切屏"
             );
+            self.counters.record_capture_access_lost();
         }
-        self.active_display_id
-            .store(previous_display_id, Ordering::Release);
         self.reset_display_switch_state();
-        if notify_caller {
-            let _ = pending.reply.try_send((
-                pending.command_id,
-                Err(AppError::Timeout(format!(
-                    "确认切屏超时，已恢复显示器 #{previous_display_id}"
-                ))),
-            ));
+        if let Some(err) = reply_err {
+            let _ = pending.reply.try_send((pending.command_id, Err(err)));
         }
     }
 
@@ -698,6 +757,10 @@ impl VramLoopState {
                     self.missing_display_retries = 0;
                     self.missing_display_retry_since = None;
                     let previous_display_id = self.active_display_id.load(Ordering::Acquire);
+                    let previous_device_name = self
+                        .capturer
+                        .active_display_device_name()
+                        .map(str::to_owned);
                     let target_device_name =
                         crate::capture::win_dxgi_enum::resolve_canonical_device_name_for_id(
                             display_id,
@@ -720,6 +783,7 @@ impl VramLoopState {
                             command_id,
                             target_display_id: display_id,
                             target_device_name,
+                            previous_device_name,
                             reply,
                             previous_display_id,
                             deadline,
@@ -745,6 +809,7 @@ impl VramLoopState {
                         command_id,
                         target_display_id: display_id,
                         target_device_name,
+                        previous_device_name,
                         reply,
                         previous_display_id,
                         deadline,

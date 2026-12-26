@@ -465,6 +465,8 @@ pub struct WinGdiScreenCapturer {
     surface: Option<PersistentDibSurface>,
     last_raw_frame: Vec<u8>,
     last_geometry_check_at: Instant,
+    /// 当前绑定设备名在最近一次拓扑刷新中缺失；置位期间跳过 `BitBlt` 并返回 `AccessLost`，绝不回落按 ID 绑他屏。
+    selected_device_missing: bool,
 }
 
 // SAFETY: `WinGdiScreenCapturer` 仅由单一专用采集 OS 线程独占持有，不在多线程间共享 GDI 句柄。
@@ -523,6 +525,30 @@ pub fn select_gdi_display_for_device(
         .ok_or_else(|| AppError::NotFound(format!("未找到 GDI 显示器 #{display_id} ({trimmed})")))
 }
 
+/// 仅按大小写不敏感、去空白后的 Windows `DeviceName` 解析 GDI 采集目标的实时几何与可选重编号 ID。
+///
+/// 约束：
+/// - **严禁**按数字 ID 回落匹配，防止原显示器 B 失联后误采复用该 ID 的显示器 C；
+/// - `selected_name` 为空或空白时返回 `None`；
+/// - `queried` 存在时优先采用其几何，并附带真实拓扑中同设备名的 `id`（允许合法重编号）。
+pub fn resolve_selected_gdi_geometry(
+    selected_name: &str,
+    queried: Option<(i32, i32, u32, u32)>,
+    real_displays: &[DisplayInfo],
+) -> Option<(Option<u16>, i32, i32, u32, u32)> {
+    let selected_trimmed = selected_name.trim();
+    if selected_trimmed.is_empty() {
+        return None;
+    }
+    let matched = real_displays
+        .iter()
+        .find(|d| d.name.trim().eq_ignore_ascii_case(selected_trimmed));
+    match queried {
+        Some((x, y, width, height)) => Some((matched.map(|d| d.id), x, y, width, height)),
+        None => matched.map(|d| (Some(d.id), d.x, d.y, d.width, d.height)),
+    }
+}
+
 impl WinGdiScreenCapturer {
     /// 创建并绑定指定显示器（`None` 表示主显示器）的 GDI 降级屏幕采集器。
     ///
@@ -548,6 +574,7 @@ impl WinGdiScreenCapturer {
             surface: None,
             last_raw_frame: Vec::new(),
             last_geometry_check_at: Instant::now(),
+            selected_device_missing: false,
         })
     }
 
@@ -582,6 +609,7 @@ impl WinGdiScreenCapturer {
             surface: None,
             last_raw_frame: Vec::new(),
             last_geometry_check_at: Instant::now(),
+            selected_device_missing: false,
         })
     }
 
@@ -590,23 +618,42 @@ impl WinGdiScreenCapturer {
         self.selected_display.id
     }
 
-    /// 轻量刷新当前绑定显示器的实时坐标与分辨率，远端改分辨率时自动清理旧表面与静屏缓存。
-    fn refresh_selected_geometry_if_due(&mut self, force: bool) {
-        if !force && self.last_geometry_check_at.elapsed() < GDI_GEOMETRY_REFRESH_INTERVAL {
-            return;
+    /// 仅按设备名身份轻量刷新当前绑定显示器的实时坐标、分辨率与重编号 ID；
+    /// 目标设备缺失时置位 `selected_device_missing` 并清理旧表面返回 `false`，绝不按数字 ID 回落他屏。
+    fn refresh_selected_geometry_if_due(&mut self, force: bool) -> bool {
+        if !force
+            && !self.selected_device_missing
+            && self.last_geometry_check_at.elapsed() < GDI_GEOMETRY_REFRESH_INTERVAL
+        {
+            return true;
         }
         self.last_geometry_check_at = Instant::now();
-        let updated = query_gdi_device_geometry(&self.selected_display.name).or_else(|| {
-            resolve_available_displays()
-                .into_iter()
-                .find(|d| d.id == self.selected_display.id)
-                .map(|d| (d.x, d.y, d.width, d.height))
-        });
-        if let Some((x, y, width, height)) = updated
-            && (self.selected_display.x != x
-                || self.selected_display.y != y
-                || self.selected_display.width != width
-                || self.selected_display.height != height)
+        let queried = query_gdi_device_geometry(&self.selected_display.name);
+        let real_displays = enumerate_real_windows_displays().unwrap_or_default();
+        let Some((maybe_id, x, y, width, height)) =
+            resolve_selected_gdi_geometry(&self.selected_display.name, queried, &real_displays)
+        else {
+            self.selected_device_missing = true;
+            self.surface = None;
+            self.last_raw_frame.clear();
+            return false;
+        };
+        self.selected_device_missing = false;
+        if let Some(new_id) = maybe_id
+            && self.selected_display.id != new_id
+        {
+            debug!(
+                device_name = %self.selected_display.name,
+                old_id = self.selected_display.id,
+                new_id,
+                "GDI 采集器按设备名同步合法重编号后的显示器 ID"
+            );
+            self.selected_display.id = new_id;
+        }
+        if self.selected_display.x != x
+            || self.selected_display.y != y
+            || self.selected_display.width != width
+            || self.selected_display.height != height
         {
             debug!(
                 display_id = self.selected_display.id,
@@ -623,6 +670,7 @@ impl WinGdiScreenCapturer {
             self.surface = None;
             self.last_raw_frame.clear();
         }
+        true
     }
 
     /// 确保已存在匹配目标尺寸的持久化 DIBSection，尺寸变化时安全重建。
@@ -666,6 +714,7 @@ impl ScreenCapturer for WinGdiScreenCapturer {
         self.surface = None;
         self.last_raw_frame.clear();
         self.last_geometry_check_at = Instant::now();
+        self.selected_device_missing = false;
         Ok(())
     }
 
@@ -681,12 +730,16 @@ impl ScreenCapturer for WinGdiScreenCapturer {
         self.surface = None;
         self.last_raw_frame.clear();
         self.last_geometry_check_at = Instant::now();
+        self.selected_device_missing = false;
         Ok(())
     }
 
     fn capture_next(&mut self, timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
         let _ = sync_current_thread_to_input_desktop();
-        self.refresh_selected_geometry_if_due(false);
+        if !self.refresh_selected_geometry_if_due(false) {
+            thread::sleep(Duration::from_millis(25));
+            return Ok(CaptureOutcome::AccessLost);
+        }
 
         // SAFETY: 只读获取整个虚拟桌面设备上下文，并由 `ScreenDcGuard` 确保释放。
         let screen_dc = unsafe { GetDC(None) };
@@ -729,7 +782,7 @@ impl ScreenCapturer for WinGdiScreenCapturer {
             .is_ok()
         };
         if !blt_ok {
-            self.refresh_selected_geometry_if_due(true);
+            let _ = self.refresh_selected_geometry_if_due(true);
             thread::sleep(Duration::from_millis(25));
             return Ok(CaptureOutcome::AccessLost);
         }

@@ -145,6 +145,31 @@ fn rollback_media_profile_transaction_entry(
 }
 
 impl HostSessionOrchestrator {
+    /// 仅当编排器逻辑 `active_display_id` 仍等于 `requested_display_id` 时，原子提交采集端真实确认的
+    /// `actual_display_id`（允许合法物理重编号，同时拦截已被新切屏取代的迟到确认），
+    /// 并确保返回的权威 `StreamNegotiation.display_id` 严格等于 `actual_display_id`。
+    pub fn confirm_active_display_if_matches(
+        &self,
+        session_id: SessionId,
+        requested_display_id: u16,
+        actual_display_id: u16,
+    ) -> Option<StreamNegotiation> {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let host_caps = guard.config.capabilities.clone();
+        let displays_snapshot = guard.config.displays.clone();
+        let entry = guard.sessions.get_mut(&session_id)?;
+        if entry.record.active_display_id != requested_display_id {
+            return None;
+        }
+        if actual_display_id != requested_display_id
+            || entry.record.negotiated.display_id != actual_display_id
+        {
+            entry.record.active_display_id = actual_display_id;
+            recompute_session_negotiation(entry, None, &host_caps, &displays_snapshot, None);
+        }
+        Some(entry.record.negotiated.clone())
+    }
+
     /// 仅当编排器逻辑 `active_display_id` 仍停留在失败目标上时，将其回退至采集线程实际仍在抓取的
     /// `actual_display_id` 并重算会话协商参数，返回回退后的权威 `StreamNegotiation` 供宿主同步告知观看端。
     ///

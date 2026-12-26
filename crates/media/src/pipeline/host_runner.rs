@@ -1168,17 +1168,21 @@ struct HostLoopState {
     #[cfg(windows)]
     pending_switch_rollback_capturer: Option<PendingSwitchRollbackCapturer>,
     capture_lease_suspended: bool,
+    /// 回滚恢复原显示器失败后置位，挂起采集输出直到后续显式切屏成功。
+    capture_suspended_after_rollback_failure: bool,
 }
 
 /// 切屏临时切至 GDI 后暂存的原采集器及其回滚重选标记。
 ///
 /// 约束：`recover_capture_failure_to_gdi` 触发前原采集器可能已经完成 `select_display(B)`，
-/// 回滚时必须根据 `needs_reselect_previous` 显式重选 `previous_display_id`，防止采集停留在 B 而状态回退为 A。
+/// 回滚时必须根据 `needs_reselect_previous` 显式重选 `previous_display_id`（Windows GDI 同时携带原 `DeviceName`），
+/// 防止采集停留在 B 而状态回退为 A。
 #[cfg(windows)]
 struct PendingSwitchRollbackCapturer {
     capturer: Box<dyn ScreenCapturer>,
     backend_label: Option<&'static str>,
     needs_reselect_previous: bool,
+    previous_device_name: Option<String>,
 }
 
 impl HostLoopState {
@@ -1268,27 +1272,48 @@ impl HostLoopState {
         }
     }
 
-    /// 恢复切屏暂存的原采集器；若暂存前原采集器可能已切向目标屏，必须显式重选 `previous_display_id`。
+    /// 恢复切屏暂存的原采集器；若暂存前原采集器可能已切向目标屏，必须显式重选 `previous_display_id`
+    /// （Windows GDI 同时传递原 `DeviceName`），并将重选错误向上传播以触发安全挂起。
     #[cfg(windows)]
     fn restore_pending_switch_rollback_capturer(
         &mut self,
         saved: PendingSwitchRollbackCapturer,
         previous_display_id: u16,
-    ) {
+    ) -> Result<(), AppError> {
         self.capturer = saved.capturer;
         *self
             .capture_backend_label
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = saved.backend_label;
-        if saved.needs_reselect_previous
-            && let Err(err) = self.capturer.select_display(previous_display_id)
-        {
-            warn!(
-                display_id = previous_display_id,
-                error = %err,
-                "恢复原采集器后重选旧显示器失败"
-            );
+        if saved.needs_reselect_previous {
+            self.select_display_for_switch(
+                previous_display_id,
+                saved.previous_device_name.as_deref(),
+            )?;
         }
+        Ok(())
+    }
+
+    /// 切屏回滚恢复原显示器失败时置位挂起标志、记录失活计数并复位切屏瞬态，返回包含失败上下文的错误。
+    #[cfg(windows)]
+    fn suspend_after_rollback_restore_failure(
+        &mut self,
+        previous_display_id: u16,
+        context: &str,
+        restore_err: &AppError,
+    ) -> AppError {
+        warn!(
+            display_id = previous_display_id,
+            context,
+            error = %restore_err,
+            "切屏回滚恢复原显示器失败，挂起采集等待后续显式切屏"
+        );
+        self.capture_suspended_after_rollback_failure = true;
+        self.counters.record_capture_access_lost();
+        self.reset_display_switch_state();
+        AppError::InvalidState(format!(
+            "{context}，且无法恢复原显示器 #{previous_display_id}：{restore_err}"
+        ))
     }
 
     /// 针对 GDI 后端且存在有效目标设备名时强制按 `(display_id, device_name)` 精确切屏，
@@ -1336,10 +1361,16 @@ impl HostLoopState {
                     Ok(cap) => cap,
                     Err(switch_err) => {
                         if let Some(saved) = pending_rollback {
-                            self.restore_pending_switch_rollback_capturer(
+                            if let Err(restore_err) = self.restore_pending_switch_rollback_capturer(
                                 saved,
                                 previous_display_id,
-                            );
+                            ) {
+                                return Err(self.suspend_after_rollback_restore_failure(
+                                    previous_display_id,
+                                    &format!("切屏至 #{display_id} 失败（{switch_err}）"),
+                                    &restore_err,
+                                ));
+                            }
                         } else if reselect_previous {
                             let _ = self.capturer.select_display(previous_display_id);
                         }
@@ -1355,6 +1386,7 @@ impl HostLoopState {
                     CursorCaptureMode::Excluded,
                     self.counters.next_frame_seq.load(Ordering::Acquire).max(1),
                 );
+                self.capture_suspended_after_rollback_failure = false;
                 self.active_display_id = display_id;
                 self.reset_display_switch_state();
                 self.begin_cursor_epoch(epoch);
@@ -1367,8 +1399,15 @@ impl HostLoopState {
             Ok(true) => {}
             Ok(false) => {
                 #[cfg(windows)]
-                if let Some(saved) = pending_rollback {
-                    self.restore_pending_switch_rollback_capturer(saved, previous_display_id);
+                if let Some(saved) = pending_rollback
+                    && let Err(restore_err) =
+                        self.restore_pending_switch_rollback_capturer(saved, previous_display_id)
+                {
+                    return Err(self.suspend_after_rollback_restore_failure(
+                        previous_display_id,
+                        &format!("采集器未确认显示器 #{display_id}"),
+                        &restore_err,
+                    ));
                 }
                 return Err(AppError::InvalidState(format!(
                     "采集器未确认显示器 #{display_id}，保留原实际采集 ID"
@@ -1376,8 +1415,15 @@ impl HostLoopState {
             }
             Err(err) => {
                 #[cfg(windows)]
-                if let Some(saved) = pending_rollback {
-                    self.restore_pending_switch_rollback_capturer(saved, previous_display_id);
+                if let Some(saved) = pending_rollback
+                    && let Err(restore_err) =
+                        self.restore_pending_switch_rollback_capturer(saved, previous_display_id)
+                {
+                    return Err(self.suspend_after_rollback_restore_failure(
+                        previous_display_id,
+                        &format!("校验显示器 #{display_id} 失败（{err}）"),
+                        &restore_err,
+                    ));
                 }
                 return Err(err);
             }
@@ -1395,6 +1441,7 @@ impl HostLoopState {
             );
             self.begin_cursor_epoch(epoch);
         }
+        self.capture_suspended_after_rollback_failure = false;
         self.active_display_id = display_id;
         self.reset_display_switch_state();
         Ok(self.active_display_id)
@@ -1440,33 +1487,34 @@ impl HostLoopState {
                     .capture_backend_label
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
+                let prev_device_name = self
+                    .capturer
+                    .active_display_device_name()
+                    .map(str::to_owned);
                 let prev_cap = std::mem::replace(&mut self.capturer, gdi);
                 if self.pending_switch_rollback_capturer.is_none() {
                     self.pending_switch_rollback_capturer = Some(PendingSwitchRollbackCapturer {
                         capturer: prev_cap,
                         backend_label: prev_label,
                         needs_reselect_previous: reselect_previous,
+                        previous_device_name: prev_device_name,
                     });
                 }
+                self.capture_suspended_after_rollback_failure = false;
                 self.reset_display_switch_state();
                 return Ok(display_id);
             }
             #[cfg(not(windows))]
             return Err(err);
         }
+        self.capture_suspended_after_rollback_failure = false;
         self.reset_display_switch_state();
         Ok(display_id)
     }
 
-    /// 放弃未确认切换并恢复上次真实确认的显示器；回复失败本身也会触发同一回滚。
+    /// 放弃未确认切换并恢复上次真实确认的显示器；仅在真正恢复成功时才发布原 ID 与“已恢复显示器”文案。
     fn rollback_display_switch(&mut self, pending: PendingDisplaySwitch, notify_caller: bool) {
-        let err = notify_caller.then(|| {
-            AppError::Timeout(format!(
-                "确认切屏超时，已恢复显示器 #{}",
-                pending.previous_display_id
-            ))
-        });
-        self.rollback_display_switch_with_error(pending, err);
+        self.rollback_display_switch_inner(pending, notify_caller, None);
     }
 
     /// 回滚未确认切屏并将可选显式错误回传至该命令自己的回复通道。
@@ -1475,30 +1523,71 @@ impl HostLoopState {
         pending: PendingDisplaySwitch,
         reply_error: Option<AppError>,
     ) {
+        self.rollback_display_switch_inner(pending, false, reply_error);
+    }
+
+    /// 执行未确认切屏的 fail-safe 回滚：仅在原采集器恢复成功时提交 `previous_display_id` 并报告已恢复；
+    /// 恢复失败时绝不覆写 `active_display_id` / `shared_active_display_id`，置位挂起标志等待后续显式切屏。
+    fn rollback_display_switch_inner(
+        &mut self,
+        pending: PendingDisplaySwitch,
+        notify_timeout: bool,
+        override_error: Option<AppError>,
+    ) {
         let previous_display_id = pending.previous_display_id;
         #[cfg(windows)]
-        let restored_capturer = if let Some(saved) = self.pending_switch_rollback_capturer.take() {
-            self.restore_pending_switch_rollback_capturer(saved, previous_display_id);
-            true
+        let restore_result = if let Some(saved) = self.pending_switch_rollback_capturer.take() {
+            self.restore_pending_switch_rollback_capturer(saved, previous_display_id)
         } else {
-            false
+            self.select_display_for_switch(
+                previous_display_id,
+                pending.previous_device_name.as_deref(),
+            )
         };
         #[cfg(not(windows))]
-        let restored_capturer = false;
+        let restore_result = self.select_display_for_switch(previous_display_id);
 
-        if !restored_capturer && let Err(err) = self.capturer.select_display(previous_display_id) {
-            warn!(
-                display_id = previous_display_id,
-                error = %err,
-                "确认切屏回滚时恢复旧采集显示器失败"
-            );
-        }
-        self.active_display_id = previous_display_id;
-        self.shared_active_display_id
-            .store(previous_display_id, Ordering::Release);
-        self.reset_display_switch_state();
-        if let Some(err) = reply_error {
-            let _ = pending.reply.try_send((pending.command_id, Err(err)));
+        match restore_result {
+            Ok(()) => {
+                self.capture_suspended_after_rollback_failure = false;
+                self.active_display_id = previous_display_id;
+                self.shared_active_display_id
+                    .store(previous_display_id, Ordering::Release);
+                self.reset_display_switch_state();
+                let reply_error = override_error.or_else(|| {
+                    notify_timeout.then(|| {
+                        AppError::Timeout(format!(
+                            "确认切屏超时，已恢复显示器 #{previous_display_id}"
+                        ))
+                    })
+                });
+                if let Some(err) = reply_error {
+                    let _ = pending.reply.try_send((pending.command_id, Err(err)));
+                }
+            }
+            Err(restore_err) => {
+                warn!(
+                    display_id = previous_display_id,
+                    error = %restore_err,
+                    "确认切屏回滚时恢复旧采集显示器失败，挂起采集等待后续显式切屏"
+                );
+                self.capture_suspended_after_rollback_failure = true;
+                self.counters.record_capture_access_lost();
+                self.reset_display_switch_state();
+                if notify_timeout || override_error.is_some() {
+                    let detail = match override_error {
+                        Some(orig) => format!(
+                            "确认切屏失败（{orig}），且回滚恢复原显示器 #{previous_display_id} 失败：{restore_err}"
+                        ),
+                        None => format!(
+                            "确认切屏回滚失败，无法恢复原显示器 #{previous_display_id}：{restore_err}"
+                        ),
+                    };
+                    let _ = pending
+                        .reply
+                        .try_send((pending.command_id, Err(AppError::InvalidState(detail))));
+                }
+            }
         }
     }
 
@@ -1853,6 +1942,12 @@ impl HostLoopState {
                         .capture_backend_label
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
+                    // 优先沿用发起切屏前锁存的 `previous_device_name`（A），避免此时已切向 B 的采集器污染回滚身份。
+                    let prev_device_name = pending.previous_device_name.clone().or_else(|| {
+                        self.capturer
+                            .active_display_device_name()
+                            .map(str::to_owned)
+                    });
                     let prev_cap = std::mem::replace(&mut self.capturer, Box::new(capturer));
                     if self.pending_switch_rollback_capturer.is_none() {
                         self.pending_switch_rollback_capturer =
@@ -1860,6 +1955,7 @@ impl HostLoopState {
                                 capturer: prev_cap,
                                 backend_label: prev_label,
                                 needs_reselect_previous: true,
+                                previous_device_name: prev_device_name,
                             });
                     }
                     self.pending_display_switch = Some(pending);
@@ -1881,7 +1977,10 @@ impl HostLoopState {
                         "切屏等待首帧期间目标 GDI 恢复失败，先回滚未决切屏再尝试恢复原显示器"
                     );
                     self.rollback_display_switch_with_error(pending, Some(target_err));
-                    if self.capturer.backend_label() == Some("GDI") {
+                    // 回滚恢复失败已置位安全挂起标志：严禁继续按旧数字 ID 重建 GDI 或致命退出线程，等待后续显式切屏。
+                    if self.capture_suspended_after_rollback_failure
+                        || self.capturer.backend_label() == Some("GDI")
+                    {
                         return true;
                     }
                 }
@@ -2035,6 +2134,11 @@ impl HostLoopState {
                     }
                     let previous_display_id = self.active_display_id;
                     #[cfg(windows)]
+                    let previous_device_name = self
+                        .capturer
+                        .active_display_device_name()
+                        .map(str::to_owned);
+                    #[cfg(windows)]
                     let target_device_name =
                         crate::capture::win_dxgi_enum::resolve_canonical_device_name_for_id(
                             display_id,
@@ -2049,6 +2153,8 @@ impl HostLoopState {
                         target_display_id: display_id,
                         #[cfg(windows)]
                         target_device_name,
+                        #[cfg(windows)]
+                        previous_device_name,
                         reply,
                         previous_display_id,
                         deadline,
@@ -2177,6 +2283,7 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         #[cfg(windows)]
         pending_switch_rollback_capturer: None,
         capture_lease_suspended: false,
+        capture_suspended_after_rollback_failure: false,
     };
     // 新会话首帧必须为 IDR，即使外部启动补发请求在调度前丢失或首帧恰逢静止。
     state.arm_idr_reencode();
@@ -2244,6 +2351,16 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
             state.arm_idr_reencode();
         }
         was_budget_paused = false;
+        if state.capture_suspended_after_rollback_failure {
+            state.counters.record_capture_access_lost();
+            sleep_for_frame_pacing(
+                Instant::now(),
+                Duration::from_millis(25),
+                &ctx.stop_flag,
+                &ctx.cmd_rx,
+            );
+            continue;
+        }
         let tick_start = Instant::now();
         let capture_result = state.capturer.capture_next(ctx.config.capture_timeout_ms);
         if state.rollback_expired_display_switch() {
