@@ -1065,6 +1065,25 @@ impl HostMediaRunner {
         )
     }
 
+    /// 复用 VRAM→CPU GDI 交接的权威显示状态发布规则，供跨 crate 回归测试模拟首帧前重开降级与兜底换屏。
+    #[cfg(windows)]
+    pub fn publish_vram_gdi_handoff_display_state(
+        &self,
+        published_display_id: u16,
+        gdi_display_id: u16,
+        previous_device_name: Option<&str>,
+        actual_gdi_device_name: Option<&str>,
+    ) -> Option<u64> {
+        crate::pipeline::publish_gdi_recovery_handoff(
+            &self.counters,
+            &self.active_display_id,
+            published_display_id,
+            gdi_display_id,
+            previous_device_name,
+            actual_gdi_device_name,
+        )
+    }
+
     /// 在单把恢复互斥锁内一致读取 `(待消费恢复事件, recovery_generation, active_display_id)` 快照。
     pub fn snapshot_runtime_display_recovery(
         &self,
@@ -1905,8 +1924,11 @@ impl HostLoopState {
                 .active_display_device_name()
                 .map(str::to_owned);
         }
-        self.shared_active_display_id
-            .store(actual_display_id, Ordering::Release);
+        self.counters
+            .clear_runtime_display_recovery_and_store_active_display(
+                &self.shared_active_display_id,
+                actual_display_id,
+            );
         self.reset_display_switch_state();
         if pending
             .reply
@@ -2263,6 +2285,7 @@ impl HostLoopState {
                 }
             }
         }
+        let published_display_id = self.shared_active_display_id.load(Ordering::Acquire);
         let previous_display_id = self.active_display_id;
         let current_device_name = self
             .capturer
@@ -2282,30 +2305,23 @@ impl HostLoopState {
         ) {
             Ok(capturer) => {
                 let matched_id = capturer.selected_display_id();
-                // 必须在单把恢复互斥锁内原子发布事件、recovery_generation 与新 active_display_id，
-                // 避免读端观测到撕裂的「有事件但 ID 仍为旧值」中间态。
-                let recovered_device_name = capturer
-                    .active_display_device_name()
+                let previous_device_name = self
+                    .active_display_device_name
+                    .as_deref()
+                    .or(current_device_name.as_deref());
+                let actual_gdi_device_name = capturer.active_display_device_name();
+                let _ = crate::pipeline::publish_gdi_recovery_handoff(
+                    &self.counters,
+                    &self.shared_active_display_id,
+                    published_display_id,
+                    matched_id,
+                    previous_device_name,
+                    actual_gdi_device_name,
+                );
+                let recovered_device_name = actual_gdi_device_name
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        current_device_name
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    })
                     .map(str::to_owned);
-                if let Some(name) = recovered_device_name.as_deref() {
-                    self.counters.publish_runtime_display_recovery(
-                        &self.shared_active_display_id,
-                        previous_display_id,
-                        matched_id,
-                        name,
-                    );
-                } else {
-                    self.shared_active_display_id
-                        .store(matched_id, Ordering::Release);
-                }
                 self.active_display_id = matched_id;
                 self.active_display_device_name = recovered_device_name;
                 self.capturer = Box::new(capturer);

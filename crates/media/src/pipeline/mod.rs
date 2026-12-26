@@ -67,10 +67,60 @@ pub use viewer_runner::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeDisplayRecoveryEvent {
     pub previous_display_id: u16,
+    /// 未中断恢复链内按出现顺序去重的前驱逻辑显示 ID 集合（首元素等于 `previous_display_id`）。
+    pub prior_display_ids: Vec<u16>,
     pub recovered_display_id: u16,
     pub device_name: String,
     pub runner_instance_id: u64,
     pub recovery_generation: u64,
+}
+
+impl RuntimeDisplayRecoveryEvent {
+    /// 判断编排器当前逻辑显示 ID 或发布前观测到的旧显示 ID 是否属于本恢复链的前驱集合。
+    pub fn accepts_previous_display_id(&self, display_id: u16) -> bool {
+        self.prior_display_ids.contains(&display_id)
+    }
+}
+
+/// 在 GDI 交接（VRAM→CPU GDI 或 DXGI→CPU GDI）时，按「上次已发布 ID」与「GDI 实际绑定设备名」
+/// 原子决定是否发布运行期重编号恢复事件。
+///
+/// 设计原因：仅当旧设备名与实际 GDI 设备名均非空且忽略大小写一致时，若 `published_display_id != gdi_display_id`
+/// 才发布恢复事件；ID 未变则仅执行 `Release` 写入；若 `build_primary()` 等兜底选中了另一物理设备，
+/// 或任一设备名缺失，绝不伪造旧设备恢复事件，而是直接清除遗留恢复事件并发布新的 `gdi_display_id`。
+#[cfg(windows)]
+pub(crate) fn publish_gdi_recovery_handoff(
+    counters: &still_keepalive::SharedHostCounters,
+    active_display_id: &AtomicU16,
+    published_display_id: u16,
+    gdi_display_id: u16,
+    previous_device_name: Option<&str>,
+    actual_gdi_device_name: Option<&str>,
+) -> Option<u64> {
+    let prev_trimmed = previous_device_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let actual_trimmed = actual_gdi_device_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(prev), Some(actual)) = (prev_trimmed, actual_trimmed)
+        && prev.eq_ignore_ascii_case(actual)
+    {
+        if published_display_id != gdi_display_id {
+            let recovery_gen = counters.publish_runtime_display_recovery(
+                active_display_id,
+                published_display_id,
+                gdi_display_id,
+                actual,
+            );
+            return (recovery_gen != 0).then_some(recovery_gen);
+        }
+        active_display_id.store(gdi_display_id, Ordering::Release);
+        return None;
+    }
+    counters
+        .clear_runtime_display_recovery_and_store_active_display(active_display_id, gdi_display_id);
+    None
 }
 
 /// 在真实帧提交时判断是否发生同后端、无未决显式切屏且设备名相同的自发重编号，

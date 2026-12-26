@@ -355,8 +355,11 @@ impl VramLoopState {
             self.pending_display_switch = Some(pending);
             return false;
         }
-        self.active_display_id
-            .store(actual_display_id, Ordering::Release);
+        self.counters
+            .clear_runtime_display_recovery_and_store_active_display(
+                &self.active_display_id,
+                actual_display_id,
+            );
         self.active_display_device_name = self
             .capturer
             .active_display_device_name()

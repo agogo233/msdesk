@@ -933,6 +933,7 @@ fn runtime_display_recovery_event_records_matching_instance_and_ignores_invalid(
         counters.peek_runtime_display_recovery(),
         Some(RuntimeDisplayRecoveryEvent {
             previous_display_id: 0,
+            prior_display_ids: vec![0],
             recovered_display_id: 1,
             device_name: r"\\.\DISPLAY1".to_owned(),
             runner_instance_id: 42,
@@ -951,6 +952,7 @@ fn runtime_display_recovery_event_records_matching_instance_and_ignores_invalid(
         counters.take_runtime_display_recovery(),
         Some(RuntimeDisplayRecoveryEvent {
             previous_display_id: 1,
+            prior_display_ids: vec![1],
             recovered_display_id: 2,
             device_name: r"\\.\DISPLAY2".to_owned(),
             runner_instance_id: 42,
@@ -984,6 +986,7 @@ fn runtime_display_recovery_event_records_matching_instance_and_ignores_invalid(
         runner.peek_runtime_display_recovery(),
         Some(RuntimeDisplayRecoveryEvent {
             previous_display_id: 0,
+            prior_display_ids: vec![0],
             recovered_display_id: 1,
             device_name: r"\\.\DISPLAY1".to_owned(),
             runner_instance_id: expected_instance_id,
@@ -1114,6 +1117,7 @@ fn publish_frame_display_transition_emits_only_for_spontaneous_same_device_renum
         (
             Some(RuntimeDisplayRecoveryEvent {
                 previous_display_id: 0,
+                prior_display_ids: vec![0],
                 recovered_display_id: 1,
                 device_name: r"\\.\display1".to_owned(),
                 runner_instance_id: 77,
@@ -1282,6 +1286,7 @@ fn run_host_loop_emits_recovery_event_on_spontaneous_same_backend_renumbering() 
             (
                 Some(RuntimeDisplayRecoveryEvent {
                     previous_display_id: 0,
+                    prior_display_ids: vec![0],
                     recovered_display_id: 1,
                     device_name: r"\\.\DISPLAY1".to_owned(),
                     runner_instance_id: expected_instance_id,
@@ -1300,4 +1305,102 @@ fn run_host_loop_emits_recovery_event_on_spontaneous_same_backend_renumbering() 
             ))
             .expect("shutdown spontaneous renumber runner");
     }
+}
+
+/// B8.4 & N11 回归：连续同设备恢复链合并 `prior_display_ids`（含 `0 -> 1 -> 2` 与 `0 -> 1 -> 0` 回弹），
+/// 非连续或不同设备必须开启新链；显式切屏清理仅在存在待消费事件时递增 `recovery_generation`。
+#[test]
+fn consecutive_runtime_display_recoveries_coalesce_prior_ids_and_explicit_switch_clears() {
+    use crate::pipeline::RuntimeDisplayRecoveryEvent;
+
+    let counters = SharedHostCounters::new(1);
+    counters.set_runner_instance_id(99);
+    let active = AtomicU16::new(0);
+
+    // 1. 0 -> 1 -> 2（同运行器、同设备、大小写不敏感）合并为 prior_display_ids = [0, 1]
+    assert_eq!(
+        counters.publish_runtime_display_recovery(&active, 0, 1, r"\\.\DISPLAY1"),
+        1
+    );
+    assert_eq!(
+        counters.publish_runtime_display_recovery(&active, 1, 2, r"\\.\display1"),
+        2
+    );
+    let (evt, recovery_gen, live_id) = counters.snapshot_runtime_display_recovery(&active);
+    assert_eq!(recovery_gen, 2);
+    assert_eq!(live_id, 2);
+    let evt = evt.expect("coalesced 0->1->2 event");
+    assert_eq!(
+        evt,
+        RuntimeDisplayRecoveryEvent {
+            previous_display_id: 0,
+            prior_display_ids: vec![0, 1],
+            recovered_display_id: 2,
+            device_name: r"\\.\display1".to_owned(),
+            runner_instance_id: 99,
+            recovery_generation: 2,
+        }
+    );
+    assert!(evt.accepts_previous_display_id(0));
+    assert!(evt.accepts_previous_display_id(1));
+    assert!(!evt.accepts_previous_display_id(2));
+
+    // 2. 非连续前驱（2 != 4）开启新链
+    assert_eq!(
+        counters.publish_runtime_display_recovery(&active, 4, 5, r"\\.\DISPLAY1"),
+        3
+    );
+    assert_eq!(
+        counters.peek_runtime_display_recovery().expect("new chain"),
+        RuntimeDisplayRecoveryEvent {
+            previous_display_id: 4,
+            prior_display_ids: vec![4],
+            recovered_display_id: 5,
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            runner_instance_id: 99,
+            recovery_generation: 3,
+        }
+    );
+
+    // 3. 不同设备（DISPLAY1 != DISPLAY2）即使 ID 连续也开启新链
+    assert_eq!(
+        counters.publish_runtime_display_recovery(&active, 5, 6, r"\\.\DISPLAY2"),
+        4
+    );
+    let diff_dev = counters
+        .peek_runtime_display_recovery()
+        .expect("diff dev chain");
+    assert_eq!(diff_dev.previous_display_id, 5);
+    assert_eq!(diff_dev.prior_display_ids, vec![5]);
+    assert_eq!(diff_dev.recovered_display_id, 6);
+
+    // 4. N11: 有待消费事件时清理返回 true 并递增 recovery_generation；无事件时返回 false 且不递增
+    assert!(counters.clear_runtime_display_recovery_and_store_active_display(&active, 0));
+    assert_eq!(
+        counters.snapshot_runtime_display_recovery(&active),
+        (None, 5, 0)
+    );
+    assert!(!counters.clear_runtime_display_recovery_and_store_active_display(&active, 2));
+    assert_eq!(
+        counters.snapshot_runtime_display_recovery(&active),
+        (None, 5, 2)
+    );
+
+    // 5. 0 -> 1 -> 0 回弹合并为 origin=0, prior=[0, 1], recovered=0
+    assert_eq!(
+        counters.publish_runtime_display_recovery(&active, 0, 1, r"\\.\DISPLAY1"),
+        6
+    );
+    assert_eq!(
+        counters.publish_runtime_display_recovery(&active, 1, 0, r"\\.\DISPLAY1"),
+        7
+    );
+    let bounce = counters
+        .peek_runtime_display_recovery()
+        .expect("bounce chain");
+    assert_eq!(bounce.previous_display_id, 0);
+    assert_eq!(bounce.prior_display_ids, vec![0, 1]);
+    assert_eq!(bounce.recovered_display_id, 0);
+    assert!(bounce.accepts_previous_display_id(0));
+    assert!(bounce.accepts_previous_display_id(1));
 }

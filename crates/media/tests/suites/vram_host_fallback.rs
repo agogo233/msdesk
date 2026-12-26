@@ -366,3 +366,71 @@ fn vram_gdi_fallback_never_falls_back_to_primary_on_explicit_switch_or_gdi_only_
     assert!(matches!(res, Err(AppError::NotFound(_))));
     assert!(!primary_called);
 }
+
+/// B8.3 回归：VRAM 运行期在首帧到达前已将 DXGI 重开到 `1`（但已发布 ID 仍为 `0`），
+/// 故障降级至同设备 `\\.\DISPLAY1` 的 CPU GDI（ID `1`）时必须以 `published_display_id = 0`
+/// 发布 `(0 -> 1, \\.\DISPLAY1)` 恢复事件。
+#[test]
+fn vram_gdi_handoff_publishes_recovery_from_published_id_when_dxgi_reopened_before_first_frame() {
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    use super::publish_vram_gdi_handoff_display_state;
+    use crate::pipeline::still_keepalive::SharedHostCounters;
+
+    let counters = SharedHostCounters::new(1);
+    counters.set_runner_instance_id(55);
+    let active_display_id = AtomicU16::new(0);
+
+    let recovery_gen = publish_vram_gdi_handoff_display_state(
+        &counters,
+        &active_display_id,
+        0,
+        1,
+        Some(r"\\.\DISPLAY1"),
+        Some(r"\\.\DISPLAY1"),
+    )
+    .expect("must publish recovery event from published_display_id=0");
+    assert!(recovery_gen > 0);
+    let (evt, live_gen, live_id) = counters.snapshot_runtime_display_recovery(&active_display_id);
+    assert_eq!(live_gen, recovery_gen);
+    assert_eq!(live_id, 1);
+    let evt = evt.expect("recovery event present");
+    assert_eq!(evt.previous_display_id, 0);
+    assert_eq!(evt.prior_display_ids, vec![0]);
+    assert_eq!(evt.recovered_display_id, 1);
+    assert_eq!(evt.device_name, r"\\.\DISPLAY1");
+    assert_eq!(evt.runner_instance_id, 55);
+    assert_eq!(active_display_id.load(Ordering::Acquire), 1);
+}
+
+/// B8.3 回归：VRAM 降级至 CPU GDI 时若 `build_primary()` 兜底选中了另一物理设备 `\\.\DISPLAY2`，
+/// 绝不得伪造旧设备 `\\.\DISPLAY1` 的恢复事件，并必须清除遗留恢复事件后发布新的 `gdi_display_id = 2`。
+#[test]
+fn vram_gdi_handoff_primary_fallback_device_replacement_does_not_fabricate_old_device_event() {
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    use super::publish_vram_gdi_handoff_display_state;
+    use crate::pipeline::still_keepalive::SharedHostCounters;
+
+    let counters = SharedHostCounters::new(1);
+    counters.set_runner_instance_id(56);
+    let active_display_id = AtomicU16::new(0);
+    let stale_gen =
+        counters.publish_runtime_display_recovery(&active_display_id, 0, 1, r"\\.\DISPLAY1");
+    assert_eq!(stale_gen, 1);
+
+    let result = publish_vram_gdi_handoff_display_state(
+        &counters,
+        &active_display_id,
+        0,
+        2,
+        Some(r"\\.\DISPLAY1"),
+        Some(r"\\.\DISPLAY2"),
+    );
+    assert_eq!(result, None, "跨物理设备兜底不得伪造旧设备恢复事件");
+    let (evt, live_gen, live_id) = counters.snapshot_runtime_display_recovery(&active_display_id);
+    assert_eq!(evt, None, "遗留旧设备恢复事件必须被清除");
+    assert_eq!(live_gen, 2, "清除遗留事件必须递增 recovery_generation");
+    assert_eq!(live_id, 2);
+    assert_eq!(active_display_id.load(Ordering::Acquire), 2);
+}

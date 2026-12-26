@@ -52,6 +52,26 @@ use state::{StillFrameCache, VramDrainOutcome, VramLoopState};
 #[cfg(test)]
 pub(crate) use state::{VramRollbackOutcome, apply_vram_rollback_outcome};
 
+/// 在 VRAM 故障降级至 CPU GDI 交接时，按「上次已发布 ID」与「GDI 实际绑定设备名」
+/// 原子决定是否发布运行期重编号恢复事件（委托给跨模块共享的 `publish_gdi_recovery_handoff`）。
+pub(crate) fn publish_vram_gdi_handoff_display_state(
+    counters: &SharedHostCounters,
+    active_display_id: &AtomicU16,
+    published_display_id: u16,
+    gdi_display_id: u16,
+    previous_device_name: Option<&str>,
+    actual_gdi_device_name: Option<&str>,
+) -> Option<u64> {
+    crate::pipeline::publish_gdi_recovery_handoff(
+        counters,
+        active_display_id,
+        published_display_id,
+        gdi_display_id,
+        previous_device_name,
+        actual_gdi_device_name,
+    )
+}
+
 impl HostMediaRunner {
     /// 启动基于 Media Foundation 硬件 MFT 的 Windows 纯显存（VRAM）零拷贝采集 + 硬编管线运行器。
     pub fn spawn_vram_zero_copy(
@@ -704,6 +724,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                     );
                     continue;
                 }
+                let published_display_id = ctx.active_display_id.load(Ordering::Acquire);
                 let display_id = state.capturer.selected_display_info().id;
                 if matches!(err, AppError::NotFound(_))
                     && !state.missing_display_fallback_used
@@ -787,28 +808,17 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                 let gdi_display_id = gdi.selected_display_id();
                 let pending = state.pending_display_switch.take();
                 if pending.is_none() {
-                    // 必须在单把恢复互斥锁内原子发布恢复事件、recovery_generation 与新 active_display_id，
-                    // 避免 ABR 线程观测到撕裂的「有事件但 ID 仍为旧值」中间态。
-                    let recovered_name = target_device_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            gdi.active_display_device_name()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                        });
-                    if let Some(name) = recovered_name {
-                        state.counters.publish_runtime_display_recovery(
-                            ctx.active_display_id.as_ref(),
-                            display_id,
-                            gdi_display_id,
-                            name,
-                        );
-                    } else {
-                        ctx.active_display_id
-                            .store(gdi_display_id, Ordering::Release);
-                    }
+                    let _ = publish_vram_gdi_handoff_display_state(
+                        &state.counters,
+                        ctx.active_display_id.as_ref(),
+                        published_display_id,
+                        gdi_display_id,
+                        state
+                            .active_display_device_name
+                            .as_deref()
+                            .or(target_device_name.as_deref()),
+                        gdi.active_display_device_name(),
+                    );
                 }
                 let initial_display_id = pending
                     .as_ref()

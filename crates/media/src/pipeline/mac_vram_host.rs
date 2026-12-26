@@ -467,8 +467,11 @@ impl MacCaptureLoopState {
             return false;
         }
         self.active_display_id = actual_display_id;
-        ctx.active_display_id
-            .store(actual_display_id, Ordering::Release);
+        ctx.counters
+            .clear_runtime_display_recovery_and_store_active_display(
+                &ctx.active_display_id,
+                actual_display_id,
+            );
         self.reset_display_switch_state(ctx);
         if pending
             .reply

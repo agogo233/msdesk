@@ -144,7 +144,63 @@ fn rollback_media_profile_transaction_entry(
     restore_committed_media_profile(entry, &transaction.candidate_profile, host_caps, displays)
 }
 
+/// 运行期显示恢复原子确认结果：区分成功提交、被更新显式切屏取代与拓扑代次/身份过期。
+#[derive(Clone, Debug, PartialEq)]
+pub enum RuntimeDisplayRecoveryConfirmOutcome {
+    Confirmed(StreamNegotiation),
+    Superseded,
+    StaleTopology,
+}
+
 impl HostSessionOrchestrator {
+    /// 在单把编排器状态锁内原子校验会话、前驱逻辑显示 ID 集合、拓扑代际与恢复目标 `(id, device_name)`，
+    /// 校验全部通过后才迁移 `active_display_id` 并基于同一快照重算 `StreamNegotiation`。
+    ///
+    /// 返回语义：
+    /// - `Superseded`：会话已消失或当前逻辑目标已不在 `expected_previous_display_ids` 内（已被显式切屏取代）；
+    /// - `StaleTopology`：设备名为空、拓扑代际变化或目标槽位设备名不匹配（调用方必须保留恢复事件等待下一拍重试）。
+    pub fn confirm_runtime_display_recovery(
+        &self,
+        session_id: SessionId,
+        expected_previous_display_ids: &[u16],
+        recovered_display_id: u16,
+        expected_device_name: &str,
+        expected_topology_generation: u64,
+    ) -> RuntimeDisplayRecoveryConfirmOutcome {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let Some(entry) = guard.sessions.get(&session_id) else {
+            return RuntimeDisplayRecoveryConfirmOutcome::Superseded;
+        };
+        if !expected_previous_display_ids.contains(&entry.record.active_display_id) {
+            return RuntimeDisplayRecoveryConfirmOutcome::Superseded;
+        }
+        let expected_name = expected_device_name.trim();
+        if expected_name.is_empty() || guard.topology_generation != expected_topology_generation {
+            return RuntimeDisplayRecoveryConfirmOutcome::StaleTopology;
+        }
+        let matches_topology = guard.config.displays.iter().any(|d| {
+            d.id == recovered_display_id
+                && !d.name.trim().is_empty()
+                && d.name.trim().eq_ignore_ascii_case(expected_name)
+        });
+        if !matches_topology {
+            return RuntimeDisplayRecoveryConfirmOutcome::StaleTopology;
+        }
+        let host_caps = guard.config.capabilities.clone();
+        let displays_snapshot = guard.config.displays.clone();
+        let entry = guard
+            .sessions
+            .get_mut(&session_id)
+            .expect("session checked above");
+        if entry.record.active_display_id != recovered_display_id
+            || entry.record.negotiated.display_id != recovered_display_id
+        {
+            entry.record.active_display_id = recovered_display_id;
+            recompute_session_negotiation(entry, None, &host_caps, &displays_snapshot, None);
+        }
+        RuntimeDisplayRecoveryConfirmOutcome::Confirmed(entry.record.negotiated.clone())
+    }
+
     /// 仅当编排器逻辑 `active_display_id` 仍等于 `requested_display_id` 时，原子提交采集端真实确认的
     /// `actual_display_id`（允许合法物理重编号，同时拦截已被新切屏取代的迟到确认），
     /// 并确保返回的权威 `StreamNegotiation.display_id` 严格等于 `actual_display_id`。

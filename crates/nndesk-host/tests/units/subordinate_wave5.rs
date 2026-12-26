@@ -6746,3 +6746,995 @@ async fn n8_pending_recovery_negotiation_retries_and_clears_on_runner_replacemen
     drop(viewer_ep);
     drop(host_ep);
 }
+
+/// 在注入器同步回调内一次性触发外部拓扑替换，确定性复现 `commit_probe(G)` 与
+/// `confirm_runtime_display_recovery(..., G)` 之间的并发拓扑变更窗口。
+struct MutatingTopologyInjector {
+    orchestrator: Arc<HostSessionOrchestrator>,
+    triggered: Arc<AtomicBool>,
+    replacement_displays: Vec<nndesk_protocol::DisplayDescriptor>,
+    updates: Arc<Mutex<Vec<Vec<DisplayInfo>>>>,
+}
+
+impl MutatingTopologyInjector {
+    /// 首次收到拓扑同步时推进编排器至冲突拓扑，后续仅记录正常同步结果。
+    fn record_and_maybe_mutate(&self, displays: Vec<DisplayInfo>) {
+        if !self.triggered.swap(true, Ordering::AcqRel) {
+            self.orchestrator
+                .update_displays(self.replacement_displays.clone());
+        } else {
+            self.updates
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(displays);
+        }
+    }
+}
+
+impl nndesk_application::ports::media::InputInjector for MutatingTopologyInjector {
+    fn inject_reliable(
+        &mut self,
+        _event: &nndesk_application::ReliableInputEvent,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn inject_mouse_move(
+        &mut self,
+        _display_id: u16,
+        _x_norm: u16,
+        _y_norm: u16,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn inject_mouse_relative(&mut self, _dx: i16, _dy: i16) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn update_displays(&mut self, displays: Vec<DisplayInfo>) {
+        self.record_and_maybe_mutate(displays);
+    }
+    fn reset_display_topology(&mut self, displays: Vec<DisplayInfo>) {
+        self.record_and_maybe_mutate(displays);
+    }
+    fn release_all_modifiers(&mut self) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+/// B8.4 回归：连续同设备恢复链 `0 -> 1 -> 2`（跨拍延迟枚举 + 枚举期间异步并发推进）
+/// 均必须收敛至 `2`，不得因 gen 1 迟到误确认 `1`、误清 gen 2 或把 A 误切回 `0`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b8_4_consecutive_recoveries_0_1_2_converge_without_switch_back() {
+    use nndesk_application::ControlMessage;
+
+    // 子用例 A：跨拍延迟枚举使 gen 1 保留，随后合并 gen 2 (0->1->2, prior=[0, 1]) 一次性收敛至 2。
+    let enum_mode = Arc::new(AtomicUsize::new(0));
+    let enum_mode_a = Arc::clone(&enum_mode);
+    let (orchestrator, sid, host_ep, viewer_ep, peers, _viewer, _viewer_gen, _init_neg) =
+        setup_b2_session_fixture_with_enumerator(Some(Arc::new(move || {
+            match enum_mode_a.load(Ordering::SeqCst) {
+                0 => Vec::new(),
+                _ => vec![
+                    make_named_display_info(0, r"\\.\DISPLAY3", 2560, 1440, 1920),
+                    make_named_display_info(1, r"\\.\DISPLAY2", 1280, 720, 4480),
+                    make_named_display_info(2, r"\\.\DISPLAY1", 1920, 1080, 0),
+                ],
+            }
+        })))
+        .await;
+    orchestrator.update_displays(vec![
+        make_named_descriptor(0, r"\\.\DISPLAY1", 1920, 1080, 0),
+        make_named_descriptor(1, r"\\.\DISPLAY2", 1280, 720, 1920),
+        make_named_descriptor(2, r"\\.\DISPLAY3", 2560, 1440, 3200),
+    ]);
+    let (webrtc_slot, _ctrl_rx, _dgram_rx) = crate::host_ext_handlers::WebRtcSessionSlot::new();
+    let selected = Arc::new(Mutex::new(Vec::new()));
+    let actual_frame_display_id = Arc::new(Mutex::new(1u16));
+    let runner = spawn_boxed_runner(
+        Box::new(RenumberingCapturer::new(
+            Arc::clone(&selected),
+            Arc::clone(&actual_frame_display_id),
+        )),
+        Wave5Encoder {
+            codec: VideoCodecKind::H264,
+            hardware: false,
+            keyframe_pending: false,
+            keyframe_requests: Arc::new(AtomicUsize::new(0)),
+            configurations: Arc::new(Mutex::new(Vec::new())),
+        },
+        0,
+    );
+    let primary_runner = Arc::new(Mutex::new(Some(runner)));
+    let streams = SubordinateDisplayMap::new(
+        Arc::clone(&primary_runner),
+        Arc::new(Mutex::new(test_config(1500))),
+    );
+    streams.configure_primary_cursor(super::PrimaryCursorConfig {
+        display_id: 0,
+        binding_generation: 1,
+        requested_mode: nndesk_domain::CursorMode::DesktopLocal,
+        backend_label: "Stub",
+        view_only: false,
+        peer_supported: true,
+        privacy_active: false,
+    });
+    {
+        let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
+        let r = guard.as_ref().expect("primary runner");
+        streams
+            .attach_primary_runner(r, 0)
+            .expect("attach primary runner");
+        assert_eq!(r.publish_runtime_display_recovery(0, 1, r"\\.\DISPLAY1"), 1);
+    }
+
+    let runner_op_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let (init_gen, _) = orchestrator.displays_with_generation();
+    let mut sync_state = nndesk_application::SessionTopologySyncState::new(init_gen);
+    let injector_updates = Arc::new(Mutex::new(Vec::new()));
+    let injector: Arc<Mutex<Box<dyn nndesk_application::ports::media::InputInjector>>> =
+        Arc::new(Mutex::new(Box::new(RecordingTopologyInjector {
+            updates: Arc::clone(&injector_updates),
+        })));
+    let cancel = CancellationToken::new();
+    let mut pending_neg = None;
+    let mut last_active = orchestrator.active_display_id(sid);
+    let mut pending = Some(0u16);
+    let mut retries = 1u8;
+
+    assert!(
+        !crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
+            crate::session_pumps::RuntimeDisplayRecoveryReconcileArgs {
+                runner_op_lock: &runner_op_lock,
+                orchestrator: &orchestrator,
+                session_id: sid,
+                media_runner: &primary_runner,
+                streams: &streams,
+                webrtc_slot: &webrtc_slot,
+                peer: &peers.host,
+                sync_state: &mut sync_state,
+                injector: &injector,
+                allow_live_enumerate: false,
+                cancel: &cancel,
+                pending_recovery_negotiation: &mut pending_neg,
+            },
+            &mut last_active,
+            &mut pending,
+            &mut retries,
+        )
+        .await
+    );
+    *actual_frame_display_id
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = 2;
+    {
+        let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
+        let r = guard.as_ref().expect("primary runner");
+        assert_eq!(r.publish_runtime_display_recovery(1, 2, r"\\.\DISPLAY1"), 2);
+        let evt = r.peek_runtime_display_recovery().expect("coalesced event");
+        assert_eq!(evt.previous_display_id, 0);
+        assert_eq!(evt.prior_display_ids, vec![0, 1]);
+        assert_eq!(evt.recovered_display_id, 2);
+    }
+    enum_mode.store(1, Ordering::SeqCst);
+    assert!(
+        crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
+            crate::session_pumps::RuntimeDisplayRecoveryReconcileArgs {
+                runner_op_lock: &runner_op_lock,
+                orchestrator: &orchestrator,
+                session_id: sid,
+                media_runner: &primary_runner,
+                streams: &streams,
+                webrtc_slot: &webrtc_slot,
+                peer: &peers.host,
+                sync_state: &mut sync_state,
+                injector: &injector,
+                allow_live_enumerate: false,
+                cancel: &cancel,
+                pending_recovery_negotiation: &mut pending_neg,
+            },
+            &mut last_active,
+            &mut pending,
+            &mut retries,
+        )
+        .await
+    );
+    assert_eq!(orchestrator.active_display_id(sid), Some(2));
+    assert!(!streams.primary_cursor_route_needs_recovery(2));
+    assert_eq!(
+        injector_updates
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len(),
+        1
+    );
+    assert!(
+        selected
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+    );
+    let mut saw_neg_2 = false;
+    for _ in 0..2 {
+        match tokio::time::timeout(Duration::from_secs(2), peers.viewer.recv_control())
+            .await
+            .expect("recv control timeout")
+            .expect("recv control err")
+        {
+            Some(ControlMessage::NegotiateStream(neg)) => {
+                assert_eq!((neg.display_id, neg.width, neg.height), (2, 1920, 1080));
+                saw_neg_2 = true;
+            }
+            Some(ControlMessage::DisplayTopology(_)) => {}
+            other => panic!("意外控制消息：{other:?}"),
+        }
+    }
+    assert!(saw_neg_2);
+    let maybe_runner = primary_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(r) = maybe_runner {
+        stop_runner(r).await;
+    }
+    peers.close().await;
+    let _ = orchestrator
+        .disconnect_session(
+            sid,
+            "done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await;
+    drop(viewer_ep);
+    drop(host_ep);
+
+    // 子用例 B：gen 1 异步枚举阻塞期间并发推进至 gen 2 (1->2)，释放 gen 1 后不得确认 1 或清 gen 2。
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let race_mode = Arc::new(AtomicUsize::new(0));
+    let race_mode_c = Arc::clone(&race_mode);
+    let (orchestrator, sid, host_ep, viewer_ep, peers, _viewer, _viewer_gen, _init_neg) =
+        setup_b2_session_fixture_with_enumerator(Some(Arc::new(move || {
+            if race_mode_c.load(Ordering::SeqCst) == 0 {
+                if let Some(tx) = entered_tx.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                vec![
+                    make_named_display_info(0, r"\\.\DISPLAY3", 2560, 1440, 1920),
+                    make_named_display_info(1, r"\\.\DISPLAY1", 1920, 1080, 0),
+                    make_named_display_info(2, r"\\.\DISPLAY2", 1280, 720, 4480),
+                ]
+            } else {
+                vec![
+                    make_named_display_info(0, r"\\.\DISPLAY3", 2560, 1440, 1920),
+                    make_named_display_info(1, r"\\.\DISPLAY2", 1280, 720, 4480),
+                    make_named_display_info(2, r"\\.\DISPLAY1", 1920, 1080, 0),
+                ]
+            }
+        })))
+        .await;
+    orchestrator.update_displays(vec![
+        make_named_descriptor(0, r"\\.\DISPLAY1", 1920, 1080, 0),
+        make_named_descriptor(1, r"\\.\DISPLAY2", 1280, 720, 1920),
+        make_named_descriptor(2, r"\\.\DISPLAY3", 2560, 1440, 3200),
+    ]);
+    let (webrtc_slot, _ctrl_rx, _dgram_rx) = crate::host_ext_handlers::WebRtcSessionSlot::new();
+    let selected = Arc::new(Mutex::new(Vec::new()));
+    let actual_frame_display_id = Arc::new(Mutex::new(1u16));
+    let runner = spawn_boxed_runner(
+        Box::new(RenumberingCapturer::new(
+            Arc::clone(&selected),
+            Arc::clone(&actual_frame_display_id),
+        )),
+        Wave5Encoder {
+            codec: VideoCodecKind::H264,
+            hardware: false,
+            keyframe_pending: false,
+            keyframe_requests: Arc::new(AtomicUsize::new(0)),
+            configurations: Arc::new(Mutex::new(Vec::new())),
+        },
+        0,
+    );
+    let primary_runner = Arc::new(Mutex::new(Some(runner)));
+    let streams = SubordinateDisplayMap::new(
+        Arc::clone(&primary_runner),
+        Arc::new(Mutex::new(test_config(1500))),
+    );
+    streams.configure_primary_cursor(super::PrimaryCursorConfig {
+        display_id: 0,
+        binding_generation: 1,
+        requested_mode: nndesk_domain::CursorMode::DesktopLocal,
+        backend_label: "Stub",
+        view_only: false,
+        peer_supported: true,
+        privacy_active: false,
+    });
+    {
+        let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
+        let r = guard.as_ref().expect("primary runner");
+        streams
+            .attach_primary_runner(r, 0)
+            .expect("attach primary runner");
+        assert_eq!(r.publish_runtime_display_recovery(0, 1, r"\\.\DISPLAY1"), 1);
+    }
+
+    let runner_op_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let (init_gen, _) = orchestrator.displays_with_generation();
+    let mut sync_state = nndesk_application::SessionTopologySyncState::new(init_gen);
+    let injector: Arc<Mutex<Box<dyn nndesk_application::ports::media::InputInjector>>> =
+        Arc::new(Mutex::new(Box::new(NoopInputInjector)));
+    let cancel = CancellationToken::new();
+    let mut pending_neg = None;
+    let mut last_active = orchestrator.active_display_id(sid);
+    let mut pending = Some(0u16);
+    let mut retries = 1u8;
+
+    let orch_bg = Arc::clone(&orchestrator);
+    let lock_bg = Arc::clone(&runner_op_lock);
+    let runner_bg = Arc::clone(&primary_runner);
+    let streams_bg = streams.clone();
+    let slot_bg = webrtc_slot.clone();
+    let peer_bg = Arc::clone(&peers.host);
+    let injector_bg = Arc::clone(&injector);
+    let cancel_bg = cancel.clone();
+    let mut sync_bg = sync_state.clone();
+    let task = tokio::spawn(async move {
+        let mut p_neg = None;
+        let mut last = orch_bg.active_display_id(sid);
+        let mut p_sw = Some(0u16);
+        let mut ret = 1u8;
+        crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
+            crate::session_pumps::RuntimeDisplayRecoveryReconcileArgs {
+                runner_op_lock: &lock_bg,
+                orchestrator: &orch_bg,
+                session_id: sid,
+                media_runner: &runner_bg,
+                streams: &streams_bg,
+                webrtc_slot: &slot_bg,
+                peer: &peer_bg,
+                sync_state: &mut sync_bg,
+                injector: &injector_bg,
+                allow_live_enumerate: false,
+                cancel: &cancel_bg,
+                pending_recovery_negotiation: &mut p_neg,
+            },
+            &mut last,
+            &mut p_sw,
+            &mut ret,
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("gen 1 enumerator entered");
+    })
+    .await
+    .expect("join entered_rx");
+
+    *actual_frame_display_id
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = 2;
+    {
+        let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
+        let r = guard.as_ref().expect("primary runner");
+        assert_eq!(r.publish_runtime_display_recovery(1, 2, r"\\.\DISPLAY1"), 2);
+    }
+    let _ = release_tx.send(());
+    let gen1_ok = task.await.expect("gen 1 task join");
+    assert!(!gen1_ok, "异步枚举期间被 gen 2 取代的 gen 1 不得确认");
+    assert_eq!(orchestrator.active_display_id(sid), Some(0));
+    let retained = primary_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .expect("primary runner")
+        .peek_runtime_display_recovery()
+        .expect("gen 2 must remain retained");
+    assert_eq!(retained.recovery_generation, 2);
+    assert_eq!(retained.recovered_display_id, 2);
+    assert_eq!(retained.prior_display_ids, vec![0, 1]);
+
+    race_mode.store(1, Ordering::SeqCst);
+    assert!(
+        crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
+            crate::session_pumps::RuntimeDisplayRecoveryReconcileArgs {
+                runner_op_lock: &runner_op_lock,
+                orchestrator: &orchestrator,
+                session_id: sid,
+                media_runner: &primary_runner,
+                streams: &streams,
+                webrtc_slot: &webrtc_slot,
+                peer: &peers.host,
+                sync_state: &mut sync_state,
+                injector: &injector,
+                allow_live_enumerate: false,
+                cancel: &cancel,
+                pending_recovery_negotiation: &mut pending_neg,
+            },
+            &mut last_active,
+            &mut pending,
+            &mut retries,
+        )
+        .await
+    );
+    assert_eq!(orchestrator.active_display_id(sid), Some(2));
+    assert!(
+        selected
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+    );
+    let maybe_runner = primary_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(r) = maybe_runner {
+        stop_runner(r).await;
+    }
+    peers.close().await;
+    let _ = orchestrator
+        .disconnect_session(
+            sid,
+            "done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await;
+    drop(viewer_ep);
+    drop(host_ep);
+}
+
+/// B8.2 回归：拓扑在 `commit_probe(G)` 与 `confirm_runtime_display_recovery(..., G)` 之间并发推进到 `G+1`
+/// 且槽位 `1` 被他屏取代时，必须返回 `StaleTopology`、保留恢复事件并拒绝确认，直到新鲜匹配拓扑 `G+2` 到达。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b8_2_concurrent_topology_replacement_during_delivery_retains_recovery_until_fresh_match() {
+    use nndesk_application::{ControlMessage, RuntimeDisplayRecoveryConfirmOutcome};
+
+    let (orchestrator, sid, host_ep, viewer_ep, peers, _viewer, _viewer_gen, _init_neg) =
+        setup_b2_session_fixture_with_enumerator(Some(Arc::new(|| {
+            vec![
+                make_named_display_info(0, r"\\.\DISPLAY3", 2560, 1440, 1920),
+                make_named_display_info(1, r"\\.\DISPLAY1", 1920, 1080, 0),
+            ]
+        })))
+        .await;
+    orchestrator.update_displays(vec![
+        make_named_descriptor(0, r"\\.\DISPLAY1", 1920, 1080, 0),
+        make_named_descriptor(1, r"\\.\DISPLAY3", 2560, 1440, 1920),
+    ]);
+    let (base_gen, _) = orchestrator.displays_with_generation();
+    // 先直接验证原子确认 API 对过期拓扑代次返回 StaleTopology。
+    orchestrator.update_displays(vec![
+        make_named_descriptor(0, r"\\.\DISPLAY1", 1920, 1080, 0),
+        make_named_descriptor(1, r"\\.\DISPLAY2", 1280, 720, 1920),
+    ]);
+    assert_eq!(
+        orchestrator.confirm_runtime_display_recovery(sid, &[0], 1, r"\\.\DISPLAY1", base_gen),
+        RuntimeDisplayRecoveryConfirmOutcome::StaleTopology
+    );
+    assert_eq!(orchestrator.active_display_id(sid), Some(0));
+
+    let (webrtc_slot, _ctrl_rx, _dgram_rx) = crate::host_ext_handlers::WebRtcSessionSlot::new();
+    let runner = spawn_boxed_runner(
+        Box::new(RenumberingCapturer::new(
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(1u16)),
+        )),
+        Wave5Encoder {
+            codec: VideoCodecKind::H264,
+            hardware: false,
+            keyframe_pending: false,
+            keyframe_requests: Arc::new(AtomicUsize::new(0)),
+            configurations: Arc::new(Mutex::new(Vec::new())),
+        },
+        1,
+    );
+    let primary_runner = Arc::new(Mutex::new(Some(runner)));
+    let streams = SubordinateDisplayMap::new(
+        Arc::clone(&primary_runner),
+        Arc::new(Mutex::new(test_config(1500))),
+    );
+    streams.configure_primary_cursor(super::PrimaryCursorConfig {
+        display_id: 0,
+        binding_generation: 1,
+        requested_mode: nndesk_domain::CursorMode::DesktopLocal,
+        backend_label: "Stub",
+        view_only: false,
+        peer_supported: true,
+        privacy_active: false,
+    });
+    {
+        let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
+        let r = guard.as_ref().expect("primary runner");
+        streams
+            .attach_primary_runner(r, 0)
+            .expect("attach primary runner");
+        assert_eq!(r.publish_runtime_display_recovery(0, 1, r"\\.\DISPLAY1"), 1);
+    }
+
+    let runner_op_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let (init_gen, _) = orchestrator.displays_with_generation();
+    let mut sync_state = nndesk_application::SessionTopologySyncState::new(init_gen);
+    let triggered = Arc::new(AtomicBool::new(false));
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let injector: Arc<Mutex<Box<dyn nndesk_application::ports::media::InputInjector>>> =
+        Arc::new(Mutex::new(Box::new(MutatingTopologyInjector {
+            orchestrator: Arc::clone(&orchestrator),
+            triggered: Arc::clone(&triggered),
+            replacement_displays: vec![
+                make_named_descriptor(0, r"\\.\DISPLAY1", 1920, 1080, 0),
+                make_named_descriptor(1, r"\\.\DISPLAY2", 1280, 720, 1920),
+            ],
+            updates: Arc::clone(&updates),
+        })));
+    let cancel = CancellationToken::new();
+    let mut pending_neg = None;
+    let mut last_active = orchestrator.active_display_id(sid);
+    let mut pending = Some(0u16);
+    let mut retries = 1u8;
+
+    let first = crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
+        crate::session_pumps::RuntimeDisplayRecoveryReconcileArgs {
+            runner_op_lock: &runner_op_lock,
+            orchestrator: &orchestrator,
+            session_id: sid,
+            media_runner: &primary_runner,
+            streams: &streams,
+            webrtc_slot: &webrtc_slot,
+            peer: &peers.host,
+            sync_state: &mut sync_state,
+            injector: &injector,
+            allow_live_enumerate: false,
+            cancel: &cancel,
+            pending_recovery_negotiation: &mut pending_neg,
+        },
+        &mut last_active,
+        &mut pending,
+        &mut retries,
+    )
+    .await;
+    assert!(triggered.load(Ordering::Acquire));
+    assert!(!first, "投递期间拓扑被并发替换为冲突设备时必须返回 false");
+    assert_eq!(orchestrator.active_display_id(sid), Some(0));
+    assert!(
+        primary_runner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .expect("primary runner")
+            .peek_runtime_display_recovery()
+            .is_some(),
+        "StaleTopology 必须保留恢复事件等待下一拍新鲜匹配拓扑"
+    );
+
+    // 下一拍新鲜匹配拓扑 G+2 提交后收敛至 1。
+    let second = crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
+        crate::session_pumps::RuntimeDisplayRecoveryReconcileArgs {
+            runner_op_lock: &runner_op_lock,
+            orchestrator: &orchestrator,
+            session_id: sid,
+            media_runner: &primary_runner,
+            streams: &streams,
+            webrtc_slot: &webrtc_slot,
+            peer: &peers.host,
+            sync_state: &mut sync_state,
+            injector: &injector,
+            allow_live_enumerate: false,
+            cancel: &cancel,
+            pending_recovery_negotiation: &mut pending_neg,
+        },
+        &mut last_active,
+        &mut pending,
+        &mut retries,
+    )
+    .await;
+    assert!(second);
+    assert_eq!(orchestrator.active_display_id(sid), Some(1));
+    assert_eq!(updates.lock().unwrap_or_else(|p| p.into_inner()).len(), 1);
+    let mut saw_neg = false;
+    for _ in 0..2 {
+        match tokio::time::timeout(Duration::from_secs(2), peers.viewer.recv_control())
+            .await
+            .expect("recv control timeout")
+            .expect("recv control err")
+        {
+            Some(ControlMessage::NegotiateStream(neg)) => {
+                assert_eq!((neg.display_id, neg.width, neg.height), (1, 1920, 1080));
+                saw_neg = true;
+            }
+            Some(ControlMessage::DisplayTopology(_)) => {}
+            other => panic!("意外控制消息：{other:?}"),
+        }
+    }
+    assert!(saw_neg);
+
+    let maybe_runner = primary_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(r) = maybe_runner {
+        stop_runner(r).await;
+    }
+    peers.close().await;
+    let _ = orchestrator
+        .disconnect_session(
+            sid,
+            "done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await;
+    drop(viewer_ep);
+    drop(host_ep);
+}
+
+/// B8.3 回归：VRAM 首帧到达前重开 DXGI 至 `1` 后降级 GDI，通过 `publish_vram_gdi_handoff_display_state`
+/// 发布 `(0 -> 1, \\.\DISPLAY1)`，后续 ABR 连续 3 拍收敛至 `1` 且零次调用 `select_display(0)`。
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b8_3_vram_handoff_reopened_before_first_frame_reconciles_abr_without_switch_back() {
+    use nndesk_application::ControlMessage;
+
+    use crate::session_pumps::media::{
+        DisplaySwitchAction, display_switch_action, settle_display_switch, sync_runner_switch_state,
+    };
+
+    let (orchestrator, sid, host_ep, viewer_ep, peers, _viewer, _viewer_gen, _init_neg) =
+        setup_b2_session_fixture_with_enumerator(Some(Arc::new(|| {
+            vec![
+                make_named_display_info(0, r"\\.\DISPLAY3", 2560, 1440, 1920),
+                make_named_display_info(1, r"\\.\DISPLAY1", 1920, 1080, 0),
+            ]
+        })))
+        .await;
+    orchestrator.update_displays(vec![
+        make_named_descriptor(0, r"\\.\DISPLAY1", 1920, 1080, 0),
+        make_named_descriptor(1, r"\\.\DISPLAY3", 2560, 1440, 1920),
+    ]);
+    let (webrtc_slot, _ctrl_rx, _dgram_rx) = crate::host_ext_handlers::WebRtcSessionSlot::new();
+    let selected = Arc::new(Mutex::new(Vec::new()));
+    let runner = spawn_boxed_runner(
+        Box::new(RenumberingCapturer::new(
+            Arc::clone(&selected),
+            Arc::new(Mutex::new(1u16)),
+        )),
+        Wave5Encoder {
+            codec: VideoCodecKind::H264,
+            hardware: false,
+            keyframe_pending: false,
+            keyframe_requests: Arc::new(AtomicUsize::new(0)),
+            configurations: Arc::new(Mutex::new(Vec::new())),
+        },
+        1,
+    );
+    let primary_runner = Arc::new(Mutex::new(Some(runner)));
+    let streams = SubordinateDisplayMap::new(
+        Arc::clone(&primary_runner),
+        Arc::new(Mutex::new(test_config(1500))),
+    );
+    streams.configure_primary_cursor(super::PrimaryCursorConfig {
+        display_id: 0,
+        binding_generation: 1,
+        requested_mode: nndesk_domain::CursorMode::DesktopLocal,
+        backend_label: "GDI",
+        view_only: false,
+        peer_supported: true,
+        privacy_active: false,
+    });
+    {
+        let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
+        let r = guard.as_ref().expect("primary runner");
+        streams
+            .attach_primary_runner(r, 0)
+            .expect("attach primary runner");
+        assert_eq!(
+            r.publish_vram_gdi_handoff_display_state(
+                0,
+                1,
+                Some(r"\\.\DISPLAY1"),
+                Some(r"\\.\DISPLAY1"),
+            ),
+            Some(1)
+        );
+    }
+
+    let runner_op_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let (init_gen, _) = orchestrator.displays_with_generation();
+    let mut sync_state = nndesk_application::SessionTopologySyncState::new(init_gen);
+    let injector: Arc<Mutex<Box<dyn nndesk_application::ports::media::InputInjector>>> =
+        Arc::new(Mutex::new(Box::new(NoopInputInjector)));
+    let cancel = CancellationToken::new();
+    let mut pending_neg = None;
+    let mut last_active = orchestrator.active_display_id(sid);
+    let mut pending = Some(0u16);
+    let mut retries = 0u8;
+    let mut last_instance = None;
+
+    for tick in 0..3 {
+        let reconciled = crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
+            crate::session_pumps::RuntimeDisplayRecoveryReconcileArgs {
+                runner_op_lock: &runner_op_lock,
+                orchestrator: &orchestrator,
+                session_id: sid,
+                media_runner: &primary_runner,
+                streams: &streams,
+                webrtc_slot: &webrtc_slot,
+                peer: &peers.host,
+                sync_state: &mut sync_state,
+                injector: &injector,
+                allow_live_enumerate: false,
+                cancel: &cancel,
+                pending_recovery_negotiation: &mut pending_neg,
+            },
+            &mut last_active,
+            &mut pending,
+            &mut retries,
+        )
+        .await;
+        assert_eq!(reconciled, tick == 0);
+        let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
+        let (event, _, live_id) = guard
+            .as_ref()
+            .expect("primary runner")
+            .snapshot_runtime_display_recovery();
+        if event.is_none() {
+            sync_runner_switch_state(
+                &mut last_instance,
+                &mut pending,
+                &mut retries,
+                guard.as_ref().map(|r| (r.instance_id(), live_id)),
+                orchestrator.active_display_id(sid),
+            );
+            if let Some(target) = pending {
+                let action = display_switch_action(live_id, target, retries);
+                assert_ne!(action, DisplaySwitchAction::Send);
+                settle_display_switch(action, &mut pending, &mut retries);
+            }
+        }
+    }
+    assert_eq!(orchestrator.active_display_id(sid), Some(1));
+    assert!(
+        selected
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+    );
+    let mut saw_neg = false;
+    for _ in 0..2 {
+        match tokio::time::timeout(Duration::from_secs(2), peers.viewer.recv_control())
+            .await
+            .expect("recv control timeout")
+            .expect("recv control err")
+        {
+            Some(ControlMessage::NegotiateStream(neg)) => {
+                assert_eq!((neg.display_id, neg.width, neg.height), (1, 1920, 1080));
+                saw_neg = true;
+            }
+            Some(ControlMessage::DisplayTopology(_)) => {}
+            other => panic!("意外控制消息：{other:?}"),
+        }
+    }
+    assert!(saw_neg);
+
+    let maybe_runner = primary_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(r) = maybe_runner {
+        stop_runner(r).await;
+    }
+    peers.close().await;
+    let _ = orchestrator
+        .disconnect_session(
+            sid,
+            "done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await;
+    drop(viewer_ep);
+    drop(host_ep);
+}
+
+/// N10 回归：无枚举器模式下缓存拓扑缺少恢复 ID 或设备名为空白时，必须保留恢复事件且不得确认。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n10_no_enumerator_missing_or_blank_cached_descriptor_retains_recovery() {
+    let (orchestrator, sid, host_ep, viewer_ep, peers, _viewer, _viewer_gen, _init_neg) =
+        setup_b2_session_fixture().await;
+    let (webrtc_slot, _ctrl_rx, _dgram_rx) = crate::host_ext_handlers::WebRtcSessionSlot::new();
+    let runner = spawn_boxed_runner(
+        Box::new(RenumberingCapturer::new(
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(1u16)),
+        )),
+        Wave5Encoder {
+            codec: VideoCodecKind::H264,
+            hardware: false,
+            keyframe_pending: false,
+            keyframe_requests: Arc::new(AtomicUsize::new(0)),
+            configurations: Arc::new(Mutex::new(Vec::new())),
+        },
+        1,
+    );
+    let primary_runner = Arc::new(Mutex::new(Some(runner)));
+    let streams = SubordinateDisplayMap::new(
+        Arc::clone(&primary_runner),
+        Arc::new(Mutex::new(test_config(1500))),
+    );
+    {
+        let guard = primary_runner.lock().unwrap_or_else(|p| p.into_inner());
+        let r = guard.as_ref().expect("primary runner");
+        assert_eq!(r.publish_runtime_display_recovery(0, 1, r"\\.\DISPLAY1"), 1);
+    }
+    let runner_op_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let mut sync_state = nndesk_application::SessionTopologySyncState::for_startup();
+    let injector: Arc<Mutex<Box<dyn nndesk_application::ports::media::InputInjector>>> =
+        Arc::new(Mutex::new(Box::new(NoopInputInjector)));
+    let cancel = CancellationToken::new();
+    let mut pending_neg = None;
+    let mut last_active = orchestrator.active_display_id(sid);
+    let mut pending = Some(0u16);
+    let mut retries = 0u8;
+
+    for (label, displays) in [
+        (
+            "缺少恢复 ID",
+            vec![make_named_descriptor(0, r"\\.\DISPLAY1", 1920, 1080, 0)],
+        ),
+        (
+            "恢复 ID 设备名为空白",
+            vec![
+                make_named_descriptor(0, r"\\.\DISPLAY1", 1920, 1080, 0),
+                make_named_descriptor(1, "   ", 1920, 1080, 1920),
+            ],
+        ),
+    ] {
+        orchestrator.update_displays(displays);
+        let ok = crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
+            crate::session_pumps::RuntimeDisplayRecoveryReconcileArgs {
+                runner_op_lock: &runner_op_lock,
+                orchestrator: &orchestrator,
+                session_id: sid,
+                media_runner: &primary_runner,
+                streams: &streams,
+                webrtc_slot: &webrtc_slot,
+                peer: &peers.host,
+                sync_state: &mut sync_state,
+                injector: &injector,
+                allow_live_enumerate: false,
+                cancel: &cancel,
+                pending_recovery_negotiation: &mut pending_neg,
+            },
+            &mut last_active,
+            &mut pending,
+            &mut retries,
+        )
+        .await;
+        assert!(!ok, "{label}: 无枚举器模式必须拒绝确认");
+        assert_eq!(orchestrator.active_display_id(sid), Some(0));
+        assert!(
+            primary_runner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .expect("primary runner")
+                .peek_runtime_display_recovery()
+                .is_some(),
+            "{label}: 必须保留恢复事件"
+        );
+    }
+
+    let maybe_runner = primary_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(r) = maybe_runner {
+        stop_runner(r).await;
+    }
+    peers.close().await;
+    let _ = orchestrator
+        .disconnect_session(
+            sid,
+            "done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await;
+    drop(viewer_ep);
+    drop(host_ep);
+}
+
+/// N11 回归：存在待消费恢复事件 `0 -> 1` 时，显式 `switch_display_confirmed(0)` 成功切回旧 ID `0`
+/// 必须清除遗留恢复事件，后续对账拍不得误判为「发布进行中」。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n11_explicit_switch_back_to_previous_id_clears_obsolete_recovery() {
+    let (orchestrator, sid, host_ep, viewer_ep, peers, _viewer, _viewer_gen, _init_neg) =
+        setup_b2_session_fixture().await;
+    orchestrator.update_displays(vec![
+        make_named_descriptor(0, r"\\.\DISPLAY1", 1920, 1080, 0),
+        make_named_descriptor(1, r"\\.\DISPLAY1", 1920, 1080, 0),
+    ]);
+    let (webrtc_slot, _ctrl_rx, _dgram_rx) = crate::host_ext_handlers::WebRtcSessionSlot::new();
+    let mut capturer =
+        RenumberingCapturer::new(Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(1u16)));
+    capturer.renumber_on_select = Some((0, 0));
+    let runner = spawn_boxed_runner(
+        Box::new(capturer),
+        Wave5Encoder {
+            codec: VideoCodecKind::H264,
+            hardware: false,
+            keyframe_pending: false,
+            keyframe_requests: Arc::new(AtomicUsize::new(0)),
+            configurations: Arc::new(Mutex::new(Vec::new())),
+        },
+        1,
+    );
+    assert_eq!(
+        runner.publish_runtime_display_recovery(0, 1, r"\\.\DISPLAY1"),
+        1
+    );
+    let actual_id = runner
+        .switch_display_confirmed(0)
+        .expect("explicit switch back to 0");
+    assert_eq!(actual_id, 0);
+    assert_eq!(
+        runner.snapshot_runtime_display_recovery(),
+        (None, 2, 0),
+        "显式切回旧 ID 0 必须清除遗留恢复事件并递增代次"
+    );
+
+    let primary_runner = Arc::new(Mutex::new(Some(runner)));
+    let streams = SubordinateDisplayMap::new(
+        Arc::clone(&primary_runner),
+        Arc::new(Mutex::new(test_config(1500))),
+    );
+    let runner_op_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let mut sync_state = nndesk_application::SessionTopologySyncState::for_startup();
+    let injector: Arc<Mutex<Box<dyn nndesk_application::ports::media::InputInjector>>> =
+        Arc::new(Mutex::new(Box::new(NoopInputInjector)));
+    let cancel = CancellationToken::new();
+    let mut pending_neg = None;
+    let mut last_active = orchestrator.active_display_id(sid);
+    let mut pending = None;
+    let mut retries = 0u8;
+    let ok = crate::session_pumps::run_locked_runtime_display_recovery_reconcile(
+        crate::session_pumps::RuntimeDisplayRecoveryReconcileArgs {
+            runner_op_lock: &runner_op_lock,
+            orchestrator: &orchestrator,
+            session_id: sid,
+            media_runner: &primary_runner,
+            streams: &streams,
+            webrtc_slot: &webrtc_slot,
+            peer: &peers.host,
+            sync_state: &mut sync_state,
+            injector: &injector,
+            allow_live_enumerate: false,
+            cancel: &cancel,
+            pending_recovery_negotiation: &mut pending_neg,
+        },
+        &mut last_active,
+        &mut pending,
+        &mut retries,
+    )
+    .await;
+    assert!(!ok);
+    assert_eq!(orchestrator.active_display_id(sid), Some(0));
+
+    let maybe_runner = primary_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    if let Some(r) = maybe_runner {
+        stop_runner(r).await;
+    }
+    peers.close().await;
+    let _ = orchestrator
+        .disconnect_session(
+            sid,
+            "done",
+            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
+        )
+        .await;
+    drop(viewer_ep);
+    drop(host_ep);
+}

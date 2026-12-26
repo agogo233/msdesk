@@ -321,6 +321,50 @@ impl SharedHostCounters {
         self.runner_instance_id.load(Ordering::Acquire)
     }
 
+    /// 在调用方已持有 `runtime_display_recovery` 互斥锁的前提下记录或合并连续同设备恢复链。
+    ///
+    /// 合并约束：仅当 `runner_instance_id`、`device_name`（忽略大小写）均一致且新事件前驱
+    /// `previous_display_id == existing.recovered_display_id` 时才保留最初 `previous_display_id`
+    /// 并追加去重后的 `prior_display_ids`（支持 `0 → 1 → 0` 回弹）；否则重开新链。
+    /// 空白设备名或 `previous_display_id == recovered_display_id` 不改动状态且返回 `0`。
+    fn record_runtime_display_recovery_locked(
+        &self,
+        guard: &mut Option<crate::pipeline::RuntimeDisplayRecoveryEvent>,
+        previous_display_id: u16,
+        recovered_display_id: u16,
+        device_name: &str,
+    ) -> u64 {
+        let trimmed = device_name.trim();
+        if trimmed.is_empty() || previous_display_id == recovered_display_id {
+            return 0;
+        }
+        let runner_instance_id = self.runner_instance_id.load(Ordering::Acquire);
+        let (origin_previous_id, prior_display_ids) = match guard.as_ref() {
+            Some(existing)
+                if existing.runner_instance_id == runner_instance_id
+                    && existing.recovered_display_id == previous_display_id
+                    && existing.device_name.eq_ignore_ascii_case(trimmed) =>
+            {
+                let mut prior = existing.prior_display_ids.clone();
+                if !prior.contains(&previous_display_id) {
+                    prior.push(previous_display_id);
+                }
+                (existing.previous_display_id, prior)
+            }
+            _ => (previous_display_id, vec![previous_display_id]),
+        };
+        let recovery_generation = self.recovery_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        *guard = Some(crate::pipeline::RuntimeDisplayRecoveryEvent {
+            previous_display_id: origin_previous_id,
+            prior_display_ids,
+            recovered_display_id,
+            device_name: trimmed.to_owned(),
+            runner_instance_id,
+            recovery_generation,
+        });
+        recovery_generation
+    }
+
     /// 记录一次按设备名透明恢复后的合法重编号事件；忽略空白设备名或 ID 未变化的无效调用（返回 `0`）。
     ///
     /// 锁序约束：必须在发布新 `active_display_id`（`Ordering::Release`）之前调用，
@@ -331,23 +375,17 @@ impl SharedHostCounters {
         recovered_display_id: u16,
         device_name: impl Into<String>,
     ) -> u64 {
-        let trimmed = device_name.into().trim().to_owned();
-        if trimmed.is_empty() || previous_display_id == recovered_display_id {
-            return 0;
-        }
+        let name = device_name.into();
         let mut guard = self
             .runtime_display_recovery
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let recovery_generation = self.recovery_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        *guard = Some(crate::pipeline::RuntimeDisplayRecoveryEvent {
+        self.record_runtime_display_recovery_locked(
+            &mut guard,
             previous_display_id,
             recovered_display_id,
-            device_name: trimmed,
-            runner_instance_id: self.runner_instance_id.load(Ordering::Acquire),
-            recovery_generation,
-        });
-        recovery_generation
+            &name,
+        )
     }
 
     /// 单锁原子发布运行期按设备名透明恢复后的合法重编号事件、`recovery_generation` 与新 `active_display_id`。
@@ -362,25 +400,41 @@ impl SharedHostCounters {
         recovered_display_id: u16,
         device_name: impl Into<String>,
     ) -> u64 {
-        let trimmed = device_name.into().trim().to_owned();
+        let name = device_name.into();
         let mut guard = self
             .runtime_display_recovery
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if !trimmed.is_empty() && previous_display_id != recovered_display_id {
-            let recovery_generation = self.recovery_generation.fetch_add(1, Ordering::AcqRel) + 1;
-            *guard = Some(crate::pipeline::RuntimeDisplayRecoveryEvent {
-                previous_display_id,
-                recovered_display_id,
-                device_name: trimmed,
-                runner_instance_id: self.runner_instance_id.load(Ordering::Acquire),
-                recovery_generation,
-            });
-            active_display_id.store(recovered_display_id, Ordering::Release);
-            return recovery_generation;
-        }
+        let recovery_generation = self.record_runtime_display_recovery_locked(
+            &mut guard,
+            previous_display_id,
+            recovered_display_id,
+            &name,
+        );
         active_display_id.store(recovered_display_id, Ordering::Release);
-        0
+        recovery_generation
+    }
+
+    /// 在单把恢复互斥锁内清除待消费的自动恢复事件并发布新的权威 `active_display_id`。
+    ///
+    /// 设计原因：显式切屏成功（包括切回旧数字 ID `previous_display_id`）或兜底更换到另一物理设备后，
+    /// 若不清理遗留恢复事件，ABR 会将其误判为「发布进行中」而持续压制纠偏。仅当确实清除了事件时才
+    /// 递增 `recovery_generation`，避免无恢复场景下的纯显式切屏改变代次契约。
+    pub fn clear_runtime_display_recovery_and_store_active_display(
+        &self,
+        active_display_id: &AtomicU16,
+        new_display_id: u16,
+    ) -> bool {
+        let mut guard = self
+            .runtime_display_recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let cleared = guard.take().is_some();
+        if cleared {
+            self.recovery_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        active_display_id.store(new_display_id, Ordering::Release);
+        cleared
     }
 
     /// 在单把互斥锁内一致读取 `(待消费恢复事件, recovery_generation, active_display_id)` 三元组快照，
