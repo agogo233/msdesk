@@ -144,6 +144,14 @@ fn rollback_media_profile_transaction_entry(
     restore_committed_media_profile(entry, &transaction.candidate_profile, host_caps, displays)
 }
 
+/// 运行期自动恢复对账读取的会话显式切屏基线快照。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RuntimeDisplayRecoveryBaseline {
+    pub active_display_id: u16,
+    pub explicit_selection_revision: u64,
+    pub has_pending_explicit_selection: bool,
+}
+
 /// 运行期显示恢复原子确认结果：区分成功提交、被更新显式切屏取代与拓扑代次/身份过期。
 #[derive(Clone, Debug, PartialEq)]
 pub enum RuntimeDisplayRecoveryConfirmOutcome {
@@ -153,16 +161,52 @@ pub enum RuntimeDisplayRecoveryConfirmOutcome {
 }
 
 impl HostSessionOrchestrator {
-    /// 在单把编排器状态锁内原子校验会话、前驱逻辑显示 ID 集合、拓扑代际与恢复目标 `(id, device_name)`，
-    /// 校验全部通过后才迁移 `active_display_id` 并基于同一快照重算 `StreamNegotiation`。
+    /// 在单把编排器状态锁内读取会话当前逻辑显示 ID、显式切屏修订号与是否存在排队中的显式切屏。
+    ///
+    /// 设计原因：将显示 ID 与显式切屏修订/排队标记置于同一锁快照内读取，避免恢复对账误把“显式切屏
+    /// 选中了中间前驱 ID”或“显式切屏正排队等待 `runner_op_lock`”判为无竞争自动恢复。
+    pub fn runtime_recovery_baseline(
+        &self,
+        session_id: SessionId,
+    ) -> Option<RuntimeDisplayRecoveryBaseline> {
+        let guard = self.state.lock().expect("host state mutex poisoned");
+        let entry = guard.sessions.get(&session_id)?;
+        Some(RuntimeDisplayRecoveryBaseline {
+            active_display_id: entry.record.active_display_id,
+            explicit_selection_revision: entry.explicit_display_selection_revision,
+            has_pending_explicit_selection: entry
+                .pending_explicit_display_selection_revision
+                .is_some(),
+        })
+    }
+
+    /// 仅当会话当前逻辑显示 ID 仍等于 `expected_display_id` 时清除排队中的显式切屏标记，
+    /// 供物理运行器在显式切屏失败前消失等无法结算的路径清理状态而不覆写新目标。
+    pub fn clear_pending_explicit_display_selection_if_matches(
+        &self,
+        session_id: SessionId,
+        expected_display_id: u16,
+    ) {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        if let Some(entry) = guard.sessions.get_mut(&session_id)
+            && entry.record.active_display_id == expected_display_id
+        {
+            entry.pending_explicit_display_selection_revision = None;
+        }
+    }
+
+    /// 在单把编排器状态锁内原子校验会话、显式切屏修订号、排队中的显式切屏标记、前驱逻辑显示 ID 集合、
+    /// 拓扑代际与恢复目标 `(id, device_name)`，校验全部通过后才迁移 `active_display_id` 并基于同一快照重算 `StreamNegotiation`。
     ///
     /// 返回语义：
-    /// - `Superseded`：会话已消失或当前逻辑目标已不在 `expected_previous_display_ids` 内（已被显式切屏取代）；
+    /// - `Superseded`：会话已消失、存在排队中的显式切屏、显式切屏修订号已推进或当前逻辑目标已不在
+    ///   `expected_previous_display_ids` 内（已被显式切屏取代，含切到合并恢复中间前驱 ID 的情形）；
     /// - `StaleTopology`：设备名为空、拓扑代际变化或目标槽位设备名不匹配（调用方必须保留恢复事件等待下一拍重试）。
     pub fn confirm_runtime_display_recovery(
         &self,
         session_id: SessionId,
         expected_previous_display_ids: &[u16],
+        expected_explicit_selection_revision: u64,
         recovered_display_id: u16,
         expected_device_name: &str,
         expected_topology_generation: u64,
@@ -171,7 +215,10 @@ impl HostSessionOrchestrator {
         let Some(entry) = guard.sessions.get(&session_id) else {
             return RuntimeDisplayRecoveryConfirmOutcome::Superseded;
         };
-        if !expected_previous_display_ids.contains(&entry.record.active_display_id) {
+        if entry.pending_explicit_display_selection_revision.is_some()
+            || entry.explicit_display_selection_revision != expected_explicit_selection_revision
+            || !expected_previous_display_ids.contains(&entry.record.active_display_id)
+        {
             return RuntimeDisplayRecoveryConfirmOutcome::Superseded;
         }
         let expected_name = expected_device_name.trim();
@@ -202,8 +249,8 @@ impl HostSessionOrchestrator {
     }
 
     /// 仅当编排器逻辑 `active_display_id` 仍等于 `requested_display_id` 时，原子提交采集端真实确认的
-    /// `actual_display_id`（允许合法物理重编号，同时拦截已被新切屏取代的迟到确认），
-    /// 并确保返回的权威 `StreamNegotiation.display_id` 严格等于 `actual_display_id`。
+    /// `actual_display_id`（允许合法物理重编号，同时拦截已被新切屏取代的迟到确认）并清除排队中的显式切屏标记，
+    /// 确保返回的权威 `StreamNegotiation.display_id` 严格等于 `actual_display_id`。
     pub fn confirm_active_display_if_matches(
         &self,
         session_id: SessionId,
@@ -217,6 +264,7 @@ impl HostSessionOrchestrator {
         if entry.record.active_display_id != requested_display_id {
             return None;
         }
+        entry.pending_explicit_display_selection_revision = None;
         if actual_display_id != requested_display_id
             || entry.record.negotiated.display_id != actual_display_id
         {
@@ -226,24 +274,26 @@ impl HostSessionOrchestrator {
         Some(entry.record.negotiated.clone())
     }
 
-    /// 仅当编排器逻辑 `active_display_id` 仍停留在失败目标上时，将其回退至采集线程实际仍在抓取的
-    /// `actual_display_id` 并重算会话协商参数，返回回退后的权威 `StreamNegotiation` 供宿主同步告知观看端。
+    /// 仅当编排器逻辑 `active_display_id` 仍停留在失败目标上时，清除排队中的显式切屏标记，
+    /// 并将其回退至采集线程实际仍在抓取的 `actual_display_id` 重算会话协商参数。
     ///
-    /// 并发约束：通过比较 `expected_failed_target` 避免晚到的旧切屏失败覆写用户随后发起的新切屏目标。
+    /// 并发约束：通过比较 `expected_failed_target` 避免晚到的旧切屏失败覆写用户随后发起的新切屏目标；
+    /// 即使 `expected_failed_target == actual_display_id`，也必须在持锁匹配后清除排队中的显式切屏标记。
     pub fn reconcile_active_display_if_matches(
         &self,
         session_id: SessionId,
         expected_failed_target: u16,
         actual_display_id: u16,
     ) -> Option<StreamNegotiation> {
-        if expected_failed_target == actual_display_id {
-            return None;
-        }
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         let host_caps = guard.config.capabilities.clone();
         let displays_snapshot = guard.config.displays.clone();
         let entry = guard.sessions.get_mut(&session_id)?;
         if entry.record.active_display_id != expected_failed_target {
+            return None;
+        }
+        entry.pending_explicit_display_selection_revision = None;
+        if expected_failed_target == actual_display_id {
             return None;
         }
         entry.record.active_display_id = actual_display_id;
@@ -590,6 +640,10 @@ impl HostSessionOrchestrator {
             }
             ControlMessage::SwitchDisplay { display_id } => {
                 entry.record.active_display_id = *display_id;
+                entry.explicit_display_selection_revision =
+                    entry.explicit_display_selection_revision.wrapping_add(1);
+                entry.pending_explicit_display_selection_revision =
+                    Some(entry.explicit_display_selection_revision);
                 recompute_session_negotiation(entry, None, &host_caps, &displays_snapshot, None);
                 Ok(())
             }
@@ -661,6 +715,9 @@ impl HostSessionOrchestrator {
                     .ensure_unique_display_id(&handle, &displays_snapshot);
                 state.slot_registry.record_attached(session_id, &handle);
                 entry.record.active_display_id = handle.display_id;
+                entry.explicit_display_selection_revision =
+                    entry.explicit_display_selection_revision.wrapping_add(1);
+                entry.pending_explicit_display_selection_revision = None;
                 recompute_session_negotiation(
                     entry,
                     None,
@@ -728,6 +785,9 @@ impl HostSessionOrchestrator {
                 let updated_displays = &state.config.displays;
                 if entry.record.active_display_id == *display_id {
                     select_fallback_display(entry, updated_displays)?;
+                    entry.explicit_display_selection_revision =
+                        entry.explicit_display_selection_revision.wrapping_add(1);
+                    entry.pending_explicit_display_selection_revision = None;
                     recompute_session_negotiation(entry, None, &host_caps, updated_displays, None);
                 }
                 entry.record.subscribed_displays =
@@ -776,6 +836,9 @@ impl HostSessionOrchestrator {
                     .ensure_unique_display_id(&handle, &displays_snapshot);
                 state.slot_registry.record_attached(session_id, &handle);
                 entry.record.active_display_id = handle.display_id;
+                entry.explicit_display_selection_revision =
+                    entry.explicit_display_selection_revision.wrapping_add(1);
+                entry.pending_explicit_display_selection_revision = None;
                 recompute_session_negotiation(
                     entry,
                     None,
@@ -982,6 +1045,11 @@ pub(super) fn reconcile_restored_displays(
     let active = entry.record.active_display_id;
     if detached_ids.contains(&active) || !displays.iter().any(|display| display.id == active) {
         select_fallback_display(entry, displays)?;
+        // 还原或回滚切换了逻辑主屏，必须同步推进显式修订并清掉旧的目标排队标记，
+        // 防止此前挂起的 SwitchDisplay(已卸载虚拟屏) 永久阻塞后续自动恢复。
+        entry.explicit_display_selection_revision =
+            entry.explicit_display_selection_revision.wrapping_add(1);
+        entry.pending_explicit_display_selection_revision = None;
     }
     entry.record.subscribed_displays = entry.display_slots.subscribed_displays().clone();
     recompute_session_negotiation(entry, None, host_caps, displays, None);

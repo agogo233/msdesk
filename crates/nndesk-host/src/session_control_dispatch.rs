@@ -104,6 +104,14 @@ pub(crate) async fn run_locked_explicit_display_switch(
                 .unwrap_or_else(|p| p.into_inner())
                 .as_ref()
                 .map(|runner| runner.active_display_id());
+            if actual_id.is_none() {
+                // 物理运行器在切屏失败结算前已消失，仅当逻辑目标仍为本次请求时清理排队标记。
+                args.orchestrator
+                    .clear_pending_explicit_display_selection_if_matches(
+                        args.session_id,
+                        display_id,
+                    );
+            }
             if let Some(actual_display_id) = actual_id
                 && let Some(restored_neg) = args.orchestrator.reconcile_active_display_if_matches(
                     args.session_id,

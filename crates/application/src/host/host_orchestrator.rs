@@ -157,6 +157,10 @@ pub(crate) struct ActiveHostSession {
     pub effective_fallback: Option<EffectiveStreamConstraint>,
     pub media_revision: u64,
     pub rollback_snapshot: Option<CommittedHostMediaProfile>,
+    /// 显式切屏或虚拟屏主动切换接受时单调递增；运行期自动恢复与拓扑重编号绝不修改此字段。
+    pub explicit_display_selection_revision: u64,
+    /// 已受理但尚未在物理采集运行器上落地/回退结算的显式 `SwitchDisplay` 修订号。
+    pub pending_explicit_display_selection_revision: Option<u64>,
 }
 
 /// A的已提交格式恢复与B候选交叠时，只写A的last-committed fallback，完整保留B的运行协商状态。
@@ -939,6 +943,10 @@ impl HostSessionOrchestrator {
             })
         {
             entry.record.active_display_id = previous;
+            // 回滚未确认挂载的虚拟屏改变了逻辑主屏，同步推进修订并清除旧的排队显式切屏标记。
+            entry.explicit_display_selection_revision =
+                entry.explicit_display_selection_revision.wrapping_add(1);
+            entry.pending_explicit_display_selection_revision = None;
         }
         let detached_ids: Vec<u16> = removed.then_some(detached_id).into_iter().collect();
         reconcile_restored_displays(entry, &detached_ids, &host_caps, &displays)?;

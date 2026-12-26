@@ -572,10 +572,11 @@ fn runner_matches_recovery_event(
 /// - 持锁后以 `snapshot_runtime_display_recovery` 单锁一致读取 `(event, recovery_generation, active_display_id)`：
 ///   先判定实例一致性，再在 `live_active_display_id != event.recovered_display_id` 时用
 ///   `accepts_previous_display_id` 区分发布进行中（保留）与过期（清理），以兼容 `0 → 1 → 0` 回弹；
-/// - 必须在 `confirm_runtime_display_recovery` 前刷新、校验并记录匹配设备身份的最新拓扑代际
-///   及同步注入器，无枚举器模式同样要求缓存拓扑精确匹配 `(recovered_display_id, device_name)`；
-/// - 任何 `.await` 返回后必须复核 `runner_matches_recovery_event`，并原子认领 `clear_recovery_event_if_generation`
-///   后才允许更新光标路由与发送 `NegotiateStream`；
+/// - 必须在 `confirm_runtime_display_recovery` 前刷新、校验并记录匹配设备身份的最新拓扑代际、
+///   同步注入器并完成同槽位副屏退订；
+/// - 任何 `.await` 返回后必须复核 `runner_matches_recovery_event`，并只在最后一次 `.await` 之后
+///   以 `confirm_runtime_display_recovery` 与 `clear_recovery_event_if_generation` 无 await 原子收口，
+///   才允许更新光标路由与发送 `NegotiateStream`；
 /// - 不持有任何 `std::sync::MutexGuard` 跨越 `.await`。
 pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
     args: RuntimeDisplayRecoveryReconcileArgs<'_>,
@@ -622,6 +623,15 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
             if (live_instance_id, live_gen, live_active_display_id)
                 != (pending_instance_id, pending_gen, pending_display_id)
             {
+                *args.pending_recovery_negotiation = None;
+                return false;
+            }
+            let Some(baseline) = args.orchestrator.runtime_recovery_baseline(args.session_id)
+            else {
+                *args.pending_recovery_negotiation = None;
+                return false;
+            };
+            if baseline.has_pending_explicit_selection {
                 *args.pending_recovery_negotiation = None;
                 return false;
             }
@@ -702,10 +712,12 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
         );
         return false;
     }
-    if !args
-        .orchestrator
-        .active_display_id(args.session_id)
-        .is_some_and(|id| event.accepts_previous_display_id(id))
+    let Some(baseline) = args.orchestrator.runtime_recovery_baseline(args.session_id) else {
+        clear_recovery_event_if_generation(args.media_runner, event.recovery_generation);
+        return false;
+    };
+    if baseline.has_pending_explicit_selection
+        || !event.accepts_previous_display_id(baseline.active_display_id)
     {
         clear_recovery_event_if_generation(args.media_runner, event.recovery_generation);
         debug!(
@@ -715,10 +727,13 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
             recovered_display_id = event.recovered_display_id,
             device_name = %event.device_name,
             recovery_generation = event.recovery_generation,
+            explicit_selection_revision = baseline.explicit_selection_revision,
+            has_pending_explicit_selection = baseline.has_pending_explicit_selection,
             "无头被控端运行期显示恢复重编号事件已被更新显式切屏取代，保留当前目标"
         );
         return false;
     }
+    let expected_explicit_rev = baseline.explicit_selection_revision;
     if args.cancel.is_cancelled() {
         return false;
     }
@@ -882,12 +897,64 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
         }
         validated_topology_gen = cached_gen;
     }
+    // 副屏退订包含异步关闭窗口，必须在最终原子确认前完成，避免确认后拓扑/显式切屏变化导致状态污染。
+    if args
+        .streams
+        .contains_subordinate(event.recovered_display_id)
+    {
+        if args.cancel.is_cancelled() || !runner_matches_recovery_event(args.media_runner, &event) {
+            return false;
+        }
+        let Some(pre_teardown_baseline) =
+            args.orchestrator.runtime_recovery_baseline(args.session_id)
+        else {
+            clear_recovery_event_if_generation(args.media_runner, event.recovery_generation);
+            return false;
+        };
+        if pre_teardown_baseline.has_pending_explicit_selection
+            || pre_teardown_baseline.explicit_selection_revision != expected_explicit_rev
+            || !event.accepts_previous_display_id(pre_teardown_baseline.active_display_id)
+        {
+            clear_recovery_event_if_generation(args.media_runner, event.recovery_generation);
+            debug!(
+                session_id = %args.session_id,
+                previous_display_id = event.previous_display_id,
+                prior_display_ids = ?event.prior_display_ids,
+                recovered_display_id = event.recovered_display_id,
+                device_name = %event.device_name,
+                recovery_generation = event.recovery_generation,
+                explicit_selection_revision = pre_teardown_baseline.explicit_selection_revision,
+                expected_explicit_rev,
+                has_pending_explicit_selection = pre_teardown_baseline.has_pending_explicit_selection,
+                "无头被控端运行期显示恢复在退订副屏前已被更新显式切屏取代，跳过退订"
+            );
+            return false;
+        }
+        if !args
+            .orchestrator
+            .session_has_topology(args.session_id, validated_topology_gen)
+        {
+            tracing::warn!(
+                session_id = %args.session_id,
+                validated_topology_gen,
+                recovered_display_id = event.recovered_display_id,
+                device_name = %event.device_name,
+                recovery_generation = event.recovery_generation,
+                "无头被控端运行期显示恢复在退订副屏前拓扑已变更，保留事件等待下一拍重试"
+            );
+            return false;
+        }
+        args.streams
+            .unsubscribe_display(event.recovered_display_id)
+            .await;
+    }
     if args.cancel.is_cancelled() || !runner_matches_recovery_event(args.media_runner, &event) {
         return false;
     }
-    let latest_neg = match args.orchestrator.confirm_runtime_display_recovery(
+    let current_neg = match args.orchestrator.confirm_runtime_display_recovery(
         args.session_id,
         &event.prior_display_ids,
+        expected_explicit_rev,
         event.recovered_display_id,
         &event.device_name,
         validated_topology_gen,
@@ -902,7 +969,8 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
                 recovered_display_id = event.recovered_display_id,
                 device_name = %event.device_name,
                 recovery_generation = event.recovery_generation,
-                "无头被控端运行期显示恢复在拓扑刷新期间已被更新显式切屏取代，保留当前目标"
+                expected_explicit_rev,
+                "无头被控端运行期显示恢复在提交前已被更新显式切屏取代，保留当前目标"
             );
             return false;
         }
@@ -924,34 +992,6 @@ pub(crate) async fn run_locked_runtime_display_recovery_reconcile(
     {
         *pending_display_switch = None;
         *display_switch_retries = 0;
-    }
-    let mut current_neg = latest_neg;
-    if args
-        .streams
-        .contains_subordinate(event.recovered_display_id)
-    {
-        args.streams
-            .unsubscribe_display(event.recovered_display_id)
-            .await;
-        if !runner_matches_recovery_event(args.media_runner, &event) {
-            return false;
-        }
-        // 退订副屏的异步关闭窗口内可能已被更新显式切屏取代，必须二次复核后再暂存光标或发送协商。
-        let Some(refreshed_neg) = args
-            .orchestrator
-            .session_negotiated_if_active_display(args.session_id, event.recovered_display_id)
-        else {
-            clear_recovery_event_if_generation(args.media_runner, event.recovery_generation);
-            debug!(
-                session_id = %args.session_id,
-                recovered_display_id = event.recovered_display_id,
-                device_name = %event.device_name,
-                recovery_generation = event.recovery_generation,
-                "无头被控端运行期显示恢复在退订副屏期间已被更新切屏取代，跳过光标暂存与过期协商发送"
-            );
-            return false;
-        };
-        current_neg = refreshed_neg;
     }
     if !clear_recovery_event_if_generation(args.media_runner, event.recovery_generation) {
         return false;
