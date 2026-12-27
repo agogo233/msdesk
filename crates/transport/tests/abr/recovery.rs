@@ -282,8 +282,16 @@ fn custom_relay_cap_policy_resolution_and_public_default_guard() {
             &RelayPolicy::Custom(vec!["https://relay.example.com".to_owned()]),
             1_000
         ),
-        RelayCapPolicy::Custom { cap_kbps: 4_000 }
+        RelayCapPolicy::Custom { cap_kbps: 1_000 }
     );
+    assert_eq!(
+        resolve_relay_cap_policy(
+            &RelayPolicy::Custom(vec!["https://relay.example.com".to_owned()]),
+            500
+        ),
+        RelayCapPolicy::Custom { cap_kbps: 1_000 }
+    );
+    assert_eq!(RelayCapPolicy::PublicDefault.cap_kbps(), 4_000);
     assert_eq!(
         resolve_relay_cap_policy(
             &RelayPolicy::Custom(vec!["https://relay.example.com".to_owned()]),
@@ -458,6 +466,7 @@ fn custom_relay_cap_rtt_and_fps_ladders_across_boundaries() {
         }
     }
 
+    // 自建中继冷启动统一遵循 min(1_800, 0.70 * custom_cap)，避免在受限带宽 VPS 上以 8–16 Mbps 打爆队列。
     assert_eq!(
         initial_bitrate_for_path_with_relay(
             &ultra,
@@ -465,7 +474,7 @@ fn custom_relay_cap_rtt_and_fps_ladders_across_boundaries() {
             80,
             RelayCapPolicy::Custom { cap_kbps: 16_000 }
         ),
-        8_000
+        1_800
     );
     assert_eq!(
         initial_bitrate_for_path_with_relay(
@@ -474,7 +483,34 @@ fn custom_relay_cap_rtt_and_fps_ladders_across_boundaries() {
             180,
             RelayCapPolicy::Custom { cap_kbps: 16_000 }
         ),
-        5_333
+        1_800
+    );
+    assert_eq!(
+        initial_bitrate_for_path_with_relay(
+            &ultra,
+            TransportPathKind::Relay,
+            50,
+            RelayCapPolicy::Custom { cap_kbps: 2_664 }
+        ),
+        1_800
+    );
+    assert_eq!(
+        initial_bitrate_for_path_with_relay(
+            &ultra,
+            TransportPathKind::Relay,
+            50,
+            RelayCapPolicy::Custom { cap_kbps: 1_500 }
+        ),
+        1_050
+    );
+    assert_eq!(
+        initial_bitrate_for_path_with_relay(
+            &ultra,
+            TransportPathKind::Relay,
+            50,
+            RelayCapPolicy::Custom { cap_kbps: 1_000 }
+        ),
+        700
     );
 }
 
@@ -636,4 +672,53 @@ fn custom_relay_50mbps_idle_wakeup_soft_caps_at_12mbps() {
     );
     assert!(wakeup.recommended_bitrate_kbps > 12_000);
     assert!(wakeup.recommended_bitrate_kbps <= 15_000);
+}
+
+/// 验证冷启动从 DirectLan 回落至 Custom Relay 时直接锚定保守种子（<= 1_800 / 0.70 * cap），
+/// 同路径切高画质保留已验证健康码率而不突跳，以及 2_000 kbps 边界处加性恢复斜率完全连续。
+#[test]
+fn custom_relay_cold_seed_healthy_profile_preservation_and_continuous_2mbps_recovery() {
+    use nndesk_transport::RelayCapPolicy;
+
+    let policy = RelayCapPolicy::Custom { cap_kbps: 16_000 };
+    let mut cfg = AbrConfig::from_profile_with_relay(&StreamProfile::balanced(), policy);
+    cfg.initial_bitrate_kbps = 24_000;
+    let mut abr = AbrController::new_for_path(cfg, TransportPathKind::DirectLan, 3);
+    let mut now = Instant::now();
+    let _ = abr.observe(&sample(TransportPathKind::DirectLan, 3, 0.0, 0, now));
+
+    // DirectLan -> Custom Relay 冷切必须直接落到 1_800 kbps，而非 16_000 kbps。
+    now += Duration::from_millis(300);
+    let entered = abr.observe(&sample(TransportPathKind::Relay, 60, 0.0, 0, now));
+    assert_eq!(entered.reason, AbrAdjustmentReason::PathChanged);
+    assert_eq!(entered.recommended_bitrate_kbps, 1_800);
+
+    // 连续健康拍后已验证码率，同路径上调至 Ultra 档位不得把健康 2 Mbps 左右码率瞬间跳回 16 Mbps。
+    for _ in 0..4 {
+        now += Duration::from_millis(300);
+        let _ = abr.observe(&sample(TransportPathKind::Relay, 60, 0.0, 0, now));
+    }
+    let validated_before_profile = abr.current_bitrate_kbps();
+    assert!(validated_before_profile < 4_000);
+    abr.reconfigure_from_profile(&StreamProfile::ultra_hdr());
+    assert_eq!(abr.current_bitrate_kbps(), validated_before_profile);
+
+    // 校验 1_990 -> 2_010 kbps 跨边界单步恢复增量连续，消除旧 200 -> 500 kbps 阶跃跳变。
+    let step_for = |start_kbps: u32| -> u32 {
+        let mut c = AbrConfig::from_profile_with_relay(
+            &StreamProfile::balanced(),
+            RelayCapPolicy::Custom { cap_kbps: 8_000 },
+        );
+        c.initial_bitrate_kbps = start_kbps;
+        let mut ctrl = AbrController::new_for_path(c, TransportPathKind::Relay, 40);
+        let t0 = Instant::now();
+        let d = ctrl.observe(&sample(TransportPathKind::Relay, 40, 0.0, 0, t0));
+        d.recommended_bitrate_kbps.saturating_sub(start_kbps)
+    };
+    let step_1990 = step_for(1_990);
+    let step_2010 = step_for(2_010);
+    assert!(
+        step_2010 < 250 && step_2010.abs_diff(step_1990) <= 20,
+        "2_000 kbps 边界步长必须连续无跳变：1990->{step_1990}, 2010->{step_2010}"
+    );
 }

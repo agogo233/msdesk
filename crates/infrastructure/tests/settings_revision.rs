@@ -343,17 +343,34 @@ async fn settings_rejects_out_of_range_custom_relay_cap_and_v4_future_schema() -
     let dir = tempdir()?;
     let store = TomlSettingsStore::in_root(dir.path())?;
 
-    let too_low = AppSettings {
-        custom_relay_cap_bitrate_kbps: 3_999,
+    let min_valid = AppSettings {
+        custom_relay_cap_bitrate_kbps: 1_000,
         ..AppSettings::default()
     };
-    assert!(store.save_if_revision_matches(&too_low, 0).await.is_err());
+    let saved_min = store.save_if_revision_matches(&min_valid, 0).await?;
+    assert_eq!(saved_min.custom_relay_cap_bitrate_kbps, 1_000);
+
+    let too_low = AppSettings {
+        custom_relay_cap_bitrate_kbps: 999,
+        ..AppSettings::default()
+    };
+    assert!(
+        store
+            .save_if_revision_matches(&too_low, saved_min.revision)
+            .await
+            .is_err()
+    );
 
     let too_high = AppSettings {
         custom_relay_cap_bitrate_kbps: 50_001,
         ..AppSettings::default()
     };
-    assert!(store.save_if_revision_matches(&too_high, 0).await.is_err());
+    assert!(
+        store
+            .save_if_revision_matches(&too_high, saved_min.revision)
+            .await
+            .is_err()
+    );
 
     let v4_toml = "schema_version = 4\nrevision = 7\n";
     fs::write(store.settings_path(), v4_toml)?;

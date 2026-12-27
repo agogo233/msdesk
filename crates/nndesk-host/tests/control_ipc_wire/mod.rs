@@ -422,8 +422,8 @@ async fn wire_custom_relay_cap_validates_persists_applies_without_rebind() {
         .custom_relay_cap_bitrate_kbps;
     assert_eq!(initial_cap, 16_000);
 
-    // 越界值必须在任何落盘与运行态修改前被拒绝。
-    for bad_cap in [3_999u32, 50_001u32] {
+    // 越界值必须在任何落盘与运行态修改前被拒绝；1_000 kbps 为合法最小值。
+    for bad_cap in [999u32, 50_001u32] {
         let (resp, should_restart) = execute_wire(
             &host,
             HostServiceRequest::UpdateConfig(HostServiceConfigPatch {

@@ -87,11 +87,11 @@ impl ServerHealthResponse {
     }
 }
 
-/// 从 v2 或 legacy 响应中收集有效 STUN 站点供中继提示使用。
-pub fn collect_stun_sites_for_hint(
+/// 从 v2 或 legacy 响应中收集完整 STUN 站点发现元数据（保留 `id`、`host`、`ports` 与 `supports_rfc5780`）。
+pub fn collect_stun_site_discoveries_for_hint(
     health: &ServerHealthResponse,
     relay_url: Option<&str>,
-) -> Vec<(String, [u16; 2])> {
+) -> Vec<StunSiteDiscovery> {
     let mut sites = Vec::new();
     if let Some(discovery) = &health.nat_discovery
         && discovery.is_v2()
@@ -99,7 +99,12 @@ pub fn collect_stun_sites_for_hint(
         for site in discovery.stun_sites.iter().take(8) {
             let host = site.host.trim();
             if !host.is_empty() && site.ports.iter().any(|port| *port != 0) {
-                sites.push((host.to_owned(), site.ports));
+                sites.push(StunSiteDiscovery {
+                    id: site.id.trim().to_owned(),
+                    host: host.to_owned(),
+                    ports: site.ports,
+                    supports_rfc5780: site.supports_rfc5780,
+                });
             }
         }
     }
@@ -108,9 +113,30 @@ pub fn collect_stun_sites_for_hint(
         && let Some(url) = relay_url
         && let Ok(parsed) = RelayHostOnly::parse(url)
     {
-        sites.push((parsed, ports));
+        sites.push(StunSiteDiscovery {
+            id: "embedded".to_owned(),
+            host: parsed,
+            ports,
+            supports_rfc5780: false,
+        });
     }
     sites
+}
+
+/// 从 v2 或 legacy 响应中收集有效 STUN 站点供中继提示使用（向后兼容旧 `(host, ports)` 接口）。
+pub fn collect_stun_sites_for_hint(
+    health: &ServerHealthResponse,
+    relay_url: Option<&str>,
+) -> Vec<(String, [u16; 2])> {
+    collect_stun_site_discoveries_for_hint(health, relay_url)
+        .into_iter()
+        .map(|site| (site.host, site.ports))
+        .collect()
+}
+
+/// 提取 URL 中的裸主机名（去协议、认证、路径、端口与 IPv6 方括号）。
+pub fn extract_url_host(url: &str) -> Option<String> {
+    RelayHostOnly::parse(url).ok()
 }
 
 /// 仅提取中继 URL 主机，避免健康响应处理依赖额外 HTTP URL 解析。

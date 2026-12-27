@@ -20,13 +20,14 @@ pub use crate::control_ext::{
     FEAT_HOST_YUV444_ENCODE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_OOB_P2P_UPGRADE,
     FEAT_REMOTE_FILE_OFFER, FEAT_STANDALONE_APP, FEAT_STANDALONE_APP_CATALOG,
     FEAT_STANDALONE_INPUT_EPOCH, FEAT_STANDALONE_LIVE_PREVIEW, FEAT_SYSTEM_CONTROL_TRACKED_ACK,
-    FEAT_TRANSFER_RESOLVED_PATH, FEAT_TRAVERSAL_V2, FEAT_WEBRTC_SIGNAL, HostVideoCapabilities,
-    KNOWN_FEATURE_BITS, MAX_APP_ICON_BYTES, MAX_APP_ICONS, MAX_APP_PATH_BYTES,
-    MAX_DIAG_PROBE_PAYLOAD_BYTES, MAX_P2P_UPGRADE_CANDIDATES, MAX_P2P_UPGRADE_REASON_BYTES,
-    MAX_VIRTUAL_FILE_TREE_ENTRIES, MobileViewportFitParams, OfferedRemoteFile, P2pUpgradeMessage,
-    PeerCapabilitiesExtInfo, PunchMode, RemoteAppWindowCommand, RemoteAppWindowDescriptor,
-    RemoteAppWindowKind, RemoteAppWindowState, VirtualClipboardTopItem, VirtualClipboardTreeEntry,
-    WebRtcSignalKind, encode_host_video_capability_bits, fill_xorshift64_payload,
+    FEAT_TRANSFER_RESOLVED_PATH, FEAT_TRAVERSAL_V2, FEAT_TRAVERSAL_V3,
+    FEAT_VIDEO_DELIVERY_FEEDBACK, FEAT_WEBRTC_SIGNAL, HostVideoCapabilities, KNOWN_FEATURE_BITS,
+    MAX_APP_ICON_BYTES, MAX_APP_ICONS, MAX_APP_PATH_BYTES, MAX_DIAG_PROBE_PAYLOAD_BYTES,
+    MAX_P2P_UPGRADE_CANDIDATES, MAX_P2P_UPGRADE_REASON_BYTES, MAX_VIRTUAL_FILE_TREE_ENTRIES,
+    MobileViewportFitParams, OfferedRemoteFile, P2pUpgradeMessage, PeerCapabilitiesExtInfo,
+    PunchMode, RemoteAppWindowCommand, RemoteAppWindowDescriptor, RemoteAppWindowKind,
+    RemoteAppWindowState, VirtualClipboardTopItem, VirtualClipboardTreeEntry, WebRtcSignalKind,
+    encode_host_video_capability_bits, fill_xorshift64_payload,
     negotiate_virtual_files_offer_for_peer, validate_wire_virtual_relative_path,
     xorshift64_payload,
 };
@@ -383,6 +384,12 @@ impl ControlMessage {
             Self::WebRtcSignal { .. } => FEAT_WEBRTC_SIGNAL,
             Self::ClipboardVirtualFilesOffer { .. } => FEAT_BIDIR_VIRTUAL_FILE_TREE,
             Self::P2pUpgradeSignal(
+                P2pUpgradeMessage::TraversalV3Offer { .. }
+                | P2pUpgradeMessage::TraversalV3Answer { .. }
+                | P2pUpgradeMessage::TraversalV3Plan { .. }
+                | P2pUpgradeMessage::TraversalV3Ready { .. },
+            ) => FEAT_OOB_P2P_UPGRADE | FEAT_TRAVERSAL_V3,
+            Self::P2pUpgradeSignal(
                 P2pUpgradeMessage::TraversalV2Offer { .. }
                 | P2pUpgradeMessage::TraversalV2Answer { .. }
                 | P2pUpgradeMessage::TraversalV2Plan { .. }
@@ -410,6 +417,25 @@ impl ControlMessage {
             Self::CursorPresentationChanged(_) | Self::CursorState(_) => FEAT_CURSOR_PRESENTATION,
             _ => 0,
         }
+    }
+
+    /// 执行全位协商校验（all-bits）：多特性位联合要求（如 OOB + V3）必须全部置位才返回 `true`。
+    pub fn has_required_features(&self, negotiated_bits: u64) -> bool {
+        let required = self.required_feature_bit();
+        required == 0 || (negotiated_bits & required) == required
+    }
+
+    /// 判断当前消息是否为 Traversal V3 扩展帧（解码时必须额外拒绝帧内尾随多余字节）。
+    pub fn is_traversal_v3_signal(&self) -> bool {
+        matches!(
+            self,
+            Self::P2pUpgradeSignal(
+                P2pUpgradeMessage::TraversalV3Offer { .. }
+                    | P2pUpgradeMessage::TraversalV3Answer { .. }
+                    | P2pUpgradeMessage::TraversalV3Plan { .. }
+                    | P2pUpgradeMessage::TraversalV3Ready { .. }
+            )
+        )
     }
 
     /// 编解码共用载荷预算，限制单图和批量大小，避免目录请求放大。
@@ -566,6 +592,46 @@ impl ControlMessage {
                 .map_err(|reason| ProtocolError::InvalidPayload {
                     reason: reason.to_owned(),
                 }),
+            Self::P2pUpgradeSignal(
+                P2pUpgradeMessage::TraversalV3Offer {
+                    profile,
+                    resource_limit,
+                    direct_candidates,
+                    ..
+                }
+                | P2pUpgradeMessage::TraversalV3Answer {
+                    profile,
+                    resource_limit,
+                    direct_candidates,
+                    ..
+                },
+            ) => {
+                profile
+                    .validate()
+                    .map_err(|reason| ProtocolError::InvalidPayload {
+                        reason: reason.to_owned(),
+                    })?;
+                resource_limit
+                    .validate()
+                    .map_err(|reason| ProtocolError::InvalidPayload {
+                        reason: reason.to_owned(),
+                    })?;
+                check(direct_candidates.len(), MAX_P2P_UPGRADE_CANDIDATES)?;
+                for candidate in direct_candidates {
+                    if candidate.is_empty() {
+                        return Err(ProtocolError::InvalidPayload {
+                            reason: "直连候选地址为空".to_owned(),
+                        });
+                    }
+                    check(candidate.len(), crate::control_ext::MAX_CANDIDATE_BYTES)?;
+                }
+                Ok(())
+            }
+            Self::P2pUpgradeSignal(P2pUpgradeMessage::TraversalV3Plan { plan, .. }) => plan
+                .validate()
+                .map_err(|reason| ProtocolError::InvalidPayload {
+                    reason: reason.to_owned(),
+                }),
             _ => Ok(()),
         }
     }
@@ -623,8 +689,14 @@ pub fn try_decode_control_frame(
     if bytes.len() < total {
         return Ok(None);
     }
-    let message: ControlMessage = postcard::from_bytes(&bytes[LENGTH_PREFIX_BYTES..total])
-        .map_err(|err| ProtocolError::Codec(err.to_string()))?;
+    let (message, trailing): (ControlMessage, &[u8]) =
+        postcard::take_from_bytes(&bytes[LENGTH_PREFIX_BYTES..total])
+            .map_err(|err| ProtocolError::Codec(err.to_string()))?;
+    if message.is_traversal_v3_signal() && !trailing.is_empty() {
+        return Err(ProtocolError::InvalidPayload {
+            reason: format!("Traversal V3 控制帧存在多余尾随字节：{}", trailing.len()),
+        });
+    }
     message.validate_extension_limits()?;
     Ok(Some((message, total)))
 }
@@ -652,8 +724,13 @@ pub fn try_decode_control_frame_tolerant(
         return Ok(None);
     }
     let payload = &bytes[LENGTH_PREFIX_BYTES..total];
-    match postcard::from_bytes::<ControlMessage>(payload) {
-        Ok(message) => {
+    match postcard::take_from_bytes::<ControlMessage>(payload) {
+        Ok((message, trailing)) => {
+            if message.is_traversal_v3_signal() && !trailing.is_empty() {
+                return Err(ProtocolError::InvalidPayload {
+                    reason: format!("Traversal V3 控制帧存在多余尾随字节：{}", trailing.len()),
+                });
+            }
             message.validate_extension_limits()?;
             Ok(Some((Some(message), total)))
         }

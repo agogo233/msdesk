@@ -355,7 +355,10 @@ pub(crate) fn render_network_tab(
         ))
         .when(is_custom_relay, |card| {
             let current_cap = settings.custom_relay_cap_bitrate_kbps;
-            let cap_presets: [(u32, &'static str, &'static str); 6] = [
+            let cap_presets: [(u32, &'static str, &'static str); 9] = [
+                (1_000, "settings-relay-cap-1m", "1 Mbps"),
+                (2_000, "settings-relay-cap-2m", "2 Mbps"),
+                (3_000, "settings-relay-cap-3m", "3 Mbps"),
                 (4_000, "settings-relay-cap-4m", "4 Mbps"),
                 (8_000, "settings-relay-cap-8m", "8 Mbps"),
                 (16_000, "settings-relay-cap-16m", "16 Mbps"),
