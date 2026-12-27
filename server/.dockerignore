@@ -5,5 +5,7 @@
 !rust-toolchain.toml
 !src/
 !src/**
+!admin/
+!admin/**
 !LICENSE
 !Dockerfile

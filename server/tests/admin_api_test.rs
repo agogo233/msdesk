@@ -529,11 +529,10 @@ async fn invite_code_view_and_rotate() -> Result<(), Box<dyn std::error::Error>>
     assert!(new_code.chars().all(|c| c.is_ascii_hexdigit()));
     assert_ne!(new_code, OLD_INVITE_CODE);
     assert!(
-        rotated["rotated_at"]
+        !rotated["rotated_at"]
             .as_str()
             .expect("旋转响应缺少时间戳")
-            .len()
-            > 0
+            .is_empty()
     );
 
     let refreshed: serde_json::Value = client
