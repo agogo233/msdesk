@@ -5,7 +5,36 @@
 use std::time::Instant;
 
 use super::*;
-use crate::stun_wire::classify_distinct_stun_observations;
+use crate::stun_wire::{StunServerObservation, classify_distinct_stun_observations};
+
+/// 将旧测试输入转换为真实样本，合并和去重均由生产代码执行。
+fn merge_stun_observations(
+    primary: Vec<StunServerObservation>,
+    fallback: Vec<StunServerObservation>,
+) -> Vec<StunServerObservation> {
+    let samples = |observations: Vec<StunServerObservation>| {
+        observations
+            .into_iter()
+            .enumerate()
+            .map(|(send_order, obs)| StunObservationSample {
+                server_addr: SocketAddr::new(obs.server_ip, 0),
+                logical_tx_id: [0; 12],
+                send_order,
+                response_origin: None,
+                other_addr: None,
+                mapped_addr: obs.mapped_addr,
+                rtt_ms: 0,
+            })
+            .collect()
+    };
+    merge_stun_samples(samples(primary), samples(fallback))
+        .into_iter()
+        .map(|sample| StunServerObservation {
+            server_ip: sample.server_addr.ip(),
+            mapped_addr: sample.mapped_addr,
+        })
+        .collect()
+}
 
 /// 构造标准 RFC 5389 `MAPPED-ADDRESS` IPv4 成功响应报文，复用请求中的事务 ID。
 fn encode_mapped_response(req: &[u8], ip: [u8; 4], port: u16) -> [u8; 32] {
@@ -425,7 +454,7 @@ async fn finalize_probe_distinguishes_udp_blocked_from_unknown_via_single_tcp_ch
 
     let real_public_ips = vec!["203.0.113.10".parse().unwrap()];
 
-    let blocked = finalize_probe(
+    let blocked = finalize_probe_samples(
         45678,
         Vec::new(),
         false,
@@ -436,7 +465,7 @@ async fn finalize_probe_distinguishes_udp_blocked_from_unknown_via_single_tcp_ch
     .await;
     assert_eq!(blocked.topology, StunNatTopology::UdpBlocked);
 
-    let hairpin_unknown = finalize_probe(
+    let hairpin_unknown = finalize_probe_samples(
         45678,
         Vec::new(),
         true,
@@ -447,7 +476,7 @@ async fn finalize_probe_distinguishes_udp_blocked_from_unknown_via_single_tcp_ch
     .await;
     assert_eq!(hairpin_unknown.topology, StunNatTopology::Unknown);
 
-    let offline_unknown = finalize_probe(
+    let offline_unknown = finalize_probe_samples(
         45678,
         Vec::new(),
         false,
