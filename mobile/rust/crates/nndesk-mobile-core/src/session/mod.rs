@@ -8,6 +8,7 @@ pub mod auth;
 pub mod controls;
 pub mod hid_keymap;
 pub mod lifecycle;
+pub mod network_reconnect;
 pub mod pumps;
 pub mod reconnect;
 pub mod telemetry;
@@ -16,7 +17,7 @@ pub mod viewport_fit;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32},
+        atomic::{AtomicBool, AtomicU32, AtomicU64},
     },
     time::Instant,
 };
@@ -66,6 +67,11 @@ pub struct MobileRemoteSession {
     pub(crate) service_takeover_reconnecting: AtomicBool,
     pub(crate) service_takeover_attempt: AtomicU32,
     pub(crate) service_takeover_in_flight: AtomicBool,
+    pub(crate) network_reconnecting: AtomicBool,
+    pub(crate) network_reconnect_attempt: AtomicU32,
+    pub(crate) network_reconnect_epoch: AtomicU64,
+    pub(crate) transport_drop_generation: AtomicU64,
+    pub(crate) network_reconnect_in_flight: AtomicBool,
     pub(crate) reconnect_mutex: tokio::sync::Mutex<()>,
     /// 质量档位与 H.264 降级共用同一 profile 更新锁，避免后写覆盖先写。
     pub(crate) profile_update_mutex: tokio::sync::Mutex<()>,
@@ -73,6 +79,12 @@ pub struct MobileRemoteSession {
     pub(crate) pending_video_recovery: Mutex<Option<PendingVideoRecovery>>,
     /// 底层 mute 发送串行化；用户意图由 mirror 中的单飞 tracker 合并，快速点击不会被发送锁阻塞。
     pub(crate) host_audio_mute_send_mutex: tokio::sync::Mutex<()>,
+    /// 串行化自适应虚拟屏控制操作、拓扑结算与超时解锁；严格遵守 `adaptive_op_lock -> mirror` 加锁顺序。
+    pub(crate) adaptive_op_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 自适应虚拟屏操作代次：每次用户指令、重连 resync 或会话终止时递增，阻断过期异步动作与回滚。
+    pub(crate) adaptive_op_generation: AtomicU64,
+    /// 自适应过渡态 UI 自动解锁超时（纳秒），生产默认 `ADAPTIVE_PENDING_TTL`，仅测试可调短。
+    pub(crate) adaptive_pending_ttl_nanos: AtomicU64,
     pub(crate) mirror: Mutex<SessionUiMirrorState>,
     pub(crate) input_tx: mpsc::UnboundedSender<NonBlockingInputCmd>,
     pub(crate) telemetry_rtt: Mutex<telemetry::SharedTelemetryRttState>,
@@ -249,7 +261,7 @@ impl MobileRemoteSession {
             .await
     }
 
-    /// 移除指定 `display_id` 的虚拟显示器。
+    /// 移除指定 `display_id` 的虚拟显示器（独占屏先成功 detach 再转入物理屏恢复等待）。
     pub async fn remove_virtual_display(
         self: Arc<Self>,
         display_id: i32,
@@ -258,15 +270,12 @@ impl MobileRemoteSession {
         self.runtime
             .spawn_on_tokio(async move {
                 let target = display_id.max(0) as u16;
-                s.with_adaptive(|state| state.forget_if_matches(target));
-                s.orchestrator.detach_virtual_display(target).await?;
-                s.emit_snapshot_changed();
-                Ok(())
+                s.remove_virtual_display_inner(target).await
             })
             .await
     }
 
-    /// 一键开关「自适应手机屏幕比例虚拟屏」（退出会话时自动拔除清理）。
+    /// 一键开关「自适应手机屏幕比例虚拟屏」（默认扩展模式，保留旧 FFI 签名兼容 iOS/Android）。
     pub async fn set_adaptive_mobile_display(
         self: Arc<Self>,
         enabled: bool,
@@ -274,11 +283,36 @@ impl MobileRemoteSession {
         phone_height_px: i32,
         refresh_hz: i32,
     ) -> Result<(), MobileError> {
+        self.set_adaptive_mobile_display_mode(
+            enabled,
+            false,
+            phone_width_px,
+            phone_height_px,
+            refresh_hz,
+        )
+        .await
+    }
+
+    /// 一键开关「自适应手机屏幕比例虚拟屏」并指定扩展 / Windows 独占超级屏模式。
+    pub async fn set_adaptive_mobile_display_mode(
+        self: Arc<Self>,
+        enabled: bool,
+        exclusive: bool,
+        phone_width_px: i32,
+        phone_height_px: i32,
+        refresh_hz: i32,
+    ) -> Result<(), MobileError> {
         let s = Arc::clone(&self);
         self.runtime
             .spawn_on_tokio(async move {
-                s.apply_adaptive_display_inner(enabled, phone_width_px, phone_height_px, refresh_hz)
-                    .await
+                s.apply_adaptive_display_inner(
+                    enabled,
+                    exclusive,
+                    phone_width_px,
+                    phone_height_px,
+                    refresh_hz,
+                )
+                .await
             })
             .await
     }
