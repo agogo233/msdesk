@@ -1961,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-domain"
-version = "0.1.42"
+version = "0.1.47"
 dependencies = [
  "chrono",
  "serde",
@@ -1971,7 +1971,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-protocol"
-version = "0.1.42"
+version = "0.1.47"
 dependencies = [
  "blake3",
  "nndesk-domain",
