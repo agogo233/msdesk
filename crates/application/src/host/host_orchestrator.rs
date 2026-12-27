@@ -983,10 +983,20 @@ impl HostSessionOrchestrator {
     }
 
     /// 原地改分辨率轮询超时回滚：绝不卸载已有虚拟屏（即使经历过经校验的 PnP 改名），
-    /// 仅尽力将虚拟屏切回原分辨率并恢复会话 `active_display_id` 与协商参数。
+    /// 仅在拓扑代际、槽位归属与句柄身份仍匹配时尽力将虚拟屏切回原分辨率，并恢复会话 `active_display_id` 与协商参数。
+    ///
+    /// 设计原因与约束：
+    /// - 以 `(slot, mode, token)` 而非 `display_id` 校验证据链：当 `topology_visible == true` 时，
+    ///   拓扑提交可能已将句柄编号重绑为真实 `real_dxgi_id`，按编号比对会导致合法回滚误判为过期；
+    /// - 调用外部 `resize_virtual_display` 前后分别持锁校验并在 OS 调用期间释放 `state` 锁，
+    ///   同时维持 `virtual_display_op_lock -> state` 单向锁序，防止迟到回滚覆盖并发替换的新屏；
+    /// - 仅在 `topology_visible && resized_back` 时同步还原缓存拓扑分辨率，避免驱动未回切却伪造旧模式。
+    #[allow(clippy::too_many_arguments)]
     pub fn rollback_unconfirmed_in_place_resize(
         &self,
         session_id: SessionId,
+        expected_topology_generation: Option<u64>,
+        topology_visible: bool,
         previous: &VirtualDisplayHandle,
         current: &VirtualDisplayHandle,
         before_displays: &[DisplayDescriptor],
@@ -997,6 +1007,26 @@ impl HostSessionOrchestrator {
             .virtual_display_op_lock
             .lock()
             .expect("virtual display op mutex poisoned");
+        let owns_current = |guard: &HostInternalState| {
+            if expected_topology_generation
+                .is_some_and(|expected| guard.topology_generation != expected)
+            {
+                return false;
+            }
+            let Some(entry) = guard.sessions.get(&session_id) else {
+                return false;
+            };
+            guard.slot_registry.owns(session_id, current)
+                && entry.display_slots.active_handles().iter().any(|h| {
+                    h.slot == current.slot && h.mode == current.mode && h.token == current.token
+                })
+        };
+        {
+            let guard = self.state.lock().expect("host state mutex poisoned");
+            if !owns_current(&guard) {
+                return Ok(());
+            }
+        }
         // 先尝试按操作前拓扑里记录的旧分辨率把虚拟屏切回原模式（不卸载屏）。
         let previous_mode = previous
             .device_name()
@@ -1019,37 +1049,88 @@ impl HostSessionOrchestrator {
                     if d.refresh_hz == 0 { 60 } else { d.refresh_hz },
                 )
             });
-        if let (Some(port), Some((prev_w, prev_h, prev_hz))) =
+        let resized_back = if let (Some(port), Some((prev_w, prev_h, prev_hz))) =
             (self.virtual_display_port.as_deref(), previous_mode)
             && prev_w > 0
             && prev_h > 0
         {
-            let _ = port.resize_virtual_display(current, prev_w, prev_h, prev_hz);
-        }
+            port.resize_virtual_display(current, prev_w, prev_h, prev_hz)
+                .is_ok_and(|res| res.is_some())
+        } else {
+            false
+        };
 
         let mut guard = self.state.lock().expect("host state mutex poisoned");
+        if !owns_current(&guard) {
+            return Ok(());
+        }
+        if topology_visible
+            && resized_back
+            && let Some((prev_w, prev_h, prev_hz)) = previous_mode
+        {
+            let target_idx = current
+                .device_name()
+                .and_then(|dev| {
+                    guard
+                        .config
+                        .displays
+                        .iter()
+                        .position(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+                })
+                .or_else(|| {
+                    previous.device_name().and_then(|dev| {
+                        guard
+                            .config
+                            .displays
+                            .iter()
+                            .position(|d| d.is_virtual && d.name.eq_ignore_ascii_case(dev))
+                    })
+                });
+            if let Some(idx) = target_idx {
+                let display = &mut guard.config.displays[idx];
+                display.width = prev_w;
+                display.height = prev_h;
+                display.refresh_hz = prev_hz;
+            }
+        }
         let displays = guard.config.displays.clone();
         let Some(entry) = guard.sessions.get_mut(&session_id) else {
             return Ok(());
         };
-        if current.display_id != previous.display_id
+        if !topology_visible
+            && current.display_id != previous.display_id
             && entry
                 .display_slots
                 .rebind_display_id(current.display_id, previous.display_id)
         {
             entry.record.subscribed_displays = entry.display_slots.subscribed_displays().clone();
         }
-        if let Some(previous_active) = restore_active.and_then(|expected| {
-            (!expected.name.trim().is_empty())
-                .then_some(expected)
-                .and_then(|expected| {
+        let previous_active = restore_active
+            .and_then(|expected| {
+                (!expected.name.trim().is_empty())
+                    .then_some(expected)
+                    .and_then(|expected| {
+                        displays
+                            .iter()
+                            .find(|display| display.name.eq_ignore_ascii_case(&expected.name))
+                            .map(|display| display.id)
+                    })
+            })
+            .or_else(|| {
+                current.device_name().and_then(|dev| {
                     displays
                         .iter()
-                        .find(|display| display.name.eq_ignore_ascii_case(&expected.name))
+                        .find(|display| {
+                            display.is_virtual && display.name.eq_ignore_ascii_case(dev)
+                        })
                         .map(|display| display.id)
                 })
-        }) {
+            });
+        if let Some(previous_active) = previous_active {
             entry.record.active_display_id = previous_active;
+            entry.explicit_display_selection_revision =
+                entry.explicit_display_selection_revision.wrapping_add(1);
+            entry.pending_explicit_display_selection_revision = None;
         }
         if let Some(prev_negotiated) = restore_negotiated {
             let mut restored = prev_negotiated.clone();
@@ -1815,8 +1896,7 @@ impl HostSessionOrchestrator {
     }
 }
 
-/// 一次虚拟屏挂载尝试的完整基线（挂载前主流、拓扑快照、句柄与协商参数），供 `PendingDisplayAttach`
-/// 区分原地 resize 回滚与定向回收。
+/// 挂载前一次临界区内读取的完整会话基线，供 `PendingDisplayAttach` 精确回滚原地改分辨率与新建挂载。
 struct DisplayAttachFullBaseline {
     restore_active: Option<DisplayDescriptor>,
     before: Vec<VirtualDisplayHandle>,
@@ -1824,30 +1904,27 @@ struct DisplayAttachFullBaseline {
     restore_negotiated: StreamNegotiation,
 }
 
-/// 一次虚拟屏挂载尝试分别记录拓扑可见、采集绑定和对端送达状态，以及本次操作分类。
+/// 一次虚拟屏挂载或原地改分辨率尝试的状态记录：分别追踪拓扑可见、采集绑定与对端送达三态。
 ///
-/// 设计原因：控制闭环里“本次挂载是否已被系统确认”与“这次拓扑是否送达”是两件事：
-/// `apply_runner_and_broadcast_topology` 的失败同时覆盖“从未提交”和“已提交但切屏/发送失败”。
-/// 拓扑提交后 runner 绑定仍可能失败，必须回收未绑定的新屏；runner 已绑定后广播暂时失败，
-/// 则应保留可用屏幕，供下一次拓扑同步重试。
-/// 原地改分辨率（`InPlaceResize`）失败仅恢复旧模式与会话状态，绝不拆屏；
-/// 其余未确认尝试才按挂载前基线定向回收，失败也不会被包装成成功。
+/// 设计原因：拓扑提交后 runner 绑定仍可能失败，而 runner 已绑定后广播暂时失败绝不能拆除仍在工作的屏幕；
+/// 同时，原地改分辨率（`InPlaceResize`）超时只允许回切旧分辨率与会话状态，绝不得误走 `rollback_unbound_attachment`
+/// 或 `rollback_unconfirmed_attachment` 卸载已有在线虚拟屏。
 #[derive(Clone, Debug, Default)]
 pub struct PendingDisplayAttach {
     before: Vec<VirtualDisplayHandle>,
     before_displays: Vec<DisplayDescriptor>,
     restore_active: Option<DisplayDescriptor>,
     restore_negotiated: Option<StreamNegotiation>,
-    op: Option<super::display_slots::VirtualDisplayAttachOp>,
     attachment: Option<VirtualDisplayHandle>,
     topology_generation: Option<u64>,
+    op: Option<super::display_slots::VirtualDisplayAttachOp>,
     topology_visible: bool,
     capture_bound: bool,
     peer_delivered: bool,
 }
 
 impl PendingDisplayAttach {
-    /// 在同一次临界区内读取挂载前主流身份、协商参数、拓扑快照与已登记句柄，建立本次尝试的基线。
+    /// 在同一次临界区内读取挂载前主流身份、协商参数、拓扑快照与已登记句柄，并初始化三态跟踪字段。
     pub fn begin(host: &HostSessionOrchestrator, session_id: SessionId) -> Self {
         match host.display_attach_full_baseline(session_id) {
             Some(base) => Self {
@@ -1855,15 +1932,21 @@ impl PendingDisplayAttach {
                 before_displays: base.before_displays,
                 restore_active: base.restore_active,
                 restore_negotiated: Some(base.restore_negotiated),
-                op: None,
                 attachment: None,
                 topology_generation: None,
+                op: None,
                 topology_visible: false,
                 capture_bound: false,
                 peer_delivered: false,
             },
             None => Self::default(),
         }
+    }
+
+    /// 记录当前尝试的精确虚拟屏句柄与其拓扑代际，供失败时拒绝迟到回滚。
+    pub fn observe_attachment(&mut self, generation: u64, handle: VirtualDisplayHandle) {
+        self.topology_generation = Some(generation);
+        self.attachment = Some(handle);
     }
 
     /// 在控制消息完成驱动挂载/改分辨率后，记录本次明确的操作分类（`Create` / `Replace` / `InPlaceResize`）。
@@ -1879,13 +1962,7 @@ impl PendingDisplayAttach {
         )
     }
 
-    /// 记录当前尝试的精确虚拟屏句柄与其拓扑代际，供失败时拒绝迟到回滚。
-    pub fn observe_attachment(&mut self, generation: u64, handle: VirtualDisplayHandle) {
-        self.topology_generation = Some(generation);
-        self.attachment = Some(handle);
-    }
-
-    /// 记录拓扑可见性，单独保留其代际以支持可见但未绑定的屏幕定向回收。
+    /// 记录拓扑可见性，单独保留其代际以支持可见但未绑定的屏幕定向回收或原地模式回切。
     pub fn observe_topology_visibility(&mut self, generation: Option<u64>) {
         if let Some(generation) = generation {
             self.topology_generation = Some(generation);
@@ -1893,7 +1970,7 @@ impl PendingDisplayAttach {
         }
     }
 
-    /// 记录 runner 已成功确认绑定；此状态决定是否允许回滚本次新屏。
+    /// 记录 runner 已成功确认绑定；此状态决定是否允许回滚本次新屏或原地改分辨率。
     pub fn observe_capture_binding(&mut self, bound: bool) {
         self.capture_bound |= bound;
     }
@@ -1918,8 +1995,8 @@ impl PendingDisplayAttach {
         self.peer_delivered
     }
 
-    /// 仅回收尚未绑定 runner 的尝试；已绑定屏即使发送失败也保留。
-    /// 原地改分辨率超时仅恢复旧模式与会话状态，绝不拆屏；新建/替换超时才定向回收新屏。
+    /// 仅回滚尚未绑定采集 runner 的尝试：已绑定屏即使送达失败也保留；
+    /// 原地改分辨率仅回切旧分辨率与会话状态且绝不拆屏；新建/替换才按代际与句柄定向回收。
     pub fn rollback(
         &self,
         host: &HostSessionOrchestrator,
@@ -1935,6 +2012,8 @@ impl PendingDisplayAttach {
         {
             return host.rollback_unconfirmed_in_place_resize(
                 session_id,
+                self.topology_generation,
+                self.topology_visible,
                 previous,
                 current,
                 &self.before_displays,
