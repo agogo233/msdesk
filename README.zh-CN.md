@@ -50,7 +50,7 @@
 - **多屏独立窗、无头虚拟屏与看门狗自愈**：支持单会话多屏独立拆窗、无物理显示器主机自动挂载虚拟屏兜底，以及基于 `IddCx` 的独占/扩展虚拟屏（含 CCD 三级拓扑恢复、DPI 联动、双端真熄屏隐私防护与进程强杀看门狗自愈）；设置页独立「**驱动**」分页统一管理虚拟屏（`MttVDD`、`SudoVDA`、`Parsec VDD`）与虚拟声卡驱动。
   - 排障提示：Windows 在热插拔或拔除虚拟屏后可能把同一个显示编号复用给另一块屏，该屏的远端鼠标定位会出于防误点保护暂停，重连一次会话即可按真实设备身份重建鼠标绑定。
 - **完整远控工具箱与双向虚拟文件剪贴板**：内置 **GPUI 原生远程终端**（ConPTY / POSIX PTY，支持 Session 0 持久化）、双栏流式文件传输与 `BLAKE3` 断点续传、**双向系统级虚拟文件剪贴板（`Ctrl+C/V` 与 `⌘C/V` 无阻塞异步流式复制粘贴文件）**、**直接拖放文件与嵌套文件夹到远控画布**、TCP 端口映射、隐私黑屏、锁定远端输入、被控端一键静音、`ViewOnly` 只读观看模式、主控台「本机被控中」被控视图及系统托盘被控角标（动态 tooltip + 一键断开）、独立 `nndesk-host` Windows 系统服务（UAC / 锁屏穿透）。
-- **本地优先安全与签名自更新**：SQLite WAL 设备簿、原子 TOML 配置与 `Argon2id + XChaCha20-Poly1305` 凭据加密库；内置 **Ed25519 签名验证应用内自更新**（设置 → 关于），并配合 `nnDesk Server` 打通与 `nnDesk Mobile` / `nnDesk Web` 的同账号免密信任闭环（`controller_endpoint_ids`）。
+- **本地优先安全与手动更新**：SQLite WAL 设备簿、原子 TOML 配置与 `Argon2id + XChaCha20-Poly1305` 凭据加密库；**从 GitHub Releases 手动下载更新**（本构建已禁用应用内自更新），并配合 `nnDesk Server` 打通与 `nnDesk Mobile` / `nnDesk Web` 的同账号免密信任闭环（`controller_endpoint_ids`）。
 
 ## 跨网与局域网连接原理
 
@@ -86,7 +86,7 @@
 
 ### 方式一：直接下载预编译安装包
 
-前往 [**GitHub Releases**](https://github.com/kongweiguang/nndesk/releases) 下载 **Windows / macOS / Linux** 原生签名安装包。安装版可在「设置 → 关于」中完成 Ed25519 签名验证的一键应用内升级。
+前往 [**GitHub Releases**](https://github.com/kongweiguang/nndesk/releases) 下载 **Windows / macOS / Linux** 原生签名安装包。本构建已禁用应用内自动升级，请从 Releases 页下载新版后手动安装。
 
 > **Windows 系统要求**：64 位 Windows 10/11 或 Windows Server 2016 及以上；不支持 Windows 7/8/8.1、Windows Server 2008 R2 与 Windows Server 2012 R2。
 

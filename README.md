@@ -50,7 +50,7 @@ It works out of the box with zero registration or central servers over LAN and W
 - **Multi-Display Windows, Headless Virtual Displays &amp; Watchdog Self-Healing**: Open multiple remote monitors in independent windows within a single session, auto-attach headless virtual displays when no physical monitor is plugged in, or create exclusive/extended virtual displays via `IddCx` with CCD three-tier topology restore, DPI linkage, true physical monitor power-off privacy, and crash/force-kill watchdog self-healing. A dedicated **Settings → Drivers** tab manages virtual display (`MttVDD`, `SudoVDA`, `Parsec VDD`) and virtual audio drivers.
   - Troubleshooting: when Windows hands a reused display number to a different monitor after a hot-plug or virtual-display detach, remote pointer input for that screen stays paused by design to avoid clicking the wrong device — reconnect the session once to rebuild the pointer's device bindings.
 - **Complete Remote Toolbox &amp; Bidirectional Virtual File Clipboard**: Built-in **GPUI remote terminal** (ConPTY / POSIX PTY with Session 0 persistence), dual-pane streaming file transfer with `BLAKE3` resume, **bidirectional OS-level virtual file clipboard copy-paste (`Ctrl+C / Ctrl+V` &amp; `⌘C / ⌘V`)** with non-blocking async streaming, **drag-and-drop files and nested folders directly onto the remote desktop canvas**, TCP port forwarding, privacy curtain, remote input lock, one-click host mute, `ViewOnly` mode, an interactive Main Console being-controlled view with a System Tray controlled badge, dynamic tooltip, and one-click disconnect, and headless `nndesk-host` Windows Service (UAC &amp; lock-screen passthrough).
-- **Local-First Security &amp; Signed Self-Updates**: SQLite WAL device book, atomic TOML settings, `Argon2id + XChaCha20-Poly1305` encrypted credential vault, **Ed25519-signed in-app self-updates** (Settings → About), and same-account passwordless trust (`controller_endpoint_ids`) across `nnDesk Mobile` and `nnDesk Web`.
+- **Local-First Security &amp; Manual Updates**: SQLite WAL device book, atomic TOML settings, `Argon2id + XChaCha20-Poly1305` encrypted credential vault, **manual update channel via GitHub Releases downloads** (in-app auto-update is disabled in this build), and same-account passwordless trust (`controller_endpoint_ids`) across `nnDesk Mobile` and `nnDesk Web`.
 
 ## How Connectivity Works
 
@@ -86,7 +86,7 @@ To connect your self-hosted server, enter its URL in **Settings → Network / Ac
 
 ### Option 1: Download Prebuilt Installers
 
-Download signed native installers for **Windows**, **macOS**, and **Linux** from [**GitHub Releases**](https://github.com/kongweiguang/nndesk/releases). Installed builds support Ed25519-verified in-app self-updates under **Settings → About**.
+Download signed native installers for **Windows**, **macOS**, and **Linux** from [**GitHub Releases**](https://github.com/kongweiguang/nndesk/releases). In-app auto-update is build-disabled; please download new versions from the Releases page and install manually.
 
 > **Windows system requirement**: 64-bit Windows 10/11 or Windows Server 2016 and later. Windows 7/8/8.1, Windows Server 2008 R2, and Windows Server 2012 R2 are not supported.
 
