@@ -370,6 +370,7 @@ cors_allow_origins = ["https://web.nndesk.example/"]
         trusted_proxies: Vec::new(),
         web_dir: None,
         cors_allow_origins: Vec::new(),
+        admin_token: None,
     })?;
     assert_eq!(merged.trusted_proxies.len(), 2);
     assert_eq!(

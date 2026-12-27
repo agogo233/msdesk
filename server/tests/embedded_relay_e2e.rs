@@ -193,6 +193,7 @@ heartbeat_ttl_secs = 45
         trusted_proxies: Vec::new(),
         web_dir: None,
         cors_allow_origins: Vec::new(),
+        admin_token: None,
     })?;
     assert!(merged.disable_embedded_relay);
     assert_eq!(merged.registration_mode, RegistrationMode::Invite);
