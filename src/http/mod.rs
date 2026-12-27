@@ -275,7 +275,8 @@ fn resolve_qad_advertisement(
 /// 构建 NAT 发现 v2 扩展：旧字段始终按实际绑定值保留，本结构仅承载外部可达地址与能力声明。
 ///
 /// 回退规则：未显式配置对外主机时优先取本次解析出的中继 URL 主机，再退到请求 Host 推导的同源主机名；
-/// 未显式配置对外端口时回退为实际绑定端口。只有存在可用 STUN 站点或已通过 SAN 校验的 QAD 端点时才输出对象。
+/// 未显式配置对外端口时回退为实际绑定端口。四套接字的能力通告还须与可检查的公开 IP 和端口一致；
+/// 域名是否直达监听地址由部署方保证。只有存在可用 STUN 站点或已通过 SAN 校验的 QAD 端点时才输出对象。
 fn build_nat_discovery(
     state: &AppState,
     relay_url: Option<&str>,
@@ -299,11 +300,12 @@ fn build_nat_discovery(
             .or_else(|| fallback_host.clone())
             .or_else(|| advertiseable_bind_ip(state.config.stun_bind));
         if let Some(host) = host {
+            let supports_rfc5780 = can_advertise_rfc5780(&state.config, bound_ports, &host);
             stun_sites.push(StunSite {
                 id: "embedded".to_owned(),
                 host,
                 ports: state.config.public_stun_ports.unwrap_or(bound_ports),
-                supports_rfc5780: false,
+                supports_rfc5780,
             });
         }
     }
@@ -325,6 +327,24 @@ fn build_nat_discovery(
         stun_sites,
         qad,
     })
+}
+
+/// 检查最终通告主机及端口；域名能否直达由部署方保证，数值 IP 则必须与绑定地址一致。
+fn can_advertise_rfc5780(config: &ServerConfig, bound_ports: [u16; 2], host: &str) -> bool {
+    let literal_host = host.trim();
+    let literal_host = literal_host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(literal_host);
+    let direct_ip = literal_host
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .is_none_or(|ip| ip.to_canonical() == config.stun_bind.ip().to_canonical());
+    crate::config::validate_stun_rfc5780_config(config).is_ok_and(|opt| opt.is_some())
+        && config
+            .public_stun_ports
+            .is_none_or(|ports| ports == bound_ports)
+        && direct_ip
 }
 
 /// 提取合法 URL 的主机名（IPv6 返回裸地址），用于关联对外主机与中继地址。
@@ -406,6 +426,40 @@ pub fn build_router(state: AppState) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 不依赖备用回环接口，覆盖与真实 HTTP 集成测试相同的八种公开端点组合。
+    #[test]
+    fn rfc5780_advertisement_checks_direct_endpoints_without_sockets() {
+        let ports = [3478, 3479];
+        let mut config = ServerConfig {
+            stun_bind: "127.0.0.1:3478".parse().unwrap(),
+            stun_alt_bind: "127.0.0.1:3479".parse().unwrap(),
+            stun_alt_ip: Some("127.0.0.2".parse().unwrap()),
+            ..ServerConfig::default()
+        };
+        for (host, public_ports, expected) in [
+            ("relay.example.com", None, true),
+            ("127.0.0.1", Some(ports), true),
+            ("stun.example.com", Some(ports), true),
+            ("relay.example.com", Some([3479, 3478]), false),
+            ("203.0.113.1", Some(ports), false),
+            ("[::1]", None, false),
+            ("203.0.113.1", None, false),
+            ("127.0.0.1", None, true),
+        ] {
+            config.public_stun_ports = public_ports;
+            assert_eq!(
+                can_advertise_rfc5780(&config, ports, host),
+                expected,
+                "host={host}, ports={public_ports:?}"
+            );
+        }
+        config.public_stun_ports = None;
+        config.stun_alt_ip = None;
+        assert!(!can_advertise_rfc5780(&config, ports, "127.0.0.1"));
+        config.stun_alt_ip = Some("127.0.0.1".parse().unwrap());
+        assert!(!can_advertise_rfc5780(&config, ports, "127.0.0.1"));
+    }
 
     /// QAD SAN 告警限频器必须在窗口内只放行一次，避免高频健康检查或恶意 Host 刷屏。
     #[test]

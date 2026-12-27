@@ -343,6 +343,7 @@ cors_allow_origins = ["https://web.nndesk.example/"]
         relay_bind: None,
         stun_bind: None,
         stun_alt_bind: None,
+        stun_alt_ip: None,
         disable_embedded_stun: None,
         public_relay_url: None,
         public_stun_host: None,

@@ -136,6 +136,10 @@ pub struct CliArgs {
     #[arg(long, env = "NNDESK_SERVER_STUN_ALT_BIND")]
     pub stun_alt_bind: Option<SocketAddr>,
 
+    /// 可选的第二单播 IP，用于启用 4-socket 完整 RFC 5780 模式（与 `stun_bind`/`stun_alt_bind` 共享同一端口对）。
+    #[arg(long, env = "NNDESK_SERVER_STUN_ALT_IP")]
+    pub stun_alt_ip: Option<IpAddr>,
+
     /// 关闭两个 STUN 监听端口。
     #[arg(long, env = "NNDESK_SERVER_DISABLE_EMBEDDED_STUN", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
     pub disable_embedded_stun: Option<bool>,
@@ -210,6 +214,7 @@ pub struct StunSiteConfig {
 pub struct FileConfig {
     pub stun_bind: Option<SocketAddr>,
     pub stun_alt_bind: Option<SocketAddr>,
+    pub stun_alt_ip: Option<IpAddr>,
     pub disable_embedded_stun: Option<bool>,
     pub bind: Option<SocketAddr>,
     pub data_dir: Option<PathBuf>,
@@ -239,6 +244,7 @@ pub struct FileConfig {
 pub struct ServerConfig {
     pub stun_bind: SocketAddr,
     pub stun_alt_bind: SocketAddr,
+    pub stun_alt_ip: Option<IpAddr>,
     pub disable_embedded_stun: bool,
     pub bind: SocketAddr,
     pub data_dir: PathBuf,
@@ -272,6 +278,7 @@ impl Default for ServerConfig {
             relay_bind: SocketAddr::from(([0, 0, 0, 0], 3340)),
             stun_bind: SocketAddr::from(([0, 0, 0, 0], 3478)),
             stun_alt_bind: SocketAddr::from(([0, 0, 0, 0], 3479)),
+            stun_alt_ip: None,
             disable_embedded_stun: false,
             public_relay_url: None,
             public_stun_host: None,
@@ -402,6 +409,7 @@ impl ServerConfig {
                 .stun_alt_bind
                 .or(file_cfg.stun_alt_bind)
                 .unwrap_or(defaults.stun_alt_bind),
+            stun_alt_ip: cli.stun_alt_ip.or(file_cfg.stun_alt_ip),
             disable_embedded_stun: cli
                 .disable_embedded_stun
                 .or(file_cfg.disable_embedded_stun)
@@ -438,6 +446,7 @@ impl ServerConfig {
         // 仍能被 `nat_discovery` 的单个主机条目通告。
         if !self.disable_embedded_stun {
             validate_stun_bind_pair(self.stun_bind, self.stun_alt_bind)?;
+            validate_stun_rfc5780_config(self)?;
         }
         if let Some(raw_url) = &self.public_relay_url {
             validate_relay_url_str(raw_url)?;
@@ -593,6 +602,75 @@ pub fn validate_stun_bind_pair(bind: SocketAddr, alt: SocketAddr) -> Result<(), 
         )));
     }
     Ok(())
+}
+
+/// 判断 IP 是否为可用于 RFC 5780 `OTHER-ADDRESS` 的具体单播地址。
+fn is_valid_unicast_ip(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    if ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => !v4.is_broadcast(),
+        IpAddr::V6(_) => true,
+    }
+}
+
+/// 校验可选的 4-socket 完整 RFC 5780 配置。
+///
+/// 约束：启用 `--stun-alt-ip` 时，主 IP（`stun_bind.ip()`）与副 IP（`stun_alt_ip`）必须是
+/// 同一地址族下的两个**不同具体单播 IP**，`stun_alt_bind.ip()` 若为具体 IP 则必须与主 IP 相同，
+/// 且两端口要么同时为 0（由系统分配后在副 IP 精确复用同一端口对），要么互不相同且非零。
+/// 这样才能保证 A1/A2/B1/B2 四个套接字拥有严格相同的端口对；公开端点的 IP、端口及实际可达性还需另行确认。
+pub fn validate_stun_rfc5780_config(
+    config: &ServerConfig,
+) -> Result<Option<(IpAddr, IpAddr, [u16; 2])>, ServerError> {
+    let Some(raw_alt_ip) = config.stun_alt_ip else {
+        return Ok(None);
+    };
+    let primary_ip = config.stun_bind.ip().to_canonical();
+    let alt_bind_ip = config.stun_alt_bind.ip().to_canonical();
+    let secondary_ip = raw_alt_ip.to_canonical();
+
+    if !is_valid_unicast_ip(primary_ip) {
+        return Err(ServerError::Config(format!(
+            "启用 --stun-alt-ip 时 --stun-bind 必须指定具体单播主 IP，当前为 `{primary_ip}`"
+        )));
+    }
+    if !is_valid_unicast_ip(secondary_ip) {
+        return Err(ServerError::Config(format!(
+            "--stun-alt-ip 必须是具体单播 IP，当前为 `{secondary_ip}`"
+        )));
+    }
+    if primary_ip == secondary_ip {
+        return Err(ServerError::Config(format!(
+            "--stun-alt-ip（{secondary_ip}）不能与 --stun-bind 主 IP（{primary_ip}）相同"
+        )));
+    }
+    if primary_ip.is_ipv4() != secondary_ip.is_ipv4() {
+        return Err(ServerError::Config(format!(
+            "RFC 5780 主 IP（{primary_ip}）与 --stun-alt-ip（{secondary_ip}）必须属于相同地址族"
+        )));
+    }
+    if alt_bind_ip != primary_ip {
+        return Err(ServerError::Config(format!(
+            "启用 --stun-alt-ip 时 --stun-alt-bind（{alt_bind_ip}）必须与 --stun-bind 使用相同主 IP（{primary_ip}）"
+        )));
+    }
+    let p1 = config.stun_bind.port();
+    let p2 = config.stun_alt_bind.port();
+    if (p1 == 0) != (p2 == 0) {
+        return Err(ServerError::Config(
+            "启用 --stun-alt-ip 时 --stun-bind 与 --stun-alt-bind 端口须同时为 0 或同时为两个不同非零端口"
+                .to_owned(),
+        ));
+    }
+    if p1 != 0 && p1 == p2 {
+        return Err(ServerError::Config(format!(
+            "启用 --stun-alt-ip 时主备端口不能相同（`{p1}`）"
+        )));
+    }
+    Ok(Some((primary_ip, secondary_ip, [p1, p2])))
 }
 
 /// 校验显式通告的 STUN 双端口：两个端口都必须非零且互不相同，保持双观测点语义。

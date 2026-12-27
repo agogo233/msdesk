@@ -190,6 +190,80 @@ async fn explicit_public_advertisement_and_extra_stun_sites_override_nat_discove
     Ok(())
 }
 
+/// 四套接字只有在数值主机和端口与实际绑定一致时才能通告 RFC 5780；域名的可达性由部署方保证。
+#[tokio::test]
+async fn rfc5780_advertisement_requires_direct_public_endpoints()
+-> Result<(), Box<dyn std::error::Error>> {
+    let alt_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    // macOS 未配置备用回环地址时跳过实际套接字流程；其他错误必须暴露。
+    match UdpSocket::bind((alt_ip, 0)).await {
+        Ok(socket) => drop(socket),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    let client = http_client();
+    for (public_host, matching_ports, relay_url, expected) in [
+        (None, None, "https://relay.example.com", true),
+        (
+            Some("127.0.0.1"),
+            Some(true),
+            "https://relay.example.com",
+            true,
+        ),
+        (
+            Some("stun.example.com"),
+            Some(true),
+            "https://relay.example.com",
+            true,
+        ),
+        (None, Some(false), "https://relay.example.com", false),
+        (
+            Some("203.0.113.1"),
+            Some(true),
+            "https://relay.example.com",
+            false,
+        ),
+        (Some("[::1]"), None, "https://relay.example.com", false),
+        (None, None, "https://203.0.113.1", false),
+        (None, None, "https://127.0.0.1", true),
+    ] {
+        let dir = TempDir::new()?;
+        // 同时预留四个端口直到启动前，确保显式通告的匹配端口确实可绑定。
+        let a1 = UdpSocket::bind((LOCAL, 0)).await?;
+        let a2 = UdpSocket::bind((LOCAL, 0)).await?;
+        let ports = [a1.local_addr()?.port(), a2.local_addr()?.port()];
+        let b1 = UdpSocket::bind((alt_ip, ports[0])).await?;
+        let b2 = UdpSocket::bind((alt_ip, ports[1])).await?;
+        let mut config = base_config(&dir);
+        config.stun_bind = SocketAddr::new(LOCAL, ports[0]);
+        config.stun_alt_bind = SocketAddr::new(LOCAL, ports[1]);
+        config.stun_alt_ip = Some(alt_ip);
+        config.disable_embedded_relay = true;
+        config.disable_relay_quic = true;
+        config.public_relay_url = Some(relay_url.to_owned());
+        config.public_stun_host = public_host.map(str::to_owned);
+        config.public_stun_ports =
+            matching_ports.map(|matches| if matches { ports } else { [ports[1], ports[0]] });
+        drop((a1, a2, b1, b2));
+
+        let server = RunningServer::start_with_password_params(config, fast_params()).await?;
+        let health: Value = client
+            .get(format!("{}/api/v1/health", server.http_base_url()))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(health["relay_stun_ports"], json!(ports));
+        assert_eq!(
+            health["nat_discovery"]["stun_sites"][0]["supports_rfc5780"], expected,
+            "public_host={public_host:?}, matching_ports={matching_ports:?}, relay_url={relay_url}"
+        );
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
 /// 禁用内置 Relay 时 STUN 仍独立运行并响应真实 UDP 探测，nat_discovery 仍发布 STUN 站点而非 QAD。
 #[tokio::test]
 async fn disable_embedded_relay_keeps_stun_active_and_advertised()
@@ -591,5 +665,62 @@ fn config_rejects_incompatible_stun_bind_pairs() -> Result<(), Box<dyn std::erro
         ])
         .is_ok()
     );
+
+    // Full RFC 5780 模式校验：必须提供两个不同、同地址族的具体单播 IP 且主备绑定 IP 一致。
+    assert!(
+        parse(&[
+            "--stun-bind",
+            "127.0.0.1:3478",
+            "--stun-alt-bind",
+            "127.0.0.1:3479",
+            "--stun-alt-ip",
+            "127.0.0.2",
+        ])
+        .is_ok()
+    );
+    for bad in [
+        [
+            "--stun-bind",
+            "0.0.0.0:3478",
+            "--stun-alt-bind",
+            "0.0.0.0:3479",
+            "--stun-alt-ip",
+            "127.0.0.2",
+        ],
+        [
+            "--stun-bind",
+            "127.0.0.1:3478",
+            "--stun-alt-bind",
+            "127.0.0.1:3479",
+            "--stun-alt-ip",
+            "127.0.0.1",
+        ],
+        [
+            "--stun-bind",
+            "127.0.0.1:3478",
+            "--stun-alt-bind",
+            "127.0.0.1:3479",
+            "--stun-alt-ip",
+            "0.0.0.0",
+        ],
+        [
+            "--stun-bind",
+            "127.0.0.1:3478",
+            "--stun-alt-bind",
+            "127.0.0.1:3479",
+            "--stun-alt-ip",
+            "::1",
+        ],
+        [
+            "--stun-bind",
+            "127.0.0.1:3478",
+            "--stun-alt-bind",
+            "127.0.0.1:0",
+            "--stun-alt-ip",
+            "127.0.0.2",
+        ],
+    ] {
+        assert!(parse(&bad).is_err(), "RFC 5780 非法配置应被拒绝: {bad:?}");
+    }
     Ok(())
 }

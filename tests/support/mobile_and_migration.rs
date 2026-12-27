@@ -780,3 +780,85 @@ async fn register_without_wol_mac_drops_orphan_wol_fields() -> Result<(), Box<dy
     server.shutdown().await?;
     Ok(())
 }
+
+/// 验证删除受控主机时会同步清理关联的桌面伴生 Controller，且不误删移动端主控设备。
+#[tokio::test]
+async fn delete_host_cascades_linked_desktop_controller_only()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new()?;
+    let server = start_test_server(&dir, RegistrationMode::Open, None, 90).await?;
+    let base = server.http_base_url();
+    let client = test_http_client()?;
+
+    let reg: Value = client
+        .post(format!("{base}/api/v1/auth/register"))
+        .json(&json!({ "username": "cascade_del", "password": "StrongPassword!111" }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let token = reg["token"].as_str().ok_or("缺少注册令牌")?.to_owned();
+
+    let host_ep = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let desktop_ctrl_ep = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let mobile_ctrl_ep = "cccccccccccccccccccccccccccccccc";
+
+    for body in [
+        json!({
+            "endpoint_id": host_ep,
+            "name": "DESKTOP-L9FG31V",
+            "os": "windows",
+            "role": "host",
+            "client_kind": "desktop"
+        }),
+        json!({
+            "endpoint_id": desktop_ctrl_ep,
+            "name": "DESKTOP-L9FG31V",
+            "os": "windows",
+            "role": "controller",
+            "client_kind": "desktop",
+            "host_endpoint_id": host_ep
+        }),
+        json!({
+            "endpoint_id": mobile_ctrl_ep,
+            "name": "iPhone",
+            "os": "ios",
+            "role": "controller",
+            "client_kind": "mobile",
+            "host_endpoint_id": host_ep
+        }),
+    ] {
+        let resp = client
+            .post(format!("{base}/api/v1/devices/register"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    let del_resp = client
+        .delete(format!("{base}/api/v1/devices/{host_ep}"))
+        .bearer_auth(&token)
+        .send()
+        .await?;
+    assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+
+    let full_list: Value = client
+        .get(format!("{base}/api/v1/devices?include_controllers=true"))
+        .bearer_auth(&token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let remaining_ids: Vec<&str> = full_list["devices"]
+        .as_array()
+        .ok_or("缺少 devices 数组")?
+        .iter()
+        .filter_map(|item| item["endpoint_id"].as_str())
+        .collect();
+    assert_eq!(remaining_ids, vec![mobile_ctrl_ep]);
+
+    server.shutdown().await?;
+    Ok(())
+}
