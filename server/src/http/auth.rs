@@ -95,12 +95,13 @@ pub async fn register(
                 .rate_limiter
                 .check_allowed(INVITE_RATE_LIMIT_SUBJECT, &client_ip, now)?;
             // 读运行时可变邀请码句柄（管理后台旋转后的即时生效值），`config.invite_code` 仅作启动初始值。
-            let expected = state
+            // 先绑定 `RwLockReadGuard` 到具名变量，避免链式调用产生的临时守卫在语句结束即释放、
+            // 导致 `expected` 借用悬垂（E0716）。
+            let invite_guard = state
                 .invite_code
                 .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_deref()
-                .unwrap_or_default();
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let expected = invite_guard.as_deref().unwrap_or_default();
             let provided = payload.invite_code.as_deref().map(str::trim).unwrap_or("");
             if expected.is_empty() || !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
                 state

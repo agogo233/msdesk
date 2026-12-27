@@ -59,7 +59,11 @@ impl FromRequestParts<AppState> for AdminToken {
         let Some(stored_token) = state.admin_token.as_deref() else {
             return Err(ServerError::NotFound("资源不存在".to_owned()));
         };
-        let ClientIp(client_ip) = ClientIp::from_request_parts(parts, state).await?;
+        // `ClientIp` 的 Rejection 为 `Infallible`（msdesk 实现绝不因缺失扩展拒绝），
+        // `?` 无法把 `Infallible` 转换为 `ServerError`，故用空枚举 match 显式消解。
+        let ClientIp(client_ip) = ClientIp::from_request_parts(parts, state)
+            .await
+            .map_err(|never| match never {})?;
         let now = Utc::now();
         state
             .rate_limiter
@@ -448,13 +452,17 @@ async fn build_user_detail(
         created_at: user.created_at.to_rfc3339(),
         devices: devices
             .into_iter()
-            .map(|device| AdminDeviceView {
-                endpoint_id: device.endpoint_id,
-                name: device.name,
-                os: device.os.as_str(),
-                role: device.role.as_str(),
-                online: device.is_online(now, state.config.heartbeat_ttl),
-                last_seen_at: device.last_seen_at.to_rfc3339(),
+            .map(|device| {
+                // 先计算在线状态（借用整个 `device`），再逐字段移动，避免 `name` 部分移动后借用失败。
+                let online = device.is_online(now, state.config.heartbeat_ttl);
+                AdminDeviceView {
+                    endpoint_id: device.endpoint_id,
+                    name: device.name,
+                    os: device.os.as_str(),
+                    role: device.role.as_str(),
+                    online,
+                    last_seen_at: device.last_seen_at.to_rfc3339(),
+                }
             })
             .collect(),
     })
