@@ -2,6 +2,7 @@
 //!
 //! @author kongweiguang
 
+pub mod admin;
 pub mod auth;
 pub mod client_ip;
 pub mod cors;
@@ -97,6 +98,10 @@ pub struct AppState {
     /// 中继管理端点（announce / snapshot）全局限流器。
     pub admin_rate_limiter: Arc<relay_announce::AdminRateLimiter>,
     pub web_dir: Option<Arc<PathBuf>>,
+    /// 管理后台令牌；`None` 时 `/admin/` 与 `/api/v1/admin/*` 全部 404（fail-closed，不暴露管理界面存在）。
+    pub admin_token: Option<String>,
+    /// 邀请模式（`invite`）下当前生效的邀请码，与 `config.invite_code` 启动初始值分离，支持管理后台运行时旋转。
+    pub invite_code: Arc<RwLock<Option<String>>>,
 }
 
 /// 经 `Authorization: Bearer <token>` 认证通过后的当前请求上下文。
@@ -460,6 +465,24 @@ pub fn build_router(state: AppState) -> Router {
             "/web/{*path}",
             get(web_static::serve_web_asset).head(web_static::serve_web_asset),
         )
+        .route("/admin", get(admin::serve_admin_index))
+        .route("/admin/", get(admin::serve_admin_index))
+        .route("/admin/{*path}", get(admin::serve_admin_asset))
+        .route("/api/v1/admin/stats", get(admin::stats))
+        .route("/api/v1/admin/users", get(admin::list_users))
+        .route(
+            "/api/v1/admin/users/{id}",
+            get(admin::get_user)
+                .patch(admin::patch_user)
+                .delete(admin::delete_user),
+        )
+        .route("/api/v1/admin/config", get(admin::get_config))
+        .route("/api/v1/admin/invite-code", get(admin::get_invite_code))
+        .route(
+            "/api/v1/admin/invite-code/rotate",
+            post(admin::rotate_invite_code),
+        )
+        .route("/api/v1/admin/sessions", get(admin::list_sessions))
         .route("/relay", any(relay_proxy::proxy_relay_request))
         .route("/relay/", any(relay_proxy::proxy_relay_request))
         .route("/relay/{*rest}", any(relay_proxy::proxy_relay_request))

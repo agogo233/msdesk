@@ -1,0 +1,125 @@
+<!-- @author kongweiguang -->
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="system">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>nnDesk 管理后台</title>
+  <link rel="stylesheet" href="/admin/admin.css" />
+</head>
+<body>
+  <div class="admin-shell">
+    <header class="admin-header">
+      <div class="brand-group">
+        <svg class="brand-logo" viewBox="0 0 24 24" width="22" height="22" fill="none" aria-hidden="true">
+          <rect x="2.5" y="4" width="19" height="13" rx="2.5" stroke="currentColor" stroke-width="1.6" />
+          <path d="M8.5 21h7M12 17v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          <path d="M10 8.5l4.5 2.5-4.5 2.5v-5z" fill="currentColor" />
+        </svg>
+        <span class="brand-name">nnDesk</span>
+        <span class="tag-soft">管理后台</span>
+      </div>
+      <div class="header-actions">
+        <span id="admin-status" class="status-badge">未认证</span>
+        <button type="button" id="btn-admin-logout" class="btn btn-ghost btn-sm" hidden>退出</button>
+      </div>
+    </header>
+
+    <nav class="admin-nav" id="admin-nav" hidden></nav>
+
+    <div class="admin-body">
+      <!-- 登录视图 -->
+      <section id="view-login" class="view active">
+        <div class="panel-max">
+          <div class="page-head">
+            <h1 class="page-title">管理后台登录</h1>
+          </div>
+          <form id="login-form" class="card" novalidate>
+            <label class="field-label" for="admin-token">管理令牌</label>
+            <input id="admin-token" class="field mono" type="password" autocomplete="off" placeholder="X-Admin-Token" />
+            <div id="login-error" class="form-error" hidden></div>
+            <div class="action-row">
+              <button type="submit" id="btn-login" class="btn btn-primary">登录</button>
+            </div>
+          </form>
+          <p class="policy-hint">管理令牌由服务端启动参数 <code>--admin-token</code> 或环境变量 <code>NNDESK_SERVER_ADMIN_TOKEN</code> 配置；连续 5 次校验失败后触发指数退避锁定。</p>
+        </div>
+      </section>
+
+      <!-- 仪表盘视图 -->
+      <section id="view-dashboard" class="view" hidden>
+        <div class="page-head">
+          <h1 class="page-title">仪表盘</h1>
+        </div>
+        <div class="stats-grid" id="stats-grid"></div>
+        <div class="card">
+          <div class="card-title">服务配置（只读）</div>
+          <div class="kv-table" id="config-table"></div>
+        </div>
+      </section>
+
+      <!-- 用户管理视图 -->
+      <section id="view-users" class="view" hidden>
+        <div class="page-head">
+          <h1 class="page-title">用户管理</h1>
+          <p class="page-subtitle" id="users-subtitle"></p>
+        </div>
+        <div class="card">
+          <input id="user-search" class="field" type="search" placeholder="按用户名搜索…" />
+          <div class="table-wrap">
+            <table class="data-table" id="users-table"></table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 活跃会话视图 -->
+      <section id="view-sessions" class="view" hidden>
+        <div class="page-head">
+          <h1 class="page-title">活跃会话</h1>
+          <p class="page-subtitle">已吊销或过期的会话由服务端后台任务自动回收</p>
+        </div>
+        <div class="card">
+          <div class="table-wrap">
+            <table class="data-table" id="sessions-table"></table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 邀请码视图 -->
+      <section id="view-invite" class="view" hidden>
+        <div class="page-head">
+          <h1 class="page-title">邀请码管理</h1>
+        </div>
+        <div class="card">
+          <label class="field-label" for="invite-code-display">当前邀请码</label>
+          <div class="input-action-row">
+            <input id="invite-code-display" class="field mono" readonly />
+            <button type="button" id="btn-copy-invite" class="btn">复制</button>
+            <button type="button" id="btn-rotate-invite" class="btn btn-primary">重新生成</button>
+          </div>
+          <p class="policy-hint" id="invite-hint">重新生成后旧邀请码立即失效，已持有旧码的注册者需重新领取。</p>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- 用户详情弹窗 -->
+  <div id="user-modal" class="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 class="card-title">用户详情</h2>
+        <button type="button" id="btn-modal-close" class="icon-btn" aria-label="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none">
+            <path d="M3 3l10 10M13 3L3 13" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+        </button>
+      </div>
+      <div id="user-modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script type="module" src="/admin/admin.js"></script>
+</body>
+</html>

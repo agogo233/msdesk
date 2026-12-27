@@ -171,6 +171,8 @@ impl RunningServer {
             )),
             admin_rate_limiter: Arc::new(AdminRateLimiter::new()),
             web_dir: effective_web_dir.clone().map(Arc::new),
+            admin_token: config.admin_token.clone(),
+            invite_code: Arc::new(RwLock::new(config.invite_code.clone())),
         });
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let http_task = tokio::spawn(async move {
@@ -226,6 +228,7 @@ impl RunningServer {
             trusted_proxy_count = config.trusted_proxies.len(),
             cors_origin_count = config.cors_allow_origins.len(),
             registration_mode = config.registration_mode.as_str(),
+            admin_enabled = config.admin_token.is_some(),
             "nndesk-server 已就绪"
         );
 

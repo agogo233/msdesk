@@ -14,6 +14,8 @@ services:
       NNDESK_SERVER_INVITE_CODE: ${INVITE_CODE:-}
       # 空串会被服务端安全过滤为 None；需要固定对外中继地址时再填写。
       NNDESK_SERVER_PUBLIC_RELAY_URL: ${PUBLIC_RELAY_URL:-}
+      # 管理后台令牌：留空时管理界面与管理 API 全部 404（fail-closed）；启用时在 .env 配置 ADMIN_TOKEN。
+      NNDESK_SERVER_ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       # 中继访问认证（默认 none）；device 仅允许已登记设备，token 预留。空串过滤为默认值。
       NNDESK_SERVER_RELAY_AUTH: ${RELAY_AUTH:-none}
       NNDESK_SERVER_RELAY_AUTH_TOKEN: ${RELAY_AUTH_TOKEN:-}

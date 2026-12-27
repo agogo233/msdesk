@@ -478,7 +478,127 @@ PATCH 在同一事务内先读取当前 WoL 三字段，按三态语义合并后
 - **受控 CORS**：通过 `--cors-allow-origin <ORIGIN|*>` / `NNDESK_SERVER_CORS_ALLOW_ORIGINS` / TOML `cors_allow_origins` 为独立静态 CDN 部署的 `nndesk-web` 放行 `/api/v1/*` 跨域与 `OPTIONS` 预检请求（默认关闭）。
 - **后台自维**：服务端启动及后台周期任务自动回收过期/已吊销 `sessions` 记录（每 15 分钟），并巡检自签名 QAD 证书剩余有效期（`< 7 天` 或已过期时自动重签并原子同步至 QUIC 服务端与 `/api/v1/health`）。
 
-## 6. 本地联调验证步骤
+## 6. 管理后台（`/admin/` 与 `/api/v1/admin/*`）
+
+- **启用方式**：启动参数 `--admin-token <token>` / 环境变量 `NNDESK_SERVER_ADMIN_TOKEN` / TOML `admin_token`（建议 `openssl rand -hex 16` 生成强随机令牌；Compose 部署在 `.env` 中配置 `ADMIN_TOKEN` 自动透传）。**未配置时全部管理路径统一 `404`（fail-closed），不对外暴露管理界面存在**。
+- **鉴权头**：全部管理 API 必须在请求头携带 `X-Admin-Token: <token>`（恒定时间比较，不复用用户 Bearer 会话）；同一 `(admin, 客户端 IP)` 桶连续 5 次校验失败后进入指数退避锁定（15s → 30s → … 上限 900s），锁定期内返回 `429` + `Retry-After`，**即使携带正确令牌也一并拒绝**（防锁定探测绕过）；校验成功立即清零。
+- **内置投递**：管理页面 HTML/JS/CSS 编译期嵌入服务端二进制（不依赖 `--web-dir`），响应附带 `X-Frame-Options: DENY`、同源 `Content-Security-Policy`、`X-Content-Type-Options: nosniff` 与 `Cache-Control: no-cache`。
+- **安全语义**：
+  - 禁用账号后，该账号已签发的全部 Bearer 会话在**下一次鉴权时立即失效**（会话校验每次读取禁用状态，无需额外吊销）；
+  - 删除账号会**级联**删除其名下全部设备与登录会话（外键 `ON DELETE CASCADE`，不可恢复）；
+  - 会话列表**绝不返回** Bearer Token 摘要；
+  - 邀请码旋转后旧码**立即失效**（无宽限期），已注册用户与已登录会话不受影响。
+
+管理 API 错误响应与 §3 统一格式一致：未配置管理令牌 `404 not_found`；令牌缺失/无效 `401 unauthorized`；触发退避锁定 `429 too_many_requests`（附 `Retry-After`）；非 `invite` 模式调用邀请码接口 `403 forbidden`。
+
+### 6.1 `GET /api/v1/admin/stats`（需要 `X-Admin-Token`）
+
+服务总览统计。
+
+**响应（`200 OK`）**：
+
+```json
+{
+  "total_users": 12,
+  "total_devices": 20,
+  "online_devices": 3,
+  "active_sessions": 5,
+  "registration_mode": "invite",
+  "embedded_relay_enabled": true,
+  "web_dir_configured": false
+}
+```
+
+### 6.2 `GET /api/v1/admin/users`（需要 `X-Admin-Token`）
+
+全部账号列表（按注册时间倒序），`device_count` 为名下受控主机（`role == "host"`）数量、`controller_count` 为主控端（`role == "controller"`）数量，语义与 `GET /api/v1/auth/me` 对齐。
+
+**响应（`200 OK`）**：
+
+```json
+{
+  "users": [
+    {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "username": "alice",
+      "device_count": 2,
+      "controller_count": 1,
+      "disabled": false,
+      "created_at": "2026-12-02T11:30:00+00:00"
+    }
+  ]
+}
+```
+
+### 6.3 `GET /api/v1/admin/users/{id}`（需要 `X-Admin-Token`）
+
+单账号详情与名下全部设备（含实时在线判定，`online` 按 `now - last_seen_at <= heartbeat_ttl` 计算）；账号不存在返回 `404`。
+
+### 6.4 `PATCH /api/v1/admin/users/{id}`（需要 `X-Admin-Token`）
+
+按需禁用/启用账号或重置其密码，两字段均可省略（省略即不修改；全空时仅校验账号存在性）。
+
+**请求体**：
+
+```json
+{
+  "disabled": true,
+  "password": "{{SECRET_gq98j7wq}}"
+}
+```
+
+- `disabled`：置为 `true` 后该账号全部已有会话立即失效且无法再登录，置为 `false` 恢复；
+- `password`：沿用注册相同的密码策略（最少 8 字符、至多 128 字节），以与注册相同的 Argon2id 参数重新哈希。
+
+**响应（`200 OK`）**：更新后的账号详情（结构同 6.3）。
+
+### 6.5 `DELETE /api/v1/admin/users/{id}`（需要 `X-Admin-Token`）
+
+级联删除账号（名下设备与全部会话经外键自动清理，**不可恢复**）；账号不存在返回 `404`。
+
+**响应（`200 OK`）**：`{ "status": "ok" }`
+
+### 6.6 `GET /api/v1/admin/config`（需要 `X-Admin-Token`）
+
+只读运行配置摘要（注册模式、HTTP 监听、显式对外中继地址、内置中继与 Web 主控端挂载状态）。
+
+### 6.7 `GET /api/v1/admin/invite-code`（需要 `X-Admin-Token`）
+
+当前生效的邀请码**完整值**（管理端需要分享给新注册用户）；当前无可用邀请码返回 `403 forbidden`。
+
+### 6.8 `POST /api/v1/admin/invite-code/rotate`（需要 `X-Admin-Token`）
+
+重新生成 32 位 hex 邀请码（与 `openssl rand -hex 16` 同形），旧码**立即失效**；仅 `invite` 注册模式可用，否则返回 `403 forbidden`。
+
+**响应（`200 OK`）**：
+
+```json
+{
+  "invite_code": "3f7bd9d1a2c54e8f9b0a6c7d8e9f0a1b",
+  "rotated_at": "2026-12-23T06:00:00+00:00"
+}
+```
+
+### 6.9 `GET /api/v1/admin/sessions`（需要 `X-Admin-Token`）
+
+当前全部有效会话（未吊销且未过期，按创建时间倒序）；绝不返回 Bearer Token 摘要。
+
+**响应（`200 OK`）**：
+
+```json
+{
+  "sessions": [
+    {
+      "user_id": "550e8400-e29b-41d4-a716-446655440000",
+      "username": "alice",
+      "created_at": "2026-12-02T11:30:00+00:00",
+      "expires_at": "2027-01-01T11:30:00+00:00"
+    }
+  ]
+}
+```
+
+## 7. 本地联调验证步骤
 
 ```powershell
 # 1. 启动本地服务端（开放注册 + 内置 Iroh Relay）
@@ -493,4 +613,4 @@ curl.exe -s -X POST http://127.0.0.1:18080/api/v1/auth/register `
   -d '{"username":"demo","password":"DemoPassword!123"}'
 ```
 
-> 本接口文档中全部接口、SQLite `v1 -> v3` 平滑迁移、防爆破容量淘汰保护、时序侧信道防护、可信反代 IP 提取、Fake-IP 清洗、过期会话回收、QAD 证书热轮换、`/web/` WASM MIME 托管、同端口 `/relay` 代理与受控 CORS 均已由 `tests/` 全套集成测试实测覆盖。
+> 本接口文档中全部接口、SQLite `v1 -> v3` 平滑迁移、防爆破容量淘汰保护、时序侧信道防护、可信反代 IP 提取、Fake-IP 清洗、过期会话回收、QAD 证书热轮换、`/web/` WASM MIME 托管、同端口 `/relay` 代理、受控 CORS 与管理后台 API（`/api/v1/admin/*`，含 fail-closed 404、恒定时间令牌校验与防爆破退避）均已由 `tests/` 全套集成测试实测覆盖。

@@ -38,6 +38,15 @@ pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// 管理后台会话列表视图：仅暴露账号标识与会话时间窗口，绝不包含 Bearer Token 摘要。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveSessionInfo {
+    pub user_id: String,
+    pub username: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
 impl SqliteStore {
     /// 打开或初始化位于 `db_path` 的 SQLite 数据库，开启 WAL、外键约束并执行版本迁移。
     pub fn open(db_path: &Path) -> Result<Self, ServerError> {
@@ -360,6 +369,218 @@ impl SqliteStore {
                 .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
                 .map_err(map_sqlite_err)?;
             Ok(count.max(0) as u64)
+        })
+        .await
+    }
+
+    // ===== 管理后台：账号目录与统计查询 =====
+
+    /// 列出全部账号（按注册时间倒序），单条 `LEFT JOIN` 聚合同时取回各账号的受控主机与主控端数量，避免 N+1 查询。
+    pub async fn list_all_users(&self) -> Result<Vec<(UserRecord, UserDeviceCounts)>, ServerError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT u.id, u.username, u.password_hash, u.created_at, u.disabled,
+                            COALESCE(SUM(CASE WHEN d.role = 'host' THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN d.role = 'controller' THEN 1 ELSE 0 END), 0)
+                     FROM users u
+                     LEFT JOIN devices d ON d.user_id = u.id
+                     GROUP BY u.id
+                     ORDER BY u.created_at DESC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let id: String = row.get(0)?;
+                    let username: String = row.get(1)?;
+                    let password_hash: String = row.get(2)?;
+                    let created_raw: String = row.get(3)?;
+                    let disabled: i64 = row.get(4)?;
+                    let host_count: i64 = row.get(5)?;
+                    let controller_count: i64 = row.get(6)?;
+                    Ok((
+                        parse_rfc3339(&created_raw).map(|created_at| UserRecord {
+                            id,
+                            username,
+                            password_hash,
+                            created_at,
+                            disabled: disabled != 0,
+                        }),
+                        host_count,
+                        controller_count,
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+            let mut users = Vec::new();
+            for row in rows {
+                let (user_result, host_count, controller_count) = row.map_err(map_sqlite_err)?;
+                users.push((
+                    user_result?,
+                    UserDeviceCounts {
+                        host_count: host_count.max(0) as u64,
+                        controller_count: controller_count.max(0) as u64,
+                    },
+                ));
+            }
+            Ok(users)
+        })
+        .await
+    }
+
+    /// 设置指定账号的禁用状态；账号不存在返回 `NotFound`。
+    ///
+    /// 语义：禁用后该账号已签发的全部 Bearer 会话在下次鉴权时立即失效（`authenticate_session` 每次读取禁用状态）。
+    pub async fn set_user_disabled(
+        &self,
+        user_id: String,
+        disabled: bool,
+    ) -> Result<bool, ServerError> {
+        self.with_conn(move |conn| {
+            let affected = conn
+                .execute(
+                    "UPDATE users SET disabled = ?1 WHERE id = ?2",
+                    params![i64::from(disabled), user_id],
+                )
+                .map_err(map_sqlite_err)?;
+            if affected == 0 {
+                return Err(ServerError::NotFound(format!("未找到用户 {user_id}")));
+            }
+            Ok(true)
+        })
+        .await
+    }
+
+    /// 重置指定账号的 Argon2id 密码哈希（与注册使用同一 PHC 串格式）；账号不存在返回 `NotFound`。
+    pub async fn set_user_password(
+        &self,
+        user_id: String,
+        password_hash: String,
+    ) -> Result<bool, ServerError> {
+        self.with_conn(move |conn| {
+            let affected = conn
+                .execute(
+                    "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                    params![password_hash, user_id],
+                )
+                .map_err(map_sqlite_err)?;
+            if affected == 0 {
+                return Err(ServerError::NotFound(format!("未找到用户 {user_id}")));
+            }
+            Ok(true)
+        })
+        .await
+    }
+
+    /// 级联删除账号：名下 `devices` 与 `sessions` 记录经外键 `ON DELETE CASCADE` 自动清理。
+    pub async fn delete_user_cascade(&self, user_id: String) -> Result<bool, ServerError> {
+        self.with_conn(move |conn| {
+            let affected = conn
+                .execute("DELETE FROM users WHERE id = ?1", params![user_id])
+                .map_err(map_sqlite_err)?;
+            Ok(affected > 0)
+        })
+        .await
+    }
+
+    /// 统计全部账号总数。
+    pub async fn count_users(&self) -> Result<u64, ServerError> {
+        self.with_conn(|conn| {
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))
+                .map_err(map_sqlite_err)?;
+            Ok(count.max(0) as u64)
+        })
+        .await
+    }
+
+    /// 统计全部设备总数（含离线）。
+    pub async fn count_devices(&self) -> Result<u64, ServerError> {
+        self.with_conn(|conn| {
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM devices", [], |row| row.get(0))
+                .map_err(map_sqlite_err)?;
+            Ok(count.max(0) as u64)
+        })
+        .await
+    }
+
+    /// 统计最后在线心跳仍在 `heartbeat_ttl` 有效期内的设备数。
+    ///
+    /// 时间戳写入端统一为 UTC RFC3339（`DateTime<Utc>::to_rfc3339`），同格式字符串的字典序
+    /// 与时间序一致，与既有设备目录排序惯例（`ORDER BY last_seen_at DESC`）保持同一比较口径。
+    pub async fn count_online_devices(
+        &self,
+        now: DateTime<Utc>,
+        heartbeat_ttl: Duration,
+    ) -> Result<u64, ServerError> {
+        let threshold = (now - chrono::TimeDelta::seconds(heartbeat_ttl.as_secs() as i64))
+            .to_rfc3339();
+        self.with_conn(move |conn| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM devices WHERE last_seen_at >= ?1",
+                    params![threshold],
+                    |row| row.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+            Ok(count.max(0) as u64)
+        })
+        .await
+    }
+
+    /// 统计当前有效会话数（未吊销且 `expires_at` 未过期，与后台会话回收口径一致）。
+    pub async fn count_active_sessions(&self, now: DateTime<Utc>) -> Result<u64, ServerError> {
+        let now_str = now.to_rfc3339();
+        self.with_conn(move |conn| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE revoked_at IS NULL AND expires_at > ?1",
+                    params![now_str],
+                    |row| row.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+            Ok(count.max(0) as u64)
+        })
+        .await
+    }
+
+    /// 列出当前全部有效会话（未吊销且未过期）连同所属账号用户名，按创建时间倒序；绝不返回 Token 摘要。
+    pub async fn list_active_sessions(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ActiveSessionInfo>, ServerError> {
+        let now_str = now.to_rfc3339();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT s.user_id, u.username, s.created_at, s.expires_at
+                     FROM sessions s
+                     INNER JOIN users u ON u.id = s.user_id
+                     WHERE s.revoked_at IS NULL AND s.expires_at > ?1
+                     ORDER BY s.created_at DESC",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![now_str], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(map_sqlite_err)?;
+            let mut sessions = Vec::new();
+            for row in rows {
+                let (user_id, username, created_raw, expires_raw) = row.map_err(map_sqlite_err)?;
+                sessions.push(ActiveSessionInfo {
+                    user_id,
+                    username,
+                    created_at: parse_rfc3339(&created_raw)?,
+                    expires_at: parse_rfc3339(&expires_raw)?,
+                });
+            }
+            Ok(sessions)
         })
         .await
     }

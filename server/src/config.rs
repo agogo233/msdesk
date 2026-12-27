@@ -256,6 +256,12 @@ pub struct CliArgs {
         value_delimiter = ','
     )]
     pub cors_allow_origins: Vec<String>,
+
+    /// 管理后台令牌（`/api/v1/admin/*` 与 `/admin/` 的 `X-Admin-Token` 校验值，须为强随机值）。
+    ///
+    /// 未配置时管理界面与管理 API 全部 404（fail-closed），不影响正常服务。
+    #[arg(long, env = "NNDESK_SERVER_ADMIN_TOKEN", hide_env_values = true)]
+    pub admin_token: Option<String>,
 }
 
 /// 额外外部 STUN 发现站点的显式配置，供双公网 IP 等多出口部署通告观测点。
@@ -305,6 +311,7 @@ pub struct FileConfig {
     pub trusted_proxies: Option<Vec<IpCidr>>,
     pub web_dir: Option<PathBuf>,
     pub cors_allow_origins: Option<Vec<String>>,
+    pub admin_token: Option<String>,
 }
 
 /// 经合并与校验后的最终服务端不可变运行配置。
@@ -342,6 +349,8 @@ pub struct ServerConfig {
     pub trusted_proxies: Vec<IpCidr>,
     pub web_dir: Option<PathBuf>,
     pub cors_allow_origins: Vec<String>,
+    /// 管理后台令牌；`None` 表示禁用管理界面与管理 API（全部 404，fail-closed）。
+    pub admin_token: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -380,6 +389,7 @@ impl Default for ServerConfig {
             trusted_proxies: Vec::new(),
             web_dir: None,
             cors_allow_origins: Vec::new(),
+            admin_token: None,
         }
     }
 }
@@ -509,6 +519,12 @@ impl ServerConfig {
             file_cfg.cors_allow_origins.unwrap_or_default()
         };
         let cors_allow_origins = normalize_cors_allow_origins(&raw_cors)?;
+        // 管理令牌与邀请码同惯例：去空白并过滤空串（空值等价于未配置，管理界面保持 fail-closed）。
+        let admin_token = cli
+            .admin_token
+            .or(file_cfg.admin_token)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
 
         let config = Self {
             stun_bind: cli
@@ -552,6 +568,7 @@ impl ServerConfig {
             trusted_proxies,
             web_dir,
             cors_allow_origins,
+            admin_token,
         };
         config.validate()?;
         Ok(config)

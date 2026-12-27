@@ -94,7 +94,13 @@ pub async fn register(
             state
                 .rate_limiter
                 .check_allowed(INVITE_RATE_LIMIT_SUBJECT, &client_ip, now)?;
-            let expected = state.config.invite_code.as_deref().unwrap_or_default();
+            // 读运行时可变邀请码句柄（管理后台旋转后的即时生效值），`config.invite_code` 仅作启动初始值。
+            let expected = state
+                .invite_code
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_deref()
+                .unwrap_or_default();
             let provided = payload.invite_code.as_deref().map(str::trim).unwrap_or("");
             if expected.is_empty() || !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
                 state

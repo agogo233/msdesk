@@ -214,6 +214,7 @@ session_ttl_secs = 2592000
 - `NNDESK_SERVER_TRUSTED_PROXIES`
 - `NNDESK_SERVER_WEB_DIR`
 - `NNDESK_SERVER_CORS_ALLOW_ORIGINS`
+- `NNDESK_SERVER_ADMIN_TOKEN`
 
 </details>
 
@@ -226,6 +227,7 @@ session_ttl_secs = 2592000
 - `REGISTRATION_MODE`（`NNDESK_SERVER_REGISTRATION_MODE` / TOML `registration_mode` / `--registration-mode`）：控制**新账号注册**，不影响已有账号登录或中继转发。
 - `INVITE_CODE`（`NNDESK_SERVER_INVITE_CODE` / TOML `invite_code` / `--invite-code`）：仅在 `invite` 模式下作为注册邀请码。首次部署后可在服务端执行 `grep '^INVITE_CODE=' .env` 查看；在 Desktop / Web / Mobile 客户端注册界面填入该邀请码即可创建账号，已登录设备无需重复填写。
 - 修改或轮换邀请码：在服务端 `umask 077` 下编辑 `.env` 的 `INVITE_CODE`，然后使用部署时完全相同的 Compose 文件**仅重建 `nndesk-server`**：独立部署执行 `docker compose up -d --force-recreate --wait nndesk-server`，Caddy 部署执行 `docker compose -f compose.yaml -f compose.caddy.yaml up -d --force-recreate --wait nndesk-server`。Caddy 部署绝不能省略 `compose.caddy.yaml`，否则服务会在缺少 `proxy` 网络的情况下被重建而离线。已有账号与会话保留在 `/data`。注册被拒时 HTTP 状态码为 `403`，`error.code` 为 `registration_closed`（关闭注册）或 `invite_code_invalid`（邀请码缺失/错误）。
+- 管理后台（`ADMIN_TOKEN` / `NNDESK_SERVER_ADMIN_TOKEN` / TOML `admin_token` / `--admin-token`）：启用后在 `/admin/` 提供内置管理界面、在 `/api/v1/admin/*` 提供管理 API（账号列表/详情/禁用/密码password 重置/级联删除、活跃会话列表、邀请码查看与**不重建容器即可轮换**、服务统计）。未配置时全部管理路径返回 `404`（fail-closed）；令牌采用恒定时间比较，并按客户端 IP 施加防爆破指数退避（免费 5 次失败后 15s → 30s → … 至 900s 锁定，锁定期返回 `429` 并附带 `Retry-After`，锁定期间即使正确令牌也被拒绝）。
 
 | 模式 | 行为 | 默认值 |
 | --- | --- | --- |

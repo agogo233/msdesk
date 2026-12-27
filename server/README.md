@@ -231,6 +231,7 @@ session_ttl_secs = 2592000
 - `NNDESK_SERVER_TRUSTED_PROXIES`
 - `NNDESK_SERVER_WEB_DIR`
 - `NNDESK_SERVER_CORS_ALLOW_ORIGINS`
+- `NNDESK_SERVER_ADMIN_TOKEN`
 
 </details>
 
@@ -243,6 +244,7 @@ A self-hosted `nndesk-server` provides **both** services in one instance: **mult
 - `REGISTRATION_MODE` (`NNDESK_SERVER_REGISTRATION_MODE` / TOML `registration_mode` / `--registration-mode`): controls **new account registration only**; existing accounts can still sign in and relay forwarding is unaffected.
 - `INVITE_CODE` (`NNDESK_SERVER_INVITE_CODE` / TOML `invite_code` / `--invite-code`): required only in `invite` mode. On the server, view it with `grep '^INVITE_CODE=' .env`; enter that code in the Desktop / Web / Mobile registration dialog to create an account (already signed-in devices do not need to re-enter it).
 - Rotating the invite code: edit `INVITE_CODE` in `.env` on the server (with `umask 077`), then recreate **only** `nndesk-server` using the exact Compose files from your deployment: `docker compose up -d --force-recreate --wait nndesk-server` (standalone) or `docker compose -f compose.yaml -f compose.caddy.yaml up -d --force-recreate --wait nndesk-server` (Caddy). Never omit `compose.caddy.yaml` on Caddy deployments, or the server is recreated without the `proxy` network and goes offline. Existing accounts and sessions stay in `/data`. Rejected registration returns HTTP `403` with `error.code` set to `registration_closed` (new registrations disabled) or `invite_code_invalid` (missing or wrong invite code).
+- Admin console (`ADMIN_TOKEN` / `NNDESK_SERVER_ADMIN_TOKEN` / TOML `admin_token` / `--admin-token`): enables the built-in admin UI at `/admin/` and the management API at `/api/v1/admin/*` (account list / detail / disable / password reset / cascade delete, live session list, invite code view and **runtime rotation without container recreate**, service stats). When unset, every admin path returns `404` (fail-closed). The token is compared in constant time and is subject to brute-force exponential backoff (5 free failures per client IP, then 15s → 30s → … up to 900s lockout, `429` with `Retry-After`).
 
 | Mode | Behavior | Default |
 | --- | --- | --- |

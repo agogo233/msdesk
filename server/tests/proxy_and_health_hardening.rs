@@ -131,6 +131,8 @@ async fn relay_proxy_strips_forged_forwarded_headers_and_sets_verified_client_ip
         web_dir: None,
         relay_announcement: Arc::new(RelayAnnouncementRegistry::new(Duration::from_secs(120))),
         admin_rate_limiter: Arc::new(AdminRateLimiter::new()),
+        admin_token: None,
+        invite_code: Arc::new(RwLock::new(None)),
     };
     let listener_a = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
     let addr_a = listener_a.local_addr()?;
@@ -164,6 +166,8 @@ async fn relay_proxy_strips_forged_forwarded_headers_and_sets_verified_client_ip
         web_dir: None,
         relay_announcement: Arc::new(RelayAnnouncementRegistry::new(Duration::from_secs(120))),
         admin_rate_limiter: Arc::new(AdminRateLimiter::new()),
+        admin_token: None,
+        invite_code: Arc::new(RwLock::new(None)),
     };
     let listener_b = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
     let addr_b = listener_b.local_addr()?;
