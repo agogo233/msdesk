@@ -345,6 +345,8 @@ impl SqliteStore {
     }
 
     /// 删除设备并持久记录 Host 解绑；纯 Controller 不新增墓碑，但已有的 Host 墓碑仍保持有效。
+    /// 删除 Host 时同步清理绑定到该主机的桌面伴生 Controller（`client_kind = 'desktop'`），
+    /// 避免系统服务委派主机解绑后在服务端留下孤儿桌面主控记录。
     pub async fn delete_device(
         &self,
         user_id: String,
@@ -366,6 +368,15 @@ impl SqliteStore {
             )
             .map_err(map_sqlite_err)?;
             if existing.role == DeviceRole::Host {
+                tx.execute(
+                    "DELETE FROM devices
+                     WHERE user_id = ?1
+                       AND role = 'controller'
+                       AND host_endpoint_id = ?2
+                       AND client_kind = 'desktop'",
+                    params![user_id, endpoint_id],
+                )
+                .map_err(map_sqlite_err)?;
                 tx.execute(
                     "INSERT INTO unbound_hosts (user_id, endpoint_id, unbound_at)
                      VALUES (?1, ?2, ?3)

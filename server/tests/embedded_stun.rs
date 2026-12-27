@@ -256,3 +256,310 @@ fn config_merges_and_validates_stun_settings() {
             .disable_embedded_stun
     );
 }
+
+/// Basic 双端口模式无法处理任何 `CHANGE-REQUEST`，包括零标志，也须返回 420 并列出 `0x0003`。
+#[tokio::test]
+async fn basic_mode_returns_420_unknown_attribute_for_change_request() {
+    let stun = EmbeddedStun::start(&config(LOCAL)).await;
+    assert!(!stun.supports_rfc5780());
+    let target = (LOCAL, stun.ports().unwrap()[0]).into();
+    let client = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+
+    for flags in [0x00u8, 0x02u8, 0x04u8, 0x06u8] {
+        let mut req = REQUEST.to_vec();
+        req[2..4].copy_from_slice(&8u16.to_be_bytes());
+        req.extend_from_slice(&[0x00, 0x03, 0x00, 0x04, 0, 0, 0, flags]);
+        client.send_to(&req, target).await.unwrap();
+        let mut buf = [0u8; 128];
+        let (size, from) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, target);
+        assert_eq!(&buf[0..2], &[0x01, 0x11], "应返回 Binding Error Response");
+        assert_eq!(&buf[8..20], &REQUEST[8..20]);
+        let body = &buf[20..size];
+        assert_eq!(&body[0..2], &[0x00, 0x09], "应包含 ERROR-CODE");
+        assert_eq!(&body[6..8], &[4, 20], "错误码应为 420");
+        let err_len = usize::from(u16::from_be_bytes([body[2], body[3]]));
+        let next = 4 + err_len.next_multiple_of(4);
+        assert_eq!(
+            &body[next..next + 2],
+            &[0x00, 0x0a],
+            "应包含 UNKNOWN-ATTRIBUTES"
+        );
+        assert_eq!(
+            &body[next + 4..next + 6],
+            &[0x00, 0x03],
+            "应列出 CHANGE-REQUEST 0x0003"
+        );
+    }
+
+    // 畸形 CHANGE-REQUEST（长度非 4）必须被丢弃。
+    let mut malformed = REQUEST.to_vec();
+    malformed[2..4].copy_from_slice(&12u16.to_be_bytes());
+    malformed.extend_from_slice(&[0x00, 0x03, 0x00, 0x08, 0, 0, 0, 0, 0, 0, 0, 0]);
+    client.send_to(&malformed, target).await.unwrap();
+    assert!(
+        timeout(
+            Duration::from_millis(120),
+            client.recv_from(&mut [0u8; 128])
+        )
+        .await
+        .is_err()
+    );
+    stun.shutdown().await;
+}
+
+/// 构造任意属性组合，保留真实 STUN 长度与对齐以验证解析边界。
+fn binding_request_with_attributes(attributes: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut request = REQUEST.to_vec();
+    for (kind, value) in attributes {
+        request.extend_from_slice(&kind.to_be_bytes());
+        request.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        request.extend_from_slice(value);
+        request.resize(
+            request.len() + (value.len().next_multiple_of(4) - value.len()),
+            0,
+        );
+    }
+    let body_len = (request.len() - 20) as u16;
+    request[2..4].copy_from_slice(&body_len.to_be_bytes());
+    request
+}
+
+/// 校验错误来源、事务、错误原因及未知属性的长度与对齐，返回解码后的属性类型。
+async fn probe_binding_error(
+    client: &UdpSocket,
+    target: SocketAddr,
+    attributes: &[(u16, &[u8])],
+    number: u8,
+) -> Vec<u16> {
+    let request = binding_request_with_attributes(attributes);
+    client.send_to(&request, target).await.unwrap();
+    let mut buf = [0u8; 128];
+    let (size, from) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(from, target);
+    assert_eq!(&buf[..2], &[1, 0x11]);
+    assert_eq!(&buf[4..20], &REQUEST[4..20]);
+    assert_eq!(size, 20 + usize::from(u16::from_be_bytes([buf[2], buf[3]])));
+    assert_eq!(&buf[20..22], &[0, 9]);
+    let error_len = usize::from(u16::from_be_bytes([buf[22], buf[23]]));
+    assert_eq!(&buf[24..28], &[0, 0, 4, number]);
+    let reason = if number == 0 {
+        "Bad Request"
+    } else {
+        "Unknown Attribute"
+    };
+    assert_eq!(&buf[28..24 + error_len], reason.as_bytes());
+    let next = 24 + error_len.next_multiple_of(4);
+    if number == 0 {
+        assert_eq!(size, next);
+        return Vec::new();
+    }
+    assert_eq!(&buf[next..next + 2], &[0, 0x0a]);
+    let len = usize::from(u16::from_be_bytes([buf[next + 2], buf[next + 3]]));
+    assert!(len.is_multiple_of(2));
+    assert_eq!(size, next + 4 + len.next_multiple_of(4));
+    assert!(buf[next + 4 + len..size].iter().all(|&byte| byte == 0));
+    let mut unknown: Vec<u16> = buf[next + 4..next + 4 + len]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|value| u16::from_be_bytes(*value))
+        .collect();
+    unknown.sort_unstable();
+    unknown
+}
+
+/// 同一组线缆断言适用于两种模式，确保错误优先级和上限不会因套接字拓扑分叉。
+async fn assert_required_attribute_errors(stun: &EmbeddedStun, quad: bool) {
+    let client = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+    let target = SocketAddr::new(LOCAL, stun.ports().expect("STUN 应已启动")[0]);
+    let response_port: &[u8] = &[0x0d, 0x96];
+    let padding: &[u8] = &[0, 0, 0];
+    let change: &[u8] = &[0, 0, 0, 6];
+    assert_eq!(
+        probe_binding_error(&client, target, &[(0x0027, response_port)], 20).await,
+        [0x0027]
+    );
+    assert_eq!(
+        probe_binding_error(
+            &client,
+            target,
+            &[(0x002a, &[]), (0x002a, &[]), (0x00ff, &[])],
+            20
+        )
+        .await,
+        [0x002a, 0x00ff]
+    );
+    assert_eq!(
+        probe_binding_error(&client, target, &[(0x0006, &[]), (0x0008, &[])], 20).await,
+        [0x0006, 0x0008]
+    );
+    for attributes in [
+        [(0x0026, padding), (0x0027, response_port)],
+        [(0x0027, response_port), (0x0026, padding)],
+    ] {
+        assert!(
+            probe_binding_error(&client, target, &attributes, 0)
+                .await
+                .is_empty()
+        );
+    }
+    let expected: &[u16] = if quad {
+        &[0x0027, 0x002a]
+    } else {
+        &[0x0003, 0x0027, 0x002a]
+    };
+    assert_eq!(
+        probe_binding_error(
+            &client,
+            target,
+            &[(0x0003, change), (0x002a, &[]), (0x0027, response_port)],
+            20
+        )
+        .await,
+        expected
+    );
+
+    let optional =
+        binding_request_with_attributes(&[(0x8028, &[0; 4]), (0x8022, b"ok"), (0x80ff, &[1])]);
+    probe(&client, target, &optional).await;
+    assert_eq!(
+        probe_binding_error(&client, target, &[(0x80ff, &[]), (0x002a, &[])], 20).await,
+        [0x002a]
+    );
+
+    let mut many: Vec<(u16, &[u8])> = (0x0030..0x003b).map(|kind| (kind, &[][..])).collect();
+    many.extend_from_slice(&[(0x0027, response_port), (0x0003, change)]);
+    let unknown = probe_binding_error(&client, target, &many, 20).await;
+    assert_eq!(unknown.len(), 8);
+    assert!(unknown.contains(&0x0027));
+    assert_eq!(unknown.contains(&0x0003), !quad);
+    many.push((0x0026, padding));
+    assert!(
+        probe_binding_error(&client, target, &many, 0)
+            .await
+            .is_empty()
+    );
+}
+
+/// 两种模式都必须识别不支持的强制属性；四套接字环境不可用时仍执行 Basic 断言。
+#[tokio::test]
+async fn unsupported_required_attributes_return_stun_errors() {
+    let basic = EmbeddedStun::start(&config(LOCAL)).await;
+    assert_required_attribute_errors(&basic, false).await;
+    basic.shutdown().await;
+
+    let alt_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    match UdpSocket::bind((alt_ip, 0)).await {
+        Ok(socket) => drop(socket),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => return,
+        Err(error) => panic!("备用回环 IP 探测失败：{error}"),
+    }
+    let mut cfg = config(LOCAL);
+    cfg.stun_alt_ip = Some(alt_ip);
+    let quad = EmbeddedStun::start(&cfg).await;
+    assert!(
+        quad.supports_rfc5780(),
+        "备用 IP 可绑定时四套接字应正常启动"
+    );
+    assert_required_attribute_errors(&quad, true).await;
+    quad.shutdown().await;
+}
+
+/// 若环境提供 `127.0.0.1` 与 `127.0.0.2` 两个单播回环地址，完整验证 4-socket RFC 5780
+/// 的 `OTHER-ADDRESS`、`RESPONSE-ORIGIN`、`CHANGE-REQUEST` 与 `PADDING (0x0026)`。
+#[tokio::test]
+async fn full_rfc5780_quad_socket_handles_change_request_and_padding() {
+    let alt_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    if UdpSocket::bind(SocketAddr::new(alt_ip, 0)).await.is_err() {
+        return;
+    }
+    let mut cfg = config(LOCAL);
+    cfg.stun_alt_ip = Some(alt_ip);
+    let stun = EmbeddedStun::start(&cfg).await;
+    let ports = stun
+        .ports()
+        .expect("127.0.0.2 可绑定时，RFC 5780 四套接字启动不应失败");
+    assert!(stun.supports_rfc5780());
+    assert_ne!(ports[0], ports[1]);
+
+    let client = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+    let target_a1 = SocketAddr::new(LOCAL, ports[0]);
+    let target_a2 = SocketAddr::new(LOCAL, ports[1]);
+    let target_b1 = SocketAddr::new(alt_ip, ports[0]);
+    let target_b2 = SocketAddr::new(alt_ip, ports[1]);
+
+    let parse_attr_addr = |packet: &[u8], kind: u16| -> Option<SocketAddr> {
+        let mut off = 20;
+        while off + 4 <= packet.len() {
+            let t = u16::from_be_bytes([packet[off], packet[off + 1]]);
+            let l = usize::from(u16::from_be_bytes([packet[off + 2], packet[off + 3]]));
+            let v = &packet[off + 4..off + 4 + l];
+            if t == kind && l == 8 && v[1] == 1 {
+                let port = u16::from_be_bytes([v[2], v[3]]);
+                let ip = Ipv4Addr::new(v[4], v[5], v[6], v[7]);
+                return Some(SocketAddr::from((ip, port)));
+            }
+            off += 4 + l.next_multiple_of(4);
+        }
+        None
+    };
+
+    for (flags, expected_origin, pad_len, expected_pad_len) in [
+        (0x00u8, target_a1, 600usize, 600usize),
+        (0x02u8, target_a2, 600, 600),
+        (0x04u8, target_b1, 600, 600),
+        (0x06u8, target_b2, 600, 600),
+        (0x00u8, target_a1, 0, 0),
+        (0x00u8, target_a1, 1, 1),
+        (0x00u8, target_a1, 3, 3),
+        (0x00u8, target_a1, 1468, 1428),
+    ] {
+        let mut req = REQUEST.to_vec();
+        req.extend_from_slice(&[0x00, 0x03, 0x00, 0x04, 0, 0, 0, flags]);
+        // 覆盖大包、未对齐和 1500 字节请求，验证响应填充及长度上限。
+        req.extend_from_slice(&[0x00, 0x26]);
+        req.extend_from_slice(&(pad_len as u16).to_be_bytes());
+        req.resize(req.len() + pad_len.next_multiple_of(4), 0x5A);
+        let body_len = (req.len() - 20) as u16;
+        req[2..4].copy_from_slice(&body_len.to_be_bytes());
+        client.send_to(&req, target_a1).await.unwrap();
+        let mut buf = [0u8; 1501];
+        let (size, from) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, expected_origin);
+        assert_eq!(&buf[0..2], &[0x01, 0x01]);
+        assert_eq!(&buf[8..20], &REQUEST[8..20]);
+        assert_eq!(size, 20 + usize::from(u16::from_be_bytes([buf[2], buf[3]])));
+        assert!(size <= 1500);
+        assert_eq!(parse_attr_addr(&buf[..size], 0x802b), Some(expected_origin));
+        assert_eq!(parse_attr_addr(&buf[..size], 0x802c), Some(target_b2));
+
+        let mut offset = 20;
+        let mut padding = None;
+        while offset < size {
+            assert!(offset + 4 <= size);
+            let kind = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
+            let len = usize::from(u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]));
+            let end = offset + 4 + len.next_multiple_of(4);
+            assert!(end <= size);
+            if kind == 0x0026 {
+                assert!(padding.is_none());
+                padding = Some((len, &buf[offset + 4..end]));
+            }
+            offset = end;
+        }
+        let (len, value_and_alignment) = padding.expect("响应必须包含 PADDING");
+        assert_eq!(len, expected_pad_len);
+        assert!(value_and_alignment.iter().all(|&byte| byte == 0));
+    }
+    stun.shutdown().await;
+}

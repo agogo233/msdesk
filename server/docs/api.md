@@ -155,7 +155,7 @@
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `version` | `number` | 固定 `2` |
-| `stun_sites` | `array` | STUN 观测站点列表，每项含 `id`（`string`，内置站点固定 `"embedded"`）、`host`（`string`）、`ports`（`[u16, u16]` 双观测端口）、`supports_rfc5780`（`bool`，内置基础服务为 `false`）。 |
+| `stun_sites` | `array` | STUN 观测站点列表，每项含 `id`（`string`，内置站点固定 `"embedded"`）、`host`（`string`）、`ports`（`[u16, u16]` 双观测端口）、`supports_rfc5780`（`bool`，内置基础服务为 `false`，四套接字及公开端点满足下述条件时为 `true`）。 |
 | `qad` | `array` | 逐中继关联的 QAD 端点列表，每项含 `relay_url`（`string`）、`host`（`string`）、`port`（`u16`）；禁用内置中继或无 QAD 时为 `[]`。 |
 
 > `nat_discovery` 中 `ports` / `host` 可显式配置为外部可达地址，以适配反向代理或 NAT 端口映射；未配置时 `ports` 回退为实际绑定端口，`host` 回退为中继 URL 主机名（再退到请求同源主机名或非通配监听 IP）。旧字段 `relay_quic_port` 与 `relay_stun_ports` 始终保留实际绑定端口语义，确保旧客户端兼容。`nat_discovery` 整体缺省时不输出该键。
@@ -170,6 +170,7 @@
 | --- | --- | --- |
 | `--stun-bind` | `NNDESK_SERVER_STUN_BIND` | `stun_bind` |
 | `--stun-alt-bind` | `NNDESK_SERVER_STUN_ALT_BIND` | `stun_alt_bind` |
+| `--stun-alt-ip` | `NNDESK_SERVER_STUN_ALT_IP` | `stun_alt_ip`（启用 RFC 5780 四套接字所用的第二个 IP） |
 | `--disable-embedded-stun` | `NNDESK_SERVER_DISABLE_EMBEDDED_STUN` | `disable_embedded_stun`（默认 `false`） |
 | `--public-stun-host` | `NNDESK_SERVER_PUBLIC_STUN_HOST` | `public_stun_host` |
 | `--public-stun-ports` | `NNDESK_SERVER_PUBLIC_STUN_PORTS` | `public_stun_ports`（两端口数组，如 `[19001, 19002]`） |
@@ -183,9 +184,11 @@
 
 > **双端口绑定约束**：内置 STUN 的两个监听需能被单个 `host` 同时通告，因此不能使用相同的固定端口，也不能绑定到两个不同的具体 IP（二者要么为同一 IP，要么至少一方为通配地址）。不满足时启动即失败，而不是先占用端口再静默丢弃 STUN，使健康检查与实际监听分叉；`--disable-embedded-stun` 时该项不再校验。
 
+> **RFC 5780 四套接字**：配置 `--stun-alt-ip` 可启用完整模式：`--stun-bind` 的主 IP 与备用 IP 必须为同一地址族下不同的具体单播地址，`--stun-alt-bind` 使用主 IP；两个端口须为不同的非零端口，或同时为 `0` 由系统分配。客户端必须能够直接访问两个绑定 IP 上的两个端口，不能经过 IP 或端口转换，以保证响应中的 `OTHER-ADDRESS` 与 `RESPONSE-ORIGIN` 和实际可达地址一致。显式 `public_stun_ports` 必须与实际绑定端口及顺序一致，最终通告主机为 IP 字面量时也必须与主绑定 IP 一致，否则内置站点的 `supports_rfc5780` 为 `false`。主机名允许通告，但服务端不会验证 DNS 或网络可达性；部署方须保证其解析到可直达的主 IP，并开放两个 IP 的两个 UDP 端口。
+
 > **QAD 证书 SAN**：自动签发的 QAD 证书覆盖 `--public-relay-quic-host`（若配置）、中继 URL 主机、QAD/Relay 监听 IP 与回环地址；变更 `--public-relay-quic-host` 后重启会按新 SAN 列表自动重签，无需手工删除 `data_dir` 中的旧证书。
 
-每个有效请求最多收到一个响应，包含 `XOR-MAPPED-ADDRESS` 和 `MAPPED-ADDRESS`。IPv4 响应固定为 44 字节，IPv6 为 68 字节，均大于最短的 20 字节请求。两个端口共用每个源 IP 每秒 80 次、突发 160 次的限额（适配多客户端共享 CGNAT 出口与双端口观测，同时保持固定响应尺寸和有限来源表上限）。
+每个有效请求最多收到一个响应，包含 `XOR-MAPPED-ADDRESS` 和 `MAPPED-ADDRESS`。基础模式的 IPv4 响应固定为 44 字节、IPv6 为 68 字节，均大于最短的 20 字节请求。四套接字模式还包含 `RESPONSE-ORIGIN` 和 `OTHER-ADDRESS`；请求携带 `PADDING` 时回传零填充，响应总长度不超过 1500 字节，必要时缩短填充。所有套接字共用每个源 IP 每秒 80 次、突发 160 次的限额，来源表亦设有上限。
 
 ---
 
