@@ -112,9 +112,43 @@ impl HeadlessHostRuntime {
                 .await
             {
                 if refresh_displays && !live_displays.is_empty() {
+                    let expected_device_name = self
+                        .orchestrator
+                        .displays()
+                        .into_iter()
+                        .find(|display| display.id == record.active_display_id)
+                        .map(|display| display.name);
+                    let previous_target = (
+                        record.negotiated.display_id,
+                        record.negotiated.width,
+                        record.negotiated.height,
+                    );
                     self.orchestrator
                         .update_displays(display_infos_to_descriptors(&live_displays));
                     effective_deps.displays = live_displays;
+                    if let Some(current_record) =
+                        self.orchestrator.reconcile_startup_capture_target(
+                            record.session_id,
+                            expected_device_name.as_deref(),
+                        )
+                    {
+                        if previous_target
+                            != (
+                                current_record.negotiated.display_id,
+                                current_record.negotiated.width,
+                                current_record.negotiated.height,
+                            )
+                        {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(1),
+                                peer.send_control(&ControlMessage::NegotiateStream(
+                                    current_record.negotiated.clone(),
+                                )),
+                            )
+                            .await;
+                        }
+                        record = current_record;
+                    }
                 }
                 let mut caps = self.orchestrator.platform_capabilities();
                 caps.supports_system_audio = sys_audio;
@@ -340,15 +374,28 @@ impl HeadlessHostRuntime {
             .await
         {
             Ok(true) => {
+                let expected_device_name = self
+                    .orchestrator
+                    .displays()
+                    .into_iter()
+                    .find(|display| display.id == record.active_display_id)
+                    .map(|display| display.name);
                 let latest = crate::headless_display_guard::wait_and_publish_headless_displays(
                     &self.orchestrator,
                     peer,
                 )
                 .await?;
-                let first = latest.first().ok_or_else(|| {
-                    AppError::Media("无头虚拟主屏挂载后未枚举到可用显示器".to_owned())
-                })?;
-                record.negotiated.display_id = first.id;
+                if latest.is_empty() {
+                    return Err(AppError::Media(
+                        "无头虚拟主屏挂载后未枚举到可用显示器".to_owned(),
+                    ));
+                }
+                self.orchestrator
+                    .reconcile_startup_capture_target(
+                        record.session_id,
+                        expected_device_name.as_deref(),
+                    )
+                    .ok_or_else(|| AppError::NotFound("显示拓扑刷新后会话已结束".to_owned()))?;
                 effective_deps.displays = latest;
                 Ok(())
             }

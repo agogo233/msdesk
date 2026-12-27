@@ -19,6 +19,7 @@ const TARGET_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 /// 拟真桌面动态测试帧源（仅用于显式隔离的 `session-loopback` 验收回退，绝不替代生产 DXGI 采集）。
 pub struct AcceptanceDesktopCapturer {
+    display_id: u16,
     width: u32,
     height: u32,
     frame_index: u64,
@@ -27,12 +28,18 @@ pub struct AcceptanceDesktopCapturer {
 }
 
 impl AcceptanceDesktopCapturer {
-    /// 构造指定分辨率的拟真深色桌面帧源并预渲染静态壁纸与窗口骨架以保持低 CPU 占用。
+    /// 构造默认绑定到显示器 0 的拟真帧源，保持验收回退入口与单屏调用兼容。
     pub fn new(width: u32, height: u32) -> Self {
+        Self::new_for_display(0, width, height)
+    }
+
+    /// 构造绑定指定显示器编号的拟真帧源，切屏后帧 ID 始终跟随采集选择。
+    pub fn new_for_display(display_id: u16, width: u32, height: u32) -> Self {
         let mut background = vec![0u8; (width * height * 4) as usize];
         let mut canvas = BgraCanvas::new(&mut background, width, height);
         render_static_desktop(&mut canvas);
         Self {
+            display_id,
             width,
             height,
             frame_index: 0,
@@ -41,10 +48,10 @@ impl AcceptanceDesktopCapturer {
         }
     }
 
-    /// 返回与该回退帧源尺寸一致的显示器描述，确保编码器协商分辨率与帧尺寸严格对齐。
-    pub fn display_info(width: u32, height: u32) -> DisplayInfo {
+    /// 返回与该回退帧源尺寸和选中编号一致的显示器描述。
+    pub fn display_info_for_id(display_id: u16, width: u32, height: u32) -> DisplayInfo {
         DisplayInfo {
-            id: 0,
+            id: display_id,
             name: "显示器 1".to_owned(),
             model_name: Some("NNDesk Acceptance Display".to_owned()),
             width,
@@ -58,17 +65,30 @@ impl AcceptanceDesktopCapturer {
             dpi_scale_percent: 100,
         }
     }
+
+    /// 返回默认显示器 0 的回退帧源描述，供既有单屏验收配置使用。
+    pub fn display_info(width: u32, height: u32) -> DisplayInfo {
+        Self::display_info_for_id(0, width, height)
+    }
 }
 
 impl ScreenCapturer for AcceptanceDesktopCapturer {
+    /// 返回当前绑定编号对应的回退显示器。
     fn displays(&self) -> Result<Vec<DisplayInfo>, AppError> {
-        Ok(vec![Self::display_info(self.width, self.height)])
+        Ok(vec![Self::display_info_for_id(
+            self.display_id,
+            self.width,
+            self.height,
+        )])
     }
 
-    fn select_display(&mut self, _display_id: u16) -> Result<(), AppError> {
+    /// 记录 runner 确认后的选择，使随后帧身份与拓扑目标保持一致。
+    fn select_display(&mut self, display_id: u16) -> Result<(), AppError> {
+        self.display_id = display_id;
         Ok(())
     }
 
+    /// 输出帧携带当前选择编号，供 runner 按设备身份确认切屏结果。
     fn capture_next(&mut self, _timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
         if let Some(prev) = self.last_frame_at {
             let elapsed = prev.elapsed();
@@ -84,7 +104,7 @@ impl ScreenCapturer for AcceptanceDesktopCapturer {
         self.frame_index = self.frame_index.wrapping_add(1);
 
         Ok(CaptureOutcome::Frame(CapturedFrame {
-            display_id: 0,
+            display_id: self.display_id,
             width: self.width,
             height: self.height,
             stride: self.width * 4,

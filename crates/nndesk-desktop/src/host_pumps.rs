@@ -89,6 +89,18 @@ use crate::{
     },
 };
 
+impl crate::host_service::HostRuntimeService {
+    /// 同步发出会话与监听取消信号；调用方可随后异步等待有界资源回收。
+    pub fn request_shutdown(&self) {
+        self.cancel.cancel();
+    }
+
+    /// 查询停止信号是否已发出，供托管者确认 Drop 兜底路径立即生效。
+    pub fn is_shutdown_requested(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+}
+
 /// 单会话入站管线共享的桌面宿主回调与跨会话并发守卫参数包（避免超长参数列表并保持调用点自解释）。
 pub struct SessionPumpHooks {
     pub config_root: Option<PathBuf>,
@@ -122,6 +134,33 @@ pub async fn spawn_session_pumps(
         window_cmd_tx,
         service_adopt_patch_builder,
     } = hooks;
+    // 以拓扑刷新后的权威记录启动；若目标编号或几何改变，先让对端更新协商再启动首帧。
+    let previous_target = (
+        record.negotiated.display_id,
+        record.negotiated.width,
+        record.negotiated.height,
+    );
+    let current_record = deps
+        .orchestrator
+        .reconcile_startup_capture_target(record.session_id, None)
+        .ok_or_else(|| AppError::NotFound("入站会话已在媒体启动前结束".to_owned()))?;
+    if previous_target
+        != (
+            current_record.negotiated.display_id,
+            current_record.negotiated.width,
+            current_record.negotiated.height,
+        )
+    {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            peer.send_control(&ControlMessage::NegotiateStream(
+                current_record.negotiated.clone(),
+            )),
+        )
+        .await
+        .map_err(|_| AppError::Timeout("同步刷新后的采集目标协商超时".to_owned()))??;
+    }
+    record = current_record;
     let session_cancel = parent_cancel.child_token();
     // 严格分离“原始请求偏好”与“启动时刻实时生效能力”：
     // 本轮协商钳制与启动运行器使用 `effective_deps`（消除虚假降级提示）；

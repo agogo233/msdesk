@@ -383,6 +383,31 @@ where
     Some(live_displays)
 }
 
+/// 按刷新前记录的设备身份恢复启动目标，并在对端收到新协商后更新本地会话副本。
+async fn sync_startup_record_after_display_refresh(
+    orchestrator: &HostSessionOrchestrator,
+    peer: &dyn PeerTransport,
+    record: &mut nndesk_application::HostSessionRecord,
+    expected_device_name: Option<&str>,
+) -> Result<(), AppError> {
+    let latest = orchestrator
+        .reconcile_startup_capture_target(record.session_id, expected_device_name)
+        .ok_or_else(|| AppError::NotFound("显示拓扑刷新后会话已结束".to_owned()))?;
+    let negotiation_changed = record.negotiated.display_id != latest.negotiated.display_id
+        || record.negotiated.width != latest.negotiated.width
+        || record.negotiated.height != latest.negotiated.height;
+    if negotiation_changed {
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            peer.send_control(&ControlMessage::NegotiateStream(latest.negotiated.clone())),
+        )
+        .await
+        .map_err(|_| AppError::Timeout("同步刷新后的采集目标协商超时".to_owned()))??;
+    }
+    *record = latest;
+    Ok(())
+}
+
 /// 仅在入站视频会话鉴权通过后刷新实时显示器拓扑；若为无头主机则自动挂载虚拟主屏并同步拓扑。
 ///
 /// 根因修复（Issue #65）：不再在启动期 `effective_deps.displays` 非空时直接早退，
@@ -395,6 +420,11 @@ pub(super) async fn prepare_headless_display_after_auth(
     effective_deps: &mut super::HostRuntimeDeps,
     peer: &dyn PeerTransport,
 ) -> Result<(), AppError> {
+    let expected_device_name = orchestrator
+        .displays()
+        .into_iter()
+        .find(|display| display.id == record.active_display_id)
+        .map(|display| display.name);
     let already_probed_live = if effective_deps.use_paired_capture_and_input {
         if let Some(live) = refresh_live_displays_after_auth(orchestrator, peer, true, || {
             CaptureFactory::enumerate_displays().unwrap_or_default()
@@ -403,6 +433,13 @@ pub(super) async fn prepare_headless_display_after_auth(
             && !live.is_empty()
         {
             effective_deps.displays = live;
+            sync_startup_record_after_display_refresh(
+                orchestrator,
+                peer,
+                record,
+                expected_device_name.as_deref(),
+            )
+            .await?;
             return Ok(());
         }
         true
@@ -427,6 +464,13 @@ pub(super) async fn prepare_headless_display_after_auth(
             )
             .await;
             effective_deps.displays = live_before;
+            sync_startup_record_after_display_refresh(
+                orchestrator,
+                peer,
+                record,
+                expected_device_name.as_deref(),
+            )
+            .await?;
             return Ok(());
         }
     }
@@ -442,11 +486,19 @@ pub(super) async fn prepare_headless_display_after_auth(
     {
         Ok(true) => {
             let latest = wait_and_publish_headless_displays(orchestrator, peer).await?;
-            let first = latest.first().ok_or_else(|| {
-                AppError::Media("无头虚拟主屏挂载后未枚举到可用显示器".to_owned())
-            })?;
-            record.negotiated.display_id = first.id;
+            if latest.is_empty() {
+                return Err(AppError::Media(
+                    "无头虚拟主屏挂载后未枚举到可用显示器".to_owned(),
+                ));
+            }
             effective_deps.displays = latest;
+            sync_startup_record_after_display_refresh(
+                orchestrator,
+                peer,
+                record,
+                expected_device_name.as_deref(),
+            )
+            .await?;
             Ok(())
         }
         Ok(false) => Ok(()),

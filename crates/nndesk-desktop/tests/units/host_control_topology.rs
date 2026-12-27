@@ -127,6 +127,7 @@ impl HostPowerControlPort for NoopPowerControl {
 /// 可记录切屏顺序并按开关注入 `select_display` 失败的轻量采屏器。
 struct OrderTrackingCapturer {
     display_id: u16,
+    reported_display_id: Arc<Mutex<Option<u16>>>,
     events: Arc<Mutex<Vec<String>>>,
     fail_select: Arc<AtomicBool>,
 }
@@ -155,7 +156,11 @@ impl ScreenCapturer for OrderTrackingCapturer {
         let height = 90u32;
         let stride = width * 4;
         Ok(CaptureOutcome::Frame(CapturedFrame {
-            display_id: self.display_id,
+            display_id: self
+                .reported_display_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or(self.display_id),
             width,
             height,
             stride,
@@ -296,6 +301,8 @@ struct TestHarness {
     events: Arc<Mutex<Vec<String>>>,
     topology: Arc<Mutex<DisplayInputTopologyCache>>,
     fail_select: Arc<AtomicBool>,
+    reported_display_id: Arc<Mutex<Option<u16>>>,
+    enumerated_displays: Arc<Mutex<Vec<DisplayInfo>>>,
     _viewer_peer: Arc<nndesk_transport::IrohPeerTransport>,
     _host_ep: Arc<IrohTransportEndpoint>,
     _viewer_ep: Arc<IrohTransportEndpoint>,
@@ -305,6 +312,8 @@ async fn build_harness() -> TestHarness {
     let events = Arc::new(Mutex::new(Vec::new()));
     let topology = Arc::new(Mutex::new(DisplayInputTopologyCache::default()));
     let fail_select = Arc::new(AtomicBool::new(false));
+    let reported_display_id = Arc::new(Mutex::new(None));
+    let enumerated_displays = Arc::new(Mutex::new(vec![physical_display_info()]));
     let host_ep = Arc::new(
         IrohTransportEndpoint::bind(EndpointConfig::loopback())
             .await
@@ -332,6 +341,10 @@ async fn build_harness() -> TestHarness {
             Some(MemoryVddPort::new()),
         )
         .expect("build orchestrator")
+        .with_display_enumerator({
+            let source = Arc::clone(&enumerated_displays);
+            Arc::new(move || source.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        })
         .with_interactive_desktop(|| true),
     );
     let pin = orchestrator
@@ -389,6 +402,7 @@ async fn build_harness() -> TestHarness {
     let runner = HostMediaRunner::spawn(
         Box::new(OrderTrackingCapturer {
             display_id: 0,
+            reported_display_id: Arc::clone(&reported_display_id),
             events: Arc::clone(&events),
             fail_select: Arc::clone(&fail_select),
         }),
@@ -519,6 +533,8 @@ async fn build_harness() -> TestHarness {
         events,
         topology,
         fail_select,
+        reported_display_id,
+        enumerated_displays,
         _viewer_peer: viewer_peer,
         _host_ep: host_ep,
         _viewer_ep: viewer_ep,
@@ -551,7 +567,7 @@ async fn desktop_apply_topology_resets_only_explicit_transitions_after_switch_co
         None,
     )
     .await;
-    assert!(res_normal.committed);
+    assert!(res_normal.topology_visible);
     assert_eq!(
         harness
             .ctx
@@ -574,7 +590,7 @@ async fn desktop_apply_topology_resets_only_explicit_transitions_after_switch_co
         None,
     )
     .await;
-    assert!(res_normal_swap.committed);
+    assert!(res_normal_swap.topology_visible);
     assert_eq!(
         harness
             .ctx
@@ -634,7 +650,7 @@ async fn desktop_apply_topology_resets_only_explicit_transitions_after_switch_co
         Some((&handle, 0)),
     )
     .await;
-    assert!(res_exclusive.committed);
+    assert!(res_exclusive.topology_visible);
     let (cur_gen, reset_gen, _) = harness
         .ctx
         .orchestrator
@@ -684,7 +700,7 @@ async fn desktop_apply_topology_resets_only_explicit_transitions_after_switch_co
         None,
     )
     .await;
-    assert!(res_failed_switch.committed);
+    assert!(res_failed_switch.topology_visible);
     assert!(!res_failed_switch.delivered);
     let failed_events = harness
         .events
@@ -713,7 +729,7 @@ async fn desktop_apply_topology_resets_only_explicit_transitions_after_switch_co
         None,
     )
     .await;
-    assert!(res_restore_ok.committed);
+    assert!(res_restore_ok.topology_visible);
     let (restore_gen, restore_reset_gen, _) = harness
         .ctx
         .orchestrator
@@ -732,6 +748,51 @@ async fn desktop_apply_topology_resets_only_explicit_transitions_after_switch_co
             height: 1080,
         })
     );
+    assert_eq!(
+        *harness.events.lock().unwrap_or_else(|p| p.into_inner()),
+        vec![
+            "select_display:0".to_owned(),
+            "reset_display_topology".to_owned()
+        ]
+    );
+}
+
+/// Runner 返回重编号 ID 时，重新核验设备身份与拓扑代际后才更新注入器并广播新协商。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn topology_confirmation_reconciles_renumbered_capture_id() {
+    let harness = build_harness().await;
+    let sid = harness.ctx.session_id;
+    let actual_display_id = 1;
+    let mut actual_display = physical_display_info();
+    actual_display.id = actual_display_id;
+    *harness
+        .enumerated_displays
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = vec![actual_display];
+    *harness
+        .reported_display_id
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(actual_display_id);
+
+    let base_generation = harness.ctx.orchestrator.displays_with_generation().0;
+    let result = apply_runner_and_broadcast_topology(
+        &harness.ctx,
+        base_generation,
+        SystemControlKind::RestoreDisplays,
+        vec![physical_display_info()],
+        None,
+    )
+    .await;
+    assert!(result.topology_visible);
+    assert!(result.capture_bound);
+    assert!(result.delivered);
+    let record = harness
+        .ctx
+        .orchestrator
+        .session_record(sid)
+        .expect("active session record");
+    assert_eq!(record.active_display_id, actual_display_id);
+    assert_eq!(record.negotiated.display_id, actual_display_id);
     assert_eq!(
         *harness.events.lock().unwrap_or_else(|p| p.into_inner()),
         vec![

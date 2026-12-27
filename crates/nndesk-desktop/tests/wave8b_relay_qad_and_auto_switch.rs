@@ -278,7 +278,7 @@ fn login_auto_switches_default_n0_to_custom_relay_and_apply_custom_relay_persist
     assert_eq!(
         hint.qad_state(ADVERTISED_RELAY_URL),
         nndesk_transport::QadState::Configured {
-            host: ADVERTISED_RELAY_URL.to_owned(),
+            host: "relay.example.internal".to_owned(),
             port: 19000,
         }
     );

@@ -355,7 +355,7 @@ impl VirtualDisplayPort for RecordingVirtualDisplayPort {
 
 /// 桌面端环回集成测试夹具（持有双端 Iroh 节点、被控服务与主控桥接器）。
 struct DesktopLoopbackHarness {
-    _temp: TempDir,
+    _temp: Arc<TempDir>,
     host_ep: Arc<IrohTransportEndpoint>,
     viewer_ep: Arc<IrohTransportEndpoint>,
     host_svc: Arc<HostRuntimeService>,
@@ -363,6 +363,7 @@ struct DesktopLoopbackHarness {
     viewer: Arc<LiveViewerSession>,
     bridge: Arc<DesktopSessionBridge>,
     simulate_uipi: Arc<AtomicBool>,
+    shutdown_complete: bool,
 }
 
 impl DesktopLoopbackHarness {
@@ -375,7 +376,7 @@ impl DesktopLoopbackHarness {
         display_enumerator: Option<DisplayEnumerator>,
         access_mode: AccessMode,
     ) -> Self {
-        let temp = TempDir::new().expect("tempdir");
+        let temp = Arc::new(TempDir::new().expect("tempdir"));
         let rt = tokio::runtime::Handle::current();
         let host_ep = Arc::new(
             IrohTransportEndpoint::bind(EndpointConfig::loopback())
@@ -440,8 +441,11 @@ impl DesktopLoopbackHarness {
         deps.use_paired_capture_and_input = false;
         let simulate_uipi = Arc::new(AtomicBool::new(false));
         let uipi_for_inj = Arc::clone(&simulate_uipi);
-        deps.capturer_builder =
-            Arc::new(|_, _| Ok(Box::new(AcceptanceDesktopCapturer::new(320, 240))));
+        deps.capturer_builder = Arc::new(|display_id, _| {
+            Ok(Box::new(AcceptanceDesktopCapturer::new_for_display(
+                display_id, 320, 240,
+            )))
+        });
         deps.injector_builder = Arc::new(move |_| {
             Ok(Box::new(TinyInjector {
                 simulate_uipi: Arc::clone(&uipi_for_inj),
@@ -484,6 +488,7 @@ impl DesktopLoopbackHarness {
             viewer,
             bridge,
             simulate_uipi,
+            shutdown_complete: false,
         }
     }
 
@@ -504,14 +509,58 @@ impl DesktopLoopbackHarness {
         }
     }
 
-    /// 有界优雅回收测试会话与双端 Iroh 传输节点。
-    async fn teardown(self) {
+    /// 有界优雅回收测试会话与双端 Iroh 传输节点，并关闭 Drop 兜底清理。
+    async fn teardown(mut self) {
         let sd = ShutdownDeadline::from_timeout(Duration::from_secs(4));
         let _ = self.viewer.disconnect_and_stop("test done", sd).await;
         self.host_svc.shutdown(sd).await.expect("shutdown host_svc");
         self.viewer_ep.shutdown(sd.as_instant()).await.expect("vep");
         self.host_ep.shutdown(sd.as_instant()).await.expect("hep");
+        self.shutdown_complete = true;
     }
+}
+
+impl Drop for DesktopLoopbackHarness {
+    /// 断言 panic 也立即取消服务并安排受管会话、viewer 与端点的有界异步回收。
+    fn drop(&mut self) {
+        if self.shutdown_complete {
+            return;
+        }
+        self.host_svc.request_shutdown();
+        let host_svc = Arc::clone(&self.host_svc);
+        let viewer = Arc::clone(&self.viewer);
+        let viewer_ep = Arc::clone(&self.viewer_ep);
+        let host_ep = Arc::clone(&self.host_ep);
+        let temp = Arc::clone(&self._temp);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(4));
+                let _ = viewer.disconnect_and_stop("test dropped", deadline).await;
+                let _ = host_svc.shutdown(deadline).await;
+                let _ = viewer_ep.shutdown(deadline.as_instant()).await;
+                let _ = host_ep.shutdown(deadline.as_instant()).await;
+                drop(temp);
+            });
+        }
+    }
+}
+
+/// 验证夹具被直接丢弃时同步发出取消，并在 Tokio 任务中回收 viewer、服务和两个端点。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_loopback_harness_drop_cancels_and_drains_background_tasks() {
+    let harness = DesktopLoopbackHarness::start(None, None, AccessMode::FullControl).await;
+    let service = Arc::clone(&harness.host_svc);
+    let host_ep = Arc::clone(&harness.host_ep);
+    let viewer_ep = Arc::clone(&harness.viewer_ep);
+    drop(harness);
+    assert!(service.is_shutdown_requested());
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while !host_ep.is_closed() || !viewer_ep.is_closed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Drop 兜底必须在期限内关闭双端传输节点");
 }
 
 /// 验证桌面被控端收到超物理上限 `SetDisplayMode` 时：

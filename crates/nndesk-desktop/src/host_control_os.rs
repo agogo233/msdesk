@@ -490,6 +490,7 @@ async fn attach_virtual_display_locked(
         rollback_attach_attempt(ctx, &attempt).await;
         return Err("未找到当前会话的虚拟屏".into());
     };
+    attempt.observe_attachment(base_gen, handle.clone());
     for _ in 0..2 {
         let observed = tokio::select! {
             _ = ctx.cancel_ctrl.cancelled() => return Ok(()),
@@ -505,8 +506,11 @@ async fn attach_virtual_display_locked(
                 Some((&handle, real_dxgi_id)),
             )
             .await;
-            // 提交即确认身份：后半程（切屏/发送）失败不得让回滚拆掉已确认设备。
-            attempt.observe_commit(outcome.committed);
+            if outcome.topology_visible {
+                attempt.observe_topology_visibility(outcome.topology_generation);
+            }
+            attempt.observe_capture_binding(outcome.capture_bound);
+            attempt.observe_peer_delivery(outcome.delivered);
             if outcome.delivered {
                 send_system_control_ack(&ctx.peer_ctrl, &ctx.webrtc_slot, ack_kind, true, None)
                     .await;
@@ -527,6 +531,7 @@ async fn attach_virtual_display_locked(
         }
         base_gen = generation;
         handle = current;
+        attempt.observe_attachment(base_gen, handle.clone());
     }
     rollback_attach_attempt(ctx, &attempt).await;
     Err("虚拟屏尚未完成同步，请刷新显示器列表".into())

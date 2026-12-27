@@ -742,6 +742,82 @@ impl HostSessionOrchestrator {
             .then_some((guard.topology_generation, handle))
     }
 
+    /// 核验采集 runner 实际确认的显示器身份与拓扑代际后，更新会话主流及协商编号。
+    ///
+    /// 设计原因：驱动可能在枚举与切屏确认之间重编号；只有同一拓扑代际中唯一匹配目标设备名的实际编号
+    /// 才能进入注入器、拓扑广播与成功回执，过期或身份不符的确认一律拒绝。
+    pub fn confirm_topology_display_switch(
+        &self,
+        session_id: SessionId,
+        expected_topology_generation: u64,
+        expected_active_display_id: Option<u16>,
+        requested_display_id: u16,
+        actual_display_id: u16,
+        expected_device_name: &str,
+    ) -> Option<StreamNegotiation> {
+        let expected_name = expected_device_name.trim();
+        if expected_name.is_empty() {
+            return None;
+        }
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        if guard.topology_generation != expected_topology_generation {
+            return None;
+        }
+        let mut matches = guard
+            .config
+            .displays
+            .iter()
+            .filter(|display| display.name.trim().eq_ignore_ascii_case(expected_name));
+        let actual = matches.next()?;
+        if actual.id != actual_display_id || matches.next().is_some() {
+            return None;
+        }
+        let host_caps = guard.config.capabilities.clone();
+        let displays = guard.config.displays.clone();
+        let entry = guard.sessions.get_mut(&session_id)?;
+        if expected_active_display_id
+            .is_some_and(|expected| entry.record.active_display_id != expected)
+        {
+            return None;
+        }
+        if actual_display_id != requested_display_id {
+            let conflicting_handle = entry
+                .display_slots
+                .active_handles()
+                .into_iter()
+                .find(|handle| handle.display_id == requested_display_id)
+                .is_some_and(|handle| {
+                    handle
+                        .device_name()
+                        .is_some_and(|name| !name.eq_ignore_ascii_case(expected_name))
+                });
+            if conflicting_handle {
+                return None;
+            }
+            entry
+                .display_slots
+                .rebind_display_id(requested_display_id, actual_display_id);
+        }
+        let old_active = entry.record.active_display_id;
+        if old_active != actual_display_id {
+            let profile = entry
+                .display_slots
+                .subscribed_displays()
+                .get(&old_active)
+                .cloned()
+                .unwrap_or_else(|| entry.record.current_profile.clone());
+            entry
+                .display_slots
+                .subscribe_display(actual_display_id, profile)
+                .ok()?;
+            entry.display_slots.unsubscribe_display(old_active);
+            entry.record.active_display_id = actual_display_id;
+        }
+        entry.record.subscribed_displays = entry.display_slots.subscribed_displays().clone();
+        recompute_session_negotiation(entry, None, &host_caps, &displays, None);
+        Some(entry.record.negotiated.clone())
+    }
+
     /// 周期广播只同步整份拓扑，不因用户在同一拓扑上手动切屏而失效。
     pub fn session_has_topology(&self, session_id: SessionId, generation: u64) -> bool {
         self.control_target_current(session_id, generation, None)
@@ -1072,6 +1148,100 @@ impl HostSessionOrchestrator {
         detached.map(|_| ())
     }
 
+    /// 只在拓扑代际与本次句柄都未变化时回收未绑定采集 runner 的挂载，允许清理已可见但未绑定的屏幕。
+    ///
+    /// 设计原因：拓扑可见、runner 已绑定和对端已收到广播是三个独立事实；未绑定屏应按句柄令牌精确卸载，
+    /// 并以代际拒绝迟到回滚，避免触碰后来替换、重编号或被其他会话接管的设备。
+    pub fn rollback_unbound_attachment(
+        &self,
+        session_id: SessionId,
+        expected_topology_generation: u64,
+        handle: &VirtualDisplayHandle,
+        restore_active: Option<&DisplayDescriptor>,
+    ) -> Result<bool, AppError> {
+        let _vdd_guard = self
+            .virtual_display_op_lock
+            .lock()
+            .expect("virtual display op mutex poisoned");
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        if guard.topology_generation != expected_topology_generation {
+            return Ok(false);
+        }
+        let Some(current) = guard.sessions.get(&session_id).and_then(|entry| {
+            entry
+                .display_slots
+                .active_handles()
+                .into_iter()
+                .find(|active| active == handle)
+        }) else {
+            return Ok(false);
+        };
+        if !guard.slot_registry.owns(session_id, &current) {
+            return Ok(false);
+        }
+        let old_displays = guard.config.displays.clone();
+        let host_caps = guard.config.capabilities.clone();
+        let detached_id = current.display_id;
+        let Some(port) = self.virtual_display_port.as_deref() else {
+            return Err(AppError::InvalidState(
+                "当前主机未启用虚拟显示器能力".to_owned(),
+            ));
+        };
+        let removed = guard
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| AppError::NotFound(session_id.to_string()))?
+            .display_slots
+            .detach_exact(port, &current)?;
+        if !removed {
+            return Ok(false);
+        }
+        guard
+            .slot_registry
+            .release_detached_handle(session_id, &current);
+        let mut refreshed = old_displays;
+        if let Some(device_name) = current.device_name() {
+            refreshed.retain(|display| {
+                !display.is_virtual || !display.name.eq_ignore_ascii_case(device_name)
+            });
+        } else {
+            refreshed.retain(|display| display.id != detached_id || !display.is_virtual);
+        }
+        if let Some(previous_id) = restore_active.and_then(|expected| {
+            (!expected.name.trim().is_empty())
+                .then_some(expected.name.as_str())
+                .and_then(|name| {
+                    let mut matches = refreshed
+                        .iter()
+                        .filter(|display| display.name.eq_ignore_ascii_case(name));
+                    let id = matches.next()?.id;
+                    matches.next().is_none().then_some(id)
+                })
+        }) && let Some(entry) = guard.sessions.get_mut(&session_id)
+            && entry.record.active_display_id == detached_id
+        {
+            let profile = entry
+                .display_slots
+                .subscribed_displays()
+                .get(&detached_id)
+                .cloned()
+                .unwrap_or_else(|| entry.record.current_profile.clone());
+            entry.display_slots.unsubscribe_display(detached_id);
+            entry
+                .display_slots
+                .subscribe_display(previous_id, profile)?;
+            entry.record.active_display_id = previous_id;
+            entry.explicit_display_selection_revision =
+                entry.explicit_display_selection_revision.wrapping_add(1);
+            entry.pending_explicit_display_selection_revision = None;
+        }
+        Self::apply_displays_locked(&mut guard, refreshed.clone(), &[], true);
+        if let Some(entry) = guard.sessions.get_mut(&session_id) {
+            reconcile_restored_displays(entry, &[detached_id], &host_caps, &refreshed)?;
+        }
+        Ok(true)
+    }
+
     /// 独立重绑也要使并发枚举的旧代际失效，避免后续快照覆盖主流编号。
     pub fn rebind_virtual_display_id(
         &self,
@@ -1126,6 +1296,71 @@ impl HostSessionOrchestrator {
             .config
             .displays
             .clone()
+    }
+
+    /// 返回当前活跃会话的权威记录副本，避免鉴权返回值在后续拓扑刷新后继续携带旧协商编号。
+    pub fn session_record(&self, session_id: SessionId) -> Option<HostSessionRecord> {
+        self.state
+            .lock()
+            .expect("host state mutex poisoned")
+            .sessions
+            .get(&session_id)
+            .map(|entry| entry.record.clone())
+    }
+
+    /// 按鉴权前捕获的设备身份恢复启动采集目标，并始终以当前拓扑重算协商几何。
+    pub fn reconcile_startup_capture_target(
+        &self,
+        session_id: SessionId,
+        expected_device_name: Option<&str>,
+    ) -> Option<HostSessionRecord> {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let displays = guard.config.displays.clone();
+        let host_caps = guard.config.capabilities.clone();
+        let entry = guard.sessions.get_mut(&session_id)?;
+        let current_id = entry.record.active_display_id;
+        let target_id = expected_device_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .and_then(|name| {
+                let mut matches = displays
+                    .iter()
+                    .filter(|display| display.name.trim().eq_ignore_ascii_case(name));
+                let id = matches.next()?.id;
+                matches.next().is_none().then_some(id)
+            })
+            .or_else(|| {
+                displays
+                    .iter()
+                    .any(|display| display.id == current_id)
+                    .then_some(current_id)
+            })
+            .or_else(|| {
+                displays
+                    .iter()
+                    .find(|display| display.is_primary)
+                    .or_else(|| displays.first())
+                    .map(|display| display.id)
+            });
+        if let Some(target_id) = target_id {
+            if target_id != current_id {
+                let profile = entry
+                    .display_slots
+                    .subscribed_displays()
+                    .get(&current_id)
+                    .cloned()
+                    .unwrap_or_else(|| entry.record.current_profile.clone());
+                entry.display_slots.unsubscribe_display(current_id);
+                entry
+                    .display_slots
+                    .subscribe_display(target_id, profile)
+                    .expect("已验证的会话 profile 可迁移到启动采集目标");
+                entry.record.remap_active_display(target_id);
+            }
+            entry.record.subscribed_displays = entry.display_slots.subscribed_displays().clone();
+            recompute_session_negotiation(entry, None, &host_caps, &displays, None);
+        }
+        Some(entry.record.clone())
     }
 
     /// 查询指定活跃会话当前绑定的目标主显示器标识。
@@ -1580,13 +1815,8 @@ impl HostSessionOrchestrator {
     }
 }
 
-/// 一次虚拟屏挂载尝试的确认状态。
-///
-/// 设计原因：控制闭环里“本次挂载是否已被系统确认”与“这次拓扑是否送达”是两件事：
-/// `apply_runner_and_broadcast_topology` 的失败同时覆盖“从未提交”和“已提交但切屏/发送失败”。
-/// 若回滚只看最新拓扑，另一会话随后提交一份缺该屏的快照，已确认设备就会彼误拆。
-/// 因此把确认事实记在尝试对象里：一旦提交成功就永久确认，后续快照缺失也不再回滚；
-/// 未确认的尝试才按挂载前快照定向回收，失败也不会被包装成成功。
+/// 一次虚拟屏挂载尝试的完整基线（挂载前主流、拓扑快照、句柄与协商参数），供 `PendingDisplayAttach`
+/// 区分原地 resize 回滚与定向回收。
 struct DisplayAttachFullBaseline {
     restore_active: Option<DisplayDescriptor>,
     before: Vec<VirtualDisplayHandle>,
@@ -1594,6 +1824,14 @@ struct DisplayAttachFullBaseline {
     restore_negotiated: StreamNegotiation,
 }
 
+/// 一次虚拟屏挂载尝试分别记录拓扑可见、采集绑定和对端送达状态，以及本次操作分类。
+///
+/// 设计原因：控制闭环里“本次挂载是否已被系统确认”与“这次拓扑是否送达”是两件事：
+/// `apply_runner_and_broadcast_topology` 的失败同时覆盖“从未提交”和“已提交但切屏/发送失败”。
+/// 拓扑提交后 runner 绑定仍可能失败，必须回收未绑定的新屏；runner 已绑定后广播暂时失败，
+/// 则应保留可用屏幕，供下一次拓扑同步重试。
+/// 原地改分辨率（`InPlaceResize`）失败仅恢复旧模式与会话状态，绝不拆屏；
+/// 其余未确认尝试才按挂载前基线定向回收，失败也不会被包装成成功。
 #[derive(Clone, Debug, Default)]
 pub struct PendingDisplayAttach {
     before: Vec<VirtualDisplayHandle>,
@@ -1601,7 +1839,11 @@ pub struct PendingDisplayAttach {
     restore_active: Option<DisplayDescriptor>,
     restore_negotiated: Option<StreamNegotiation>,
     op: Option<super::display_slots::VirtualDisplayAttachOp>,
-    confirmed: bool,
+    attachment: Option<VirtualDisplayHandle>,
+    topology_generation: Option<u64>,
+    topology_visible: bool,
+    capture_bound: bool,
+    peer_delivered: bool,
 }
 
 impl PendingDisplayAttach {
@@ -1614,7 +1856,11 @@ impl PendingDisplayAttach {
                 restore_active: base.restore_active,
                 restore_negotiated: Some(base.restore_negotiated),
                 op: None,
-                confirmed: false,
+                attachment: None,
+                topology_generation: None,
+                topology_visible: false,
+                capture_bound: false,
+                peer_delivered: false,
             },
             None => Self::default(),
         }
@@ -1633,24 +1879,53 @@ impl PendingDisplayAttach {
         )
     }
 
-    /// 记录一次拓扑提交结果：提交成功即确认身份，后续送达失败不得再回滚。
-    pub fn observe_commit(&mut self, committed: bool) {
-        self.confirmed |= committed;
+    /// 记录当前尝试的精确虚拟屏句柄与其拓扑代际，供失败时拒绝迟到回滚。
+    pub fn observe_attachment(&mut self, generation: u64, handle: VirtualDisplayHandle) {
+        self.topology_generation = Some(generation);
+        self.attachment = Some(handle);
     }
 
-    /// 本次挂载是否已被系统确认（已确认设备即使暂时从快照消失也不再可回滚）。
-    pub fn is_confirmed(&self) -> bool {
-        self.confirmed
+    /// 记录拓扑可见性，单独保留其代际以支持可见但未绑定的屏幕定向回收。
+    pub fn observe_topology_visibility(&mut self, generation: Option<u64>) {
+        if let Some(generation) = generation {
+            self.topology_generation = Some(generation);
+            self.topology_visible = true;
+        }
     }
 
-    /// 仅对未确认的尝试执行定向回滚；已确认时不做任何动作。
+    /// 记录 runner 已成功确认绑定；此状态决定是否允许回滚本次新屏。
+    pub fn observe_capture_binding(&mut self, bound: bool) {
+        self.capture_bound |= bound;
+    }
+
+    /// 记录对端是否收到拓扑；送达失败不清除已经成功的采集绑定。
+    pub fn observe_peer_delivery(&mut self, delivered: bool) {
+        self.peer_delivered |= delivered;
+    }
+
+    /// 本次挂载是否已进入当前被控端拓扑。
+    pub fn is_topology_visible(&self) -> bool {
+        self.topology_visible
+    }
+
+    /// 本次屏幕是否已成功绑定采集 runner，可据此区分可见与可用。
+    pub fn is_capture_bound(&self) -> bool {
+        self.capture_bound
+    }
+
+    /// 对端是否至少收到一次本次挂载拓扑。
+    pub fn is_peer_delivered(&self) -> bool {
+        self.peer_delivered
+    }
+
+    /// 仅回收尚未绑定 runner 的尝试；已绑定屏即使发送失败也保留。
     /// 原地改分辨率超时仅恢复旧模式与会话状态，绝不拆屏；新建/替换超时才定向回收新屏。
     pub fn rollback(
         &self,
         host: &HostSessionOrchestrator,
         session_id: SessionId,
     ) -> Result<(), AppError> {
-        if self.confirmed {
+        if self.capture_bound {
             return Ok(());
         }
         if let Some(super::display_slots::VirtualDisplayAttachOp::InPlaceResize {
@@ -1666,6 +1941,15 @@ impl PendingDisplayAttach {
                 self.restore_active.as_ref(),
                 self.restore_negotiated.as_ref(),
             );
+        }
+        if let (Some(handle), Some(generation)) = (&self.attachment, self.topology_generation) {
+            host.rollback_unbound_attachment(
+                session_id,
+                generation,
+                handle,
+                self.restore_active.as_ref(),
+            )?;
+            return Ok(());
         }
         host.rollback_unconfirmed_attachment(session_id, &self.before, self.restore_active.as_ref())
     }

@@ -51,14 +51,15 @@ pub struct PublishedPeerCapabilitiesState {
     pub capture_backend: &'static str,
 }
 
+const CAPABILITY_PUBLISH_RETRY_DELAY: Duration = Duration::from_millis(250);
+
 /// 串行且合并地向单个桌面视频会话发布最新的动态视频能力扩展消息。
 ///
 /// 设计原因与约束：
 /// - 同一会话全生命周期内仅允许本任务发送能力更新与重通告，消除异步发送乱序覆盖（旧 HEVC 晚于新 H.264 抵达）；
 /// - 每次发送前重新读取实时 `(host_capabilities, hw_encode, capture_backend)`，并在成功后继续检查并发漂移以自动合并中间状态；
-/// - `force_publish` 支持在状态指纹未变化时仍强制重发（如热重建完成或对端请求能力回复）；
-/// - 发送失败时保留旧 `published_state`，若本次为强制发布则恢复 `force_publish = true`，避免无界自旋且不丢失补发语义；
-/// - 取消令牌与发送 `Future` 通过 `select!` 协作退出，确保停机有界且不泄漏任务。
+/// - 发送失败后保留 dirty 状态并以有界间隔重试，取消令牌可打断退避或发送，停机不受重试拖延；
+/// - `force_publish` 支持在状态指纹未变化时仍强制重发（如热重建完成或对端请求能力回复）。
 pub async fn run_video_capabilities_publisher<ReadState, SendMsg, SendFut>(
     notify: Arc<Notify>,
     force_publish: Arc<AtomicBool>,
@@ -97,10 +98,12 @@ pub async fn run_video_capabilities_publisher<ReadState, SendMsg, SendFut>(
                 ok = send_msg(host_caps, hw_encode, capture_backend) => ok,
             };
             if !sent {
-                if forced {
-                    force_publish.store(true, Ordering::Release);
+                force_publish.store(true, Ordering::Release);
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(CAPABILITY_PUBLISH_RETRY_DELAY) => {}
                 }
-                break;
+                continue;
             }
             *published_state.lock().unwrap_or_else(|p| p.into_inner()) = Some(target);
         }

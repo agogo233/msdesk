@@ -1663,6 +1663,7 @@ async fn confirmed_attachment_survives_a_missing_screen_snapshot() -> Result<(),
     let (base, handle) = host
         .active_display_attachment(sid)
         .expect("unconfirmed attach");
+    attempt.observe_attachment(base, handle.clone());
     let mut live = host.displays();
     let mut added = live[0].clone();
     added.id = handle.display_id;
@@ -1670,11 +1671,15 @@ async fn confirmed_attachment_survives_a_missing_screen_snapshot() -> Result<(),
     added.is_virtual = true;
     added.is_primary = false;
     live.push(added);
-    host.try_commit_control_displays(sid, base, live, Some((&handle, handle.display_id)))
+    let committed_generation = host
+        .try_commit_control_displays(sid, base, live, Some((&handle, handle.display_id)))
         .expect("commit confirms the screen");
-    // 调用方只观察到后半程失败，但必须记住身份已确认。
-    attempt.observe_commit(true);
-    assert!(attempt.is_confirmed());
+    attempt.observe_topology_visibility(Some(committed_generation));
+    attempt.observe_capture_binding(true);
+    // 调用方虽未送达对端，runner 已绑定后回滚仍必须保留该屏。
+    assert!(attempt.is_topology_visible());
+    assert!(attempt.is_capture_bound());
+    assert!(!attempt.is_peer_delivered());
 
     // 另一会话随后提交缺该屏的快照（该屏暂时从拓扑消失）。
     let physical_only = vec![host.displays()[0].clone()];
@@ -1701,13 +1706,12 @@ async fn confirmed_attachment_survives_a_missing_screen_snapshot() -> Result<(),
     );
 
     // 对照：未确认的尝试仍可定向回收，且只回收本次新增的屏。
-    let unconfirmed = PendingDisplayAttach::begin(&host, sid);
+    let mut unconfirmed = PendingDisplayAttach::begin(&host, sid);
     attach_extend(&host, sid, 1, &mut injector)?;
-    let pending = host
-        .session_virtual_displays(sid)
-        .into_iter()
-        .find(|handle| handle.slot == 1)
-        .expect("new screen");
+    let (generation, pending) = host
+        .active_display_attachment(sid)
+        .expect("new unconfirmed screen");
+    unconfirmed.observe_attachment(generation, pending.clone());
     unconfirmed.rollback(&host, sid)?;
     assert!(
         !host
@@ -1722,6 +1726,146 @@ async fn confirmed_attachment_survives_a_missing_screen_snapshot() -> Result<(),
         "已确认屏不得被连坐回收"
     );
     assert!(!vdd.active_specs().contains_key(&pending.display_id));
+    Ok(())
+}
+
+/// 可见拓扑但 runner 绑定失败时按句柄与代际回收；绑定成功而 peer 暂时未送达时保留屏幕。
+#[tokio::test]
+async fn unbound_visible_attachment_rolls_back_but_bound_attachment_survives_delivery_failure()
+-> Result<(), AppError> {
+    let vdd = SpyVirtualDisplayPort::new();
+    let host = build_host(Arc::clone(&vdd));
+    let pin = host
+        .rotate_temporary_pin([3, 1, 4, 1, 5, 9, 2, 6], Utc::now(), 600, false)
+        .expect("pin");
+    let (record, _) = handshake(
+        &host,
+        endpoint_id("binding_state_attempt"),
+        pin.code(),
+        ConnectionPurpose::Desktop,
+        AccessMode::FullControl,
+        None,
+    )
+    .await?;
+    let sid = record.session_id;
+    let mut injector = NoopInjector;
+
+    let mut unbound = PendingDisplayAttach::begin(&host, sid);
+    attach_extend(&host, sid, 0, &mut injector)?;
+    let (base, handle) = host
+        .active_display_attachment(sid)
+        .expect("new screen handle");
+    unbound.observe_attachment(base, handle.clone());
+    let mut visible = host.displays();
+    let mut descriptor = visible[0].clone();
+    descriptor.id = handle.display_id;
+    descriptor.name = handle.device_name().unwrap_or("virtual").to_owned();
+    descriptor.is_virtual = true;
+    descriptor.is_primary = false;
+    visible.push(descriptor);
+    let visible_generation = host
+        .try_commit_control_displays(sid, base, visible, Some((&handle, handle.display_id)))
+        .expect("commit visible but unbound screen");
+    unbound.observe_topology_visibility(Some(visible_generation));
+    unbound.observe_capture_binding(false);
+    unbound.rollback(&host, sid)?;
+    assert!(host.session_virtual_displays(sid).is_empty());
+    assert!(vdd.active_specs().is_empty());
+    assert!(host.displays().iter().all(|display| !display.is_virtual));
+    assert_eq!(host.active_display_id(sid), Some(record.active_display_id));
+
+    let mut bound = PendingDisplayAttach::begin(&host, sid);
+    attach_extend(&host, sid, 0, &mut injector)?;
+    let (base, handle) = host
+        .active_display_attachment(sid)
+        .expect("second screen handle");
+    bound.observe_attachment(base, handle.clone());
+    let mut visible = host.displays();
+    let mut descriptor = visible[0].clone();
+    descriptor.id = handle.display_id;
+    descriptor.name = handle.device_name().unwrap_or("virtual").to_owned();
+    descriptor.is_virtual = true;
+    descriptor.is_primary = false;
+    visible.push(descriptor);
+    let visible_generation = host
+        .try_commit_control_displays(sid, base, visible, Some((&handle, handle.display_id)))
+        .expect("commit second visible screen");
+    bound.observe_topology_visibility(Some(visible_generation));
+    bound.observe_capture_binding(true);
+    bound.observe_peer_delivery(false);
+    bound.rollback(&host, sid)?;
+    assert!(bound.is_capture_bound());
+    assert!(!bound.is_peer_delivered());
+    assert_eq!(host.session_virtual_displays(sid).len(), 1);
+    assert!(!vdd.active_specs().is_empty());
+    Ok(())
+}
+
+/// 刷新拓扑按稳定设备名迁移会话副本与协商编号，runner 确认也必须消费返回的真实编号。
+#[tokio::test]
+async fn startup_and_topology_confirmation_follow_renumbered_display_identity()
+-> Result<(), AppError> {
+    let host = build_host(SpyVirtualDisplayPort::new());
+    let pin = host
+        .rotate_temporary_pin([4, 2, 4, 2, 4, 2, 4, 2], Utc::now(), 600, false)
+        .expect("pin");
+    let (record, _) = handshake(
+        &host,
+        endpoint_id("renumbered_capture_target"),
+        pin.code(),
+        ConnectionPurpose::Desktop,
+        AccessMode::FullControl,
+        None,
+    )
+    .await?;
+    let sid = record.session_id;
+    let old_display_id = record.negotiated.display_id;
+    let original = host
+        .displays()
+        .into_iter()
+        .find(|display| display.id == old_display_id)
+        .expect("handshake target identity");
+    let actual_display_id = 91;
+    let mut renumbered = original.clone();
+    renumbered.id = actual_display_id;
+    host.update_displays(vec![renumbered]);
+
+    let refreshed_record = host
+        .reconcile_startup_capture_target(sid, Some(&original.name))
+        .expect("reconciled startup record");
+    assert_eq!(refreshed_record.active_display_id, actual_display_id);
+    assert_eq!(refreshed_record.negotiated.display_id, actual_display_id);
+    assert_eq!(
+        refreshed_record
+            .subscribed_displays
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![actual_display_id]
+    );
+    let topology_generation = host.displays_with_generation().0;
+    assert!(
+        host.confirm_topology_display_switch(
+            sid,
+            topology_generation.saturating_sub(1),
+            Some(actual_display_id),
+            old_display_id,
+            actual_display_id,
+            &original.name,
+        )
+        .is_none()
+    );
+    let confirmed = host
+        .confirm_topology_display_switch(
+            sid,
+            topology_generation,
+            Some(actual_display_id),
+            old_display_id,
+            actual_display_id,
+            &original.name,
+        )
+        .expect("renumbered capture identity remains valid");
+    assert_eq!(confirmed.display_id, actual_display_id);
     Ok(())
 }
 

@@ -517,6 +517,7 @@ pub(super) async fn attach_virtual_display_locked(
         rollback_attach_attempt(ctx, &attempt).await;
         return Err("未找到当前会话的虚拟屏".into());
     };
+    attempt.observe_attachment(base_gen, handle.clone());
     for _ in 0..2 {
         let handle_display_id = handle.display_id;
         let expected_device_name = handle.device_name();
@@ -554,8 +555,12 @@ pub(super) async fn attach_virtual_display_locked(
                 Some((&handle, real_dxgi_id)),
             )
             .await;
-            // 提交即确认身份：后半程（切屏/发送）失败不得让回滚拆掉已确认设备。
-            attempt.observe_commit(outcome.committed);
+            // 拓扑可见、采集绑定与对端送达分别记录；只有未绑定的挂载才允许精确回收。
+            if outcome.topology_visible {
+                attempt.observe_topology_visibility(outcome.topology_generation);
+            }
+            attempt.observe_capture_binding(outcome.capture_bound);
+            attempt.observe_peer_delivery(outcome.delivered);
             if outcome.delivered {
                 send_system_control_ack(&ctx.peer, &ctx.webrtc_slot, ack_kind, true, None).await;
                 return Ok(());
@@ -575,6 +580,7 @@ pub(super) async fn attach_virtual_display_locked(
         }
         base_gen = generation;
         handle = current;
+        attempt.observe_attachment(base_gen, handle.clone());
     }
     rollback_attach_attempt(ctx, &attempt).await;
     Err("虚拟屏尚未完成同步，请刷新显示器列表".into())

@@ -9,11 +9,11 @@ use std::{path::Path, sync::Arc};
 use nndesk_application::ports::terminal::PersistentTerminalPort;
 use nndesk_application::ports::{
     audio::AudioEndpointPort,
-    system::{
-        AutoStartMode, AutoStartPort, HostPowerControlPort, PlatformPermissionPort,
-        SleepInhibitPort,
-    },
+    system::{AutoStartPort, HostPowerControlPort, PlatformPermissionPort, SleepInhibitPort},
 };
+
+#[cfg(feature = "desktop")]
+use nndesk_application::ports::system::AutoStartMode;
 
 /// 开机自启动静默到托盘的标准 CLI 参数。
 #[cfg(feature = "desktop")]

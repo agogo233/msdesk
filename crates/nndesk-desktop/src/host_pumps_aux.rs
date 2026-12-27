@@ -104,9 +104,7 @@ pub(crate) fn spawn_primary_video_bridge(
                     }
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
             }
         }
     }));
