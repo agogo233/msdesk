@@ -39,14 +39,15 @@ fn base_config(dir: &TempDir) -> ServerConfig {
 }
 
 /// 辅助函数：以快速哈希参数启动完整服务端。
-async fn start_server(config: ServerConfig) -> Result<RunningServer, nndesk_server::error::ServerError> {
+async fn start_server(
+    config: ServerConfig,
+) -> Result<RunningServer, nndesk_server::error::ServerError> {
     RunningServer::start_with_password_params(config, fast_params()).await
 }
 
 /// 验证未配置 `admin_token` 时，管理静态页面与管理 API 全部路径统一 404（fail-closed，不暴露管理界面存在）。
 #[tokio::test]
-async fn admin_paths_404_when_admin_token_unset()
--> Result<(), Box<dyn std::error::Error>> {
+async fn admin_paths_404_when_admin_token_unset() -> Result<(), Box<dyn std::error::Error>> {
     let dir = TempDir::new()?;
     let server = start_server(base_config(&dir)).await?;
     let base = server.http_base_url();
@@ -61,10 +62,7 @@ async fn admin_paths_404_when_admin_token_unset()
         "/api/v1/admin/users",
         "/api/v1/admin/sessions",
     ] {
-        let response = client
-            .get(format!("{base}{path}"))
-            .send()
-            .await?;
+        let response = client.get(format!("{base}{path}")).send().await?;
         assert_eq!(
             response.status(),
             StatusCode::NOT_FOUND,
@@ -120,7 +118,8 @@ async fn admin_token_auth_flow() -> Result<(), Box<dyn std::error::Error>> {
 
 /// 验证管理静态页面内置托管：精准 MIME、禁缓存、nosniff 与防点击劫持头，未知资源一律 404。
 #[tokio::test]
-async fn admin_static_pages_served_with_security_headers() -> Result<(), Box<dyn std::error::Error>> {
+async fn admin_static_pages_served_with_security_headers() -> Result<(), Box<dyn std::error::Error>>
+{
     let dir = TempDir::new()?;
     let mut config = base_config(&dir);
     config.admin_token = Some(ADMIN_TOKEN.to_owned());
@@ -131,15 +130,24 @@ async fn admin_static_pages_served_with_security_headers() -> Result<(), Box<dyn
     let index = client.get(format!("{base}/admin/")).send().await?;
     assert_eq!(index.status(), StatusCode::OK);
     assert_eq!(
-        index.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        index
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
         Some("text/html; charset=utf-8")
     );
     assert_eq!(
-        index.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        index
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
         Some("nosniff")
     );
     assert_eq!(
-        index.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
+        index
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
         Some("DENY")
     );
     assert!(
@@ -147,7 +155,10 @@ async fn admin_static_pages_served_with_security_headers() -> Result<(), Box<dyn
         "管理后台 HTML 必须下发同源 CSP"
     );
     assert_eq!(
-        index.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        index
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
         Some("no-cache")
     );
     let html = index.text().await?;
@@ -156,19 +167,28 @@ async fn admin_static_pages_served_with_security_headers() -> Result<(), Box<dyn
     let script = client.get(format!("{base}/admin/admin.js")).send().await?;
     assert_eq!(script.status(), StatusCode::OK);
     assert_eq!(
-        script.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        script
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
         Some("text/javascript; charset=utf-8")
     );
 
     let style = client.get(format!("{base}/admin/admin.css")).send().await?;
     assert_eq!(style.status(), StatusCode::OK);
     assert_eq!(
-        style.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        style
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
         Some("text/css; charset=utf-8")
     );
 
     // 白名单外的静态资源与未知管理 API 路径一律 404。
-    let missing = client.get(format!("{base}/admin/unknown.bin")).send().await?;
+    let missing = client
+        .get(format!("{base}/admin/unknown.bin"))
+        .send()
+        .await?;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
     server.shutdown().await?;
@@ -192,9 +212,7 @@ async fn admin_user_crud_full_flow() -> Result<(), Box<dyn std::error::Error>> {
         .send()
         .await?;
     assert_eq!(register.status(), StatusCode::CREATED);
-    let user_id = register
-        .json::<serde_json::Value>()
-        .await?["user"]["id"]
+    let user_id = register.json::<serde_json::Value>().await?["user"]["id"]
         .as_str()
         .expect("注册响应缺少用户 ID")
         .to_owned();
@@ -207,7 +225,10 @@ async fn admin_user_crud_full_flow() -> Result<(), Box<dyn std::error::Error>> {
         .await?
         .json()
         .await?;
-    assert_eq!(users["users"].as_array().expect("users 必须为数组").len(), 1);
+    assert_eq!(
+        users["users"].as_array().expect("users 必须为数组").len(),
+        1
+    );
     assert_eq!(users["users"][0]["username"], "alice");
     assert_eq!(users["users"][0]["disabled"], false);
 
@@ -220,7 +241,13 @@ async fn admin_user_crud_full_flow() -> Result<(), Box<dyn std::error::Error>> {
         .json()
         .await?;
     assert_eq!(detail["username"], "alice");
-    assert_eq!(detail["devices"].as_array().expect("devices 必须为数组").len(), 0);
+    assert_eq!(
+        detail["devices"]
+            .as_array()
+            .expect("devices 必须为数组")
+            .len(),
+        0
+    );
 
     // 4) 禁用账号。
     let patched: serde_json::Value = client
@@ -259,7 +286,10 @@ async fn admin_user_crud_full_flow() -> Result<(), Box<dyn std::error::Error>> {
         .await?
         .json()
         .await?;
-    assert_eq!(after_short["disabled"], true, "校验失败不得连带改动禁用状态");
+    assert_eq!(
+        after_short["disabled"], true,
+        "校验失败不得连带改动禁用状态"
+    );
     client
         .patch(format!("{base}/api/v1/admin/users/{user_id}"))
         .header("X-Admin-Token", ADMIN_TOKEN)
@@ -271,7 +301,11 @@ async fn admin_user_crud_full_flow() -> Result<(), Box<dyn std::error::Error>> {
         .json(&json!({ "username": "alice", "password": "alice-2026" }))
         .send()
         .await?;
-    assert_eq!(still_old_password.status(), StatusCode::OK, "短密码请求不得改写原密码");
+    assert_eq!(
+        still_old_password.status(),
+        StatusCode::OK,
+        "短密码请求不得改写原密码"
+    );
 
     // 7) 重置密码（账号保持启用状态）。
     client
@@ -321,7 +355,8 @@ async fn admin_user_crud_full_flow() -> Result<(), Box<dyn std::error::Error>> {
 
 /// 验证禁用账号后其已签发的 Bearer 会话在下一次鉴权时立即失效（无需额外吊销操作）。
 #[tokio::test]
-async fn disabled_user_sessions_invalidated_immediately() -> Result<(), Box<dyn std::error::Error>> {
+async fn disabled_user_sessions_invalidated_immediately() -> Result<(), Box<dyn std::error::Error>>
+{
     let dir = TempDir::new()?;
     let mut config = base_config(&dir);
     config.admin_token = Some(ADMIN_TOKEN.to_owned());
@@ -335,9 +370,7 @@ async fn disabled_user_sessions_invalidated_immediately() -> Result<(), Box<dyn 
         .send()
         .await?;
     assert_eq!(register.status(), StatusCode::CREATED);
-    let user_id = register
-        .json::<serde_json::Value>()
-        .await?["user"]["id"]
+    let user_id = register.json::<serde_json::Value>().await?["user"]["id"]
         .as_str()
         .expect("注册响应缺少用户 ID")
         .to_owned();
@@ -349,9 +382,7 @@ async fn disabled_user_sessions_invalidated_immediately() -> Result<(), Box<dyn 
         .send()
         .await?;
     assert_eq!(login.status(), StatusCode::OK);
-    let bearer = login
-        .json::<serde_json::Value>()
-        .await?["token"]
+    let bearer = login.json::<serde_json::Value>().await?["token"]
         .as_str()
         .expect("登录响应缺少令牌")
         .to_owned();
@@ -396,9 +427,7 @@ async fn admin_active_sessions_lifecycle() -> Result<(), Box<dyn std::error::Err
         .send()
         .await?;
     assert_eq!(register.status(), StatusCode::CREATED);
-    let bearer = register
-        .json::<serde_json::Value>()
-        .await?["token"]
+    let bearer = register.json::<serde_json::Value>().await?["token"]
         .as_str()
         .expect("注册响应缺少令牌")
         .to_owned();
@@ -411,7 +440,13 @@ async fn admin_active_sessions_lifecycle() -> Result<(), Box<dyn std::error::Err
         .await?
         .json()
         .await?;
-    assert_eq!(sessions["sessions"].as_array().expect("sessions 必须为数组").len(), 1);
+    assert_eq!(
+        sessions["sessions"]
+            .as_array()
+            .expect("sessions 必须为数组")
+            .len(),
+        1
+    );
     assert_eq!(sessions["sessions"][0]["username"], "cara");
     assert!(
         sessions["sessions"][0].get("token_hash").is_none(),
@@ -432,7 +467,13 @@ async fn admin_active_sessions_lifecycle() -> Result<(), Box<dyn std::error::Err
         .await?
         .json()
         .await?;
-    assert_eq!(sessions_after["sessions"].as_array().expect("sessions 必须为数组").len(), 0);
+    assert_eq!(
+        sessions_after["sessions"]
+            .as_array()
+            .expect("sessions 必须为数组")
+            .len(),
+        0
+    );
 
     server.shutdown().await?;
     Ok(())
@@ -487,7 +528,13 @@ async fn invite_code_view_and_rotate() -> Result<(), Box<dyn std::error::Error>>
     assert_eq!(new_code.len(), 32);
     assert!(new_code.chars().all(|c| c.is_ascii_hexdigit()));
     assert_ne!(new_code, OLD_INVITE_CODE);
-    assert!(rotated["rotated_at"].as_str().expect("旋转响应缺少时间戳").len() > 0);
+    assert!(
+        rotated["rotated_at"]
+            .as_str()
+            .expect("旋转响应缺少时间戳")
+            .len()
+            > 0
+    );
 
     let refreshed: serde_json::Value = client
         .get(format!("{base}/api/v1/admin/invite-code"))

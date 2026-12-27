@@ -513,8 +513,8 @@ impl SqliteStore {
         now: DateTime<Utc>,
         heartbeat_ttl: Duration,
     ) -> Result<u64, ServerError> {
-        let threshold = (now - chrono::TimeDelta::seconds(heartbeat_ttl.as_secs() as i64))
-            .to_rfc3339();
+        let threshold =
+            (now - chrono::TimeDelta::seconds(heartbeat_ttl.as_secs() as i64)).to_rfc3339();
         self.with_conn(move |conn| {
             let count: i64 = conn
                 .query_row(

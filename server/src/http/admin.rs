@@ -12,7 +12,7 @@ use axum::{
     Json,
     body::Body,
     extract::{FromRequestParts, Path, State},
-    http::{header, request::Parts, StatusCode},
+    http::{StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
@@ -25,7 +25,7 @@ use crate::{
     config::RegistrationMode,
     domain::validate_password,
     error::ServerError,
-    http::{ClientIp, AppState, auth::StatusOkResponse},
+    http::{AppState, ClientIp, auth::StatusOkResponse},
     security::{constant_time_eq, hash_password},
 };
 
@@ -319,11 +319,9 @@ pub async fn patch_user(
         validate_password(password_plain)?;
         let password_zero = Zeroizing::new(password_plain.to_owned());
         let params = state.password_params;
-        let hash = task::spawn_blocking(move || {
-            hash_password(password_zero.as_str(), params)
-        })
-        .await
-        .map_err(|err| ServerError::Internal(format!("密码哈希后台任务异常：{err}")))?;
+        let hash = task::spawn_blocking(move || hash_password(password_zero.as_str(), params))
+            .await
+            .map_err(|err| ServerError::Internal(format!("密码哈希后台任务异常：{err}")))?;
         Some(hash?.to_string())
     } else {
         None
@@ -377,12 +375,8 @@ pub async fn get_invite_code(
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    let code = current.ok_or_else(|| {
-        ServerError::Forbidden("当前未配置邀请码".to_owned())
-    })?;
-    Ok(Json(AdminInviteCodeResponse {
-        invite_code: code,
-    }))
+    let code = current.ok_or_else(|| ServerError::Forbidden("当前未配置邀请码".to_owned()))?;
+    Ok(Json(AdminInviteCodeResponse { invite_code: code }))
 }
 
 /// `POST /api/v1/admin/invite-code/rotate`：重新生成 32 位 hex 邀请码（与 `openssl rand -hex 16` 同形），旧码立即失效。
