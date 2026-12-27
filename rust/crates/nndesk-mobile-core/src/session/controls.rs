@@ -253,10 +253,20 @@ impl MobileRemoteSession {
             service_takeover_reconnecting: std::sync::atomic::AtomicBool::new(false),
             service_takeover_attempt: std::sync::atomic::AtomicU32::new(0),
             service_takeover_in_flight: std::sync::atomic::AtomicBool::new(false),
+            network_reconnecting: std::sync::atomic::AtomicBool::new(false),
+            network_reconnect_attempt: std::sync::atomic::AtomicU32::new(0),
+            network_reconnect_epoch: std::sync::atomic::AtomicU64::new(0),
+            transport_drop_generation: std::sync::atomic::AtomicU64::new(0),
+            network_reconnect_in_flight: std::sync::atomic::AtomicBool::new(false),
             reconnect_mutex: tokio::sync::Mutex::new(()),
             profile_update_mutex: tokio::sync::Mutex::new(()),
             pending_video_recovery: std::sync::Mutex::new(None),
             host_audio_mute_send_mutex: tokio::sync::Mutex::new(()),
+            adaptive_op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            adaptive_op_generation: std::sync::atomic::AtomicU64::new(0),
+            adaptive_pending_ttl_nanos: std::sync::atomic::AtomicU64::new(
+                crate::session::adaptive::ADAPTIVE_PENDING_TTL.as_nanos() as u64,
+            ),
             mirror: std::sync::Mutex::new(SessionUiMirrorState {
                 interaction_mode: if crate::types::is_full_control(snap.access_mode) {
                     req.initial_interaction_mode
@@ -272,6 +282,7 @@ impl MobileRemoteSession {
                 auto_lock_on_disconnect: false,
                 connect_request: viewer_req,
                 pump_cancel: Some(cancel.clone()),
+                replacing_generation: None,
                 remote_failure: None,
             }),
             input_tx,
