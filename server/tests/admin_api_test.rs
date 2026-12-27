@@ -38,6 +38,14 @@ fn base_config(dir: &TempDir) -> ServerConfig {
     }
 }
 
+/// 辅助函数：初始化 rustls `ring` 加密后端并构造禁用系统代理的本地测试 HTTP 客户端。
+///
+/// server 以 `rustls-no-provider` 特性依赖 reqwest，构造 Client 前必须显式安装进程级加密后端。
+fn test_http_client() -> Result<Client, reqwest::Error> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    Client::builder().no_proxy().build()
+}
+
 /// 辅助函数：以快速哈希参数启动完整服务端。
 async fn start_server(
     config: ServerConfig,
@@ -51,7 +59,7 @@ async fn admin_paths_404_when_admin_token_unset() -> Result<(), Box<dyn std::err
     let dir = TempDir::new()?;
     let server = start_server(base_config(&dir)).await?;
     let base = server.http_base_url();
-    let client = Client::new();
+    let client = test_http_client()?;
 
     for path in [
         "/admin",
@@ -82,7 +90,7 @@ async fn admin_token_auth_flow() -> Result<(), Box<dyn std::error::Error>> {
     config.admin_token = Some(ADMIN_TOKEN.to_owned());
     let server = start_server(config).await?;
     let base = server.http_base_url();
-    let client = Client::new();
+    let client = test_http_client()?;
 
     // 缺失与错误令牌均 401，且返回结构化 `unauthorized` 错误码。
     for provided in [None, Some("wrong-admin-token")] {
@@ -125,7 +133,7 @@ async fn admin_static_pages_served_with_security_headers() -> Result<(), Box<dyn
     config.admin_token = Some(ADMIN_TOKEN.to_owned());
     let server = start_server(config).await?;
     let base = server.http_base_url();
-    let client = Client::new();
+    let client = test_http_client()?;
 
     let index = client.get(format!("{base}/admin/")).send().await?;
     assert_eq!(index.status(), StatusCode::OK);
@@ -203,7 +211,7 @@ async fn admin_user_crud_full_flow() -> Result<(), Box<dyn std::error::Error>> {
     config.admin_token = Some(ADMIN_TOKEN.to_owned());
     let server = start_server(config).await?;
     let base = server.http_base_url();
-    let client = Client::new();
+    let client = test_http_client()?;
 
     // 1) 注册普通账号（开放注册模式）。
     let register = client
@@ -362,7 +370,7 @@ async fn disabled_user_sessions_invalidated_immediately() -> Result<(), Box<dyn 
     config.admin_token = Some(ADMIN_TOKEN.to_owned());
     let server = start_server(config).await?;
     let base = server.http_base_url();
-    let client = Client::new();
+    let client = test_http_client()?;
 
     let register = client
         .post(format!("{base}/api/v1/auth/register"))
@@ -419,7 +427,7 @@ async fn admin_active_sessions_lifecycle() -> Result<(), Box<dyn std::error::Err
     config.admin_token = Some(ADMIN_TOKEN.to_owned());
     let server = start_server(config).await?;
     let base = server.http_base_url();
-    let client = Client::new();
+    let client = test_http_client()?;
 
     let register = client
         .post(format!("{base}/api/v1/auth/register"))
@@ -489,7 +497,7 @@ async fn invite_code_view_and_rotate() -> Result<(), Box<dyn std::error::Error>>
     config.admin_token = Some(ADMIN_TOKEN.to_owned());
     let server = start_server(config).await?;
     let base = server.http_base_url();
-    let client = Client::new();
+    let client = test_http_client()?;
 
     // 旧邀请码可注册。
     let register = client
@@ -578,7 +586,7 @@ async fn admin_token_brute_force_rate_limited() -> Result<(), Box<dyn std::error
     config.admin_token = Some(ADMIN_TOKEN.to_owned());
     let server = start_server(config).await?;
     let base = server.http_base_url();
-    let client = Client::new();
+    let client = test_http_client()?;
 
     // 前 5 次免费尝试 401；第 6 次起触发指数退避锁定（15s）返回 429 + Retry-After。
     for attempt in 0..6 {
