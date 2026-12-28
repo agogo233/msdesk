@@ -23,8 +23,8 @@ use crate::{
     error::MobileError,
     media::SessionMediaEngine,
     runtime::{
-        MobileCoreRuntime, control_rpc::ControlRpcHub, diagnostics::mobile_viewer_capabilities_ext,
-        helpers::parse_device_uuid,
+        MobileCoreRuntime, control_rpc::ControlRpcHub,
+        diagnostics::mobile_session_capabilities_ext, helpers::parse_device_uuid,
     },
     session::{
         MobileRemoteSession, PendingVideoRecovery,
@@ -236,7 +236,7 @@ impl MobileRemoteSession {
             );
             rpc_hub.on_peer_capabilities_ext(ext);
             let _ = orchestrator
-                .send_peer_capabilities_ext(mobile_viewer_capabilities_ext())
+                .send_peer_capabilities_ext(mobile_session_capabilities_ext())
                 .await;
         }
 
