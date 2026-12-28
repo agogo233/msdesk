@@ -20,15 +20,26 @@ function describeControllerKind(clientKind, os) {
   const kind = String(clientKind ?? "").trim().toLowerCase();
   const platform = String(os ?? "").trim().toLowerCase();
   const mobileOs = platform === "android" || platform === "ios";
-  if (kind === "web") return mobileOs ? "手机浏览器" : "浏览器主控端";
-  if (kind === "mobile") return "手机主控端";
-  if (mobileOs) return "手机主控端";
+  if (kind === "web" || platform === "web") return mobileOs ? "手机浏览器" : "浏览器主控端";
+  if (kind === "mobile" || mobileOs) return "手机主控端";
   if (kind === "desktop") return "桌面主控端";
   return "主控端";
 }
 
 /**
- * 将账号快照拆为可远控主机与只读主控端；委托桌面主控折叠到对应主机行展示。
+ * 仅允许移动端与浏览器主控端进入「更多」列表；桌面委派伴生主控与旧版未标记桌面/未知记录
+ * 仅用于同账号免密信任，不在侧栏重复暴露。
+ */
+function isDisplayableRemoteController(clientKind, os) {
+  const kind = String(clientKind ?? "").trim().toLowerCase();
+  const platform = String(os ?? "").trim().toLowerCase();
+  if (kind === "web" || platform === "web") return true;
+  if (kind === "mobile" || platform === "android" || platform === "ios") return true;
+  return false;
+}
+
+/**
+ * 将账号快照拆为可远控主机与只读主控端；「更多」仅保留本机以及移动端/网页端纯主控节点。
  * 服务端列表若包含本机浏览器记录，保留其权威名称、最近在线时间、中继地址与在线状态。
  */
 export function projectAccountDevices(rawDevices, { localEndpointId = "", localName = "", localOs = "" } = {}) {
@@ -48,6 +59,8 @@ export function projectAccountDevices(rawDevices, { localEndpointId = "", localN
 
   const hostEndpointSet = new Set(hosts.map((device) => endpointKey(device.endpoint_id)).filter(Boolean));
   const localKey = endpointKey(localEndpointId);
+  // 本机不一定出现在云端主机列表中，仍需折叠与它配对的主控端。
+  if (localKey) hostEndpointSet.add(localKey);
   const localOsKey = String(localOs ?? "").trim().toLowerCase();
   const localDevice = {
     endpoint_id: localEndpointId,
@@ -91,24 +104,29 @@ export function projectAccountDevices(rawDevices, { localEndpointId = "", localN
       if (controller.online !== undefined) localDevice.online = Boolean(controller.online);
       continue;
     }
-    const hostEndpointId = endpointKey(controller.host_endpoint_id);
-    if ((hostEndpointId && hostEndpointSet.has(hostEndpointId)) || (key && seen.has(key))) continue;
-    if (key) seen.add(key);
-
     const os = String(controller.os ?? "").trim().toLowerCase();
     const clientKind = String(controller.client_kind ?? "").trim().toLowerCase();
+    const hostEndpointId = endpointKey(controller.host_endpoint_id);
+    if (
+      !isDisplayableRemoteController(clientKind, os) ||
+      (hostEndpointId && hostEndpointSet.has(hostEndpointId)) ||
+      (key && seen.has(key))
+    ) {
+      continue;
+    }
+    if (key) seen.add(key);
+
     const kindLabel = describeControllerKind(clientKind, os);
     remoteControllers.push({ ...controller, kind_label: kindLabel });
   }
 
-  // 排序保持稳定、可预测：在线优先，其次原生手机主控，再按名称与 EndpointId 排序。
+  // 排序保持稳定、可预测；网页类别优先于手机平台，分类顺序与桌面端一致。
   const controllerRank = (device) => {
     const clientKind = String(device.client_kind ?? "").trim().toLowerCase();
     const os = String(device.os ?? "").trim().toLowerCase();
-    if (clientKind === "mobile" || (isMobileOs(os) && clientKind !== "web" && clientKind !== "desktop")) {
-      return 0;
-    }
-    return clientKind === "web" || clientKind === "desktop" ? 1 : 2;
+    if (clientKind === "web" || os === "web") return 1;
+    if (clientKind === "mobile" || isMobileOs(os)) return 0;
+    return 2;
   };
   remoteControllers.sort((a, b) => {
     const onlineOrder = Number(Boolean(b.online)) - Number(Boolean(a.online));

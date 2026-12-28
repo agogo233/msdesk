@@ -13,7 +13,7 @@ echo "==> [1/4] 编译 nndesk-web -> wasm32-unknown-unknown (release)..."
 (
   cd "$ROOT_DIR"
   RUSTFLAGS='--cfg getrandom_backend="wasm_js"' \
-    cargo build --target wasm32-unknown-unknown --release
+    cargo build --locked --target wasm32-unknown-unknown --release
 )
 
 if [ ! -f "$WASM_OUT" ]; then
