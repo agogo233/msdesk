@@ -60,6 +60,8 @@ pub struct AdaptiveDisplayState {
     /// 两段式重挂前保存的旧独占标志与旧请求，用于异步 `DetachVirtualDisplay` 被拒绝时无损回滚。
     pub reattach_prev_exclusive: bool,
     pub reattach_prev_request: Option<AdaptiveDisplayRequest>,
+    /// 退出独占模式等待卸载确认前保存的旧请求，用于异步 `DetachVirtualDisplay` 被拒绝时无损恢复独占态。
+    pub restore_prev_request: Option<AdaptiveDisplayRequest>,
     /// 过渡态自动解锁截止时间，防止丢拓扑或无头主机导致过渡态永久锁死 UI。
     pub pending_deadline: Option<Instant>,
     /// UI 过渡态定时器代次：每次进入或续期 pending 状态时递增，使过期定时器自动失效。
@@ -71,6 +73,11 @@ pub struct AdaptiveDisplayState {
     pub previous_physical_display_id: Option<u16>,
     /// 发起挂载时已存在的虚拟屏 ID，用于在多块虚拟屏中精确识别新建的那块。
     pub known_virtual_ids: Vec<u16>,
+    /// 独占原地改分辨率前保存的已确认虚拟屏 ID、请求参数与旧尺寸，
+    /// 用于发送失败或异步拒绝时无损恢复，以及在物理屏保持在线时识别同 ID 尺寸变更。
+    pub pre_resize_vid: Option<u16>,
+    pub pre_resize_request: Option<AdaptiveDisplayRequest>,
+    pub pre_resize_dimensions: Option<(u32, u32)>,
 }
 
 impl AdaptiveDisplayState {
@@ -124,12 +131,21 @@ impl AdaptiveDisplayState {
         true
     }
 
+    /// 清理独占原地改分辨率的暂存回滚上下文（在终止、重连或确认收敛时调用；TTL 仅解锁 UI 时保留）。
+    fn clear_resize_context(&mut self) {
+        self.pre_resize_vid = None;
+        self.pre_resize_request = None;
+        self.pre_resize_dimensions = None;
+    }
+
     /// 判定目标显示器是否对应当前活跃或独占在途（`slot 0`）的自适应虚拟屏。
     pub fn matches_active_virtual_display(&self, display_id: u16) -> bool {
         self.virtual_display_id == Some(display_id)
+            || self.pre_resize_vid == Some(display_id)
             || (self.enabled
                 && self.exclusive
                 && self.virtual_display_id.is_none()
+                && self.pre_resize_vid.is_none()
                 && display_id == u16::from(EXCLUSIVE_VIRTUAL_DISPLAY_SLOT))
     }
 
@@ -139,12 +155,31 @@ impl AdaptiveDisplayState {
     }
 
     /// 开始一次挂载请求：记录参数、原物理屏与已存在虚拟屏，等待拓扑回报新屏。
+    ///
+    /// 独占原地改分辨率时，仅在当前 `virtual_display_id` 仍为已确认状态时更新 `pre_resize_request`；
+    /// 若上一次改分辨率尚未确认（例如 UI TTL 到期后再次发起缩放），优先保留原有的已确认请求，避免回滚到未确认分辨率。
     pub fn begin_request(
         &mut self,
         request: AdaptiveDisplayRequest,
         current_active: Option<u16>,
         displays: &[DisplayDescriptor],
     ) {
+        let was_exclusive_resize = self.enabled && self.exclusive && request.exclusive;
+        let confirmed_vid = if was_exclusive_resize {
+            self.virtual_display_id.or(self.pre_resize_vid)
+        } else {
+            None
+        };
+        let prev_req = if was_exclusive_resize && confirmed_vid.is_some() {
+            if self.virtual_display_id.is_some() {
+                self.request.or(self.pre_resize_request)
+            } else {
+                self.pre_resize_request.or(self.request)
+            }
+        } else {
+            None
+        };
+        let prev_vid = confirmed_vid.or(current_active);
         self.enabled = true;
         self.exclusive = request.exclusive;
         self.virtual_display_id = None;
@@ -152,6 +187,7 @@ impl AdaptiveDisplayState {
         self.pending_restore_physical = false;
         self.pending_reattach = None;
         self.detaching_virtual_display_id = None;
+        self.restore_prev_request = None;
         self.arm_pending_deadline(ADAPTIVE_PENDING_TTL);
         self.resync_pending = false;
         self.request = Some(request);
@@ -172,6 +208,17 @@ impl AdaptiveDisplayState {
             .filter(|d| d.is_virtual)
             .map(|d| d.id)
             .collect();
+        if was_exclusive_resize {
+            self.pre_resize_vid = confirmed_vid;
+            self.pre_resize_request = prev_req;
+            self.pre_resize_dimensions = displays
+                .iter()
+                .find(|d| d.is_virtual && prev_vid == Some(d.id))
+                .or_else(|| displays.iter().find(|d| d.is_virtual))
+                .map(|d| (d.width, d.height));
+        } else {
+            self.clear_resize_context();
+        }
     }
 
     /// 开始两段式重挂（折叠屏改分辨率或独占↔扩展切换）：
@@ -202,11 +249,24 @@ impl AdaptiveDisplayState {
     /// - 重连后若原虚拟屏仍在则重新切过去同步视口，消失则按原参数重挂；稳态下虚拟屏被远端拔掉时清空状态。
     pub fn on_topology(&mut self, displays: &[DisplayDescriptor]) -> AdaptiveTopologyAction {
         if self.pending_restore_physical && !self.enabled {
+            // 先确认被卸载的目标独占虚拟屏已从拓扑消失，再切回物理屏或完成无头宿主恢复，
+            // 避免物理屏持续在线（如镜像模式）时收到旧拓扑误判恢复完成。
+            let target_still_present = match self.detaching_virtual_display_id {
+                Some(vid) => displays.iter().any(|d| d.is_virtual && d.id == vid),
+                None => displays
+                    .iter()
+                    .any(|d| d.is_virtual && d.id == u16::from(EXCLUSIVE_VIRTUAL_DISPLAY_SLOT)),
+            };
+            if target_still_present {
+                return AdaptiveTopologyAction::None;
+            }
+            self.pending_restore_physical = false;
+            self.detaching_virtual_display_id = None;
+            self.restore_prev_request = None;
+            self.clear_pending_deadline();
             let physical: Vec<&DisplayDescriptor> =
                 displays.iter().filter(|d| !d.is_virtual).collect();
             if !physical.is_empty() {
-                self.pending_restore_physical = false;
-                self.clear_pending_deadline();
                 let preferred = self
                     .previous_physical_display_id
                     .take()
@@ -220,14 +280,6 @@ impl AdaptiveDisplayState {
                         .id
                 });
                 return AdaptiveTopologyAction::SwitchTo(target);
-            }
-            // 无头宿主机退出独占后不会出现物理屏：一旦独占虚拟屏已从拓扑移除即结束恢复等待。
-            let exclusive_still_present = displays
-                .iter()
-                .any(|d| d.is_virtual && d.id == u16::from(EXCLUSIVE_VIRTUAL_DISPLAY_SLOT));
-            if !exclusive_still_present {
-                self.pending_restore_physical = false;
-                self.clear_pending_deadline();
             }
             return AdaptiveTopologyAction::None;
         }
@@ -282,12 +334,36 @@ impl AdaptiveDisplayState {
                             })
                     })
                 } else {
-                    // 兼容未屏蔽物理屏的场景：仅接受新出现的虚拟屏，不被旧扩展屏误触发。
+                    // 兼容物理屏仍在线的场景（如 macOS 硬件镜像独占模式）：
+                    // 优先接受新出现的虚拟屏；若是同 ID 原地改分辨率，当新拓扑分辨率匹配请求或相对改前尺寸发生变化时立即确认。
                     virtual_ids
                         .iter()
                         .rev()
                         .find(|id| !self.known_virtual_ids.contains(id))
                         .copied()
+                        .or_else(|| {
+                            let (pw, ph) = self.pre_resize_dimensions?;
+                            let candidate = self
+                                .pre_resize_vid
+                                .filter(|id| virtual_ids.contains(id))
+                                .or_else(|| {
+                                    let slot0 = u16::from(EXCLUSIVE_VIRTUAL_DISPLAY_SLOT);
+                                    virtual_ids
+                                        .iter()
+                                        .copied()
+                                        .find(|id| *id == slot0)
+                                        .or_else(|| virtual_ids.last().copied())
+                                })?;
+                            let disp = displays.iter().find(|d| d.id == candidate)?;
+                            let req = self.request?;
+                            let matches_req = disp.width.abs_diff(req.width) <= 8
+                                && disp.height.abs_diff(req.height) <= 8;
+                            let changed_from_prev = disp.width != pw || disp.height != ph;
+                            let same_target_noop =
+                                pw.abs_diff(req.width) <= 8 && ph.abs_diff(req.height) <= 8;
+                            (matches_req && (changed_from_prev || same_target_noop))
+                                .then_some(candidate)
+                        })
                 }
             } else {
                 virtual_ids
@@ -306,6 +382,7 @@ impl AdaptiveDisplayState {
                 self.virtual_display_id = Some(found);
                 self.pending_attach = false;
                 self.clear_pending_deadline();
+                self.clear_resize_context();
                 self.resync_pending = false;
                 return AdaptiveTopologyAction::SwitchTo(found);
             }
@@ -351,9 +428,30 @@ impl AdaptiveDisplayState {
     }
 
     /// 被控端拒绝挂载虚拟屏时回滚；返回是否确实发生了回滚（仅在等待挂载期间生效）。
+    ///
+    /// 若本次是被拒绝的「独占原地改分辨率」，恢复改前已确认的独占虚拟屏状态而非清空独占态，
+    /// 避免宿主机仍保留原独占屏时移动端丢失待卸载目标。
     pub fn on_attach_rejected(&mut self) -> bool {
         if !self.pending_attach && self.pending_reattach.is_none() {
             return false;
+        }
+        if let Some(prev_vid) = self.pre_resize_vid.take() {
+            self.enabled = true;
+            self.exclusive = true;
+            self.virtual_display_id = Some(prev_vid);
+            if let Some(prev_req) = self.pre_resize_request.take() {
+                self.request = Some(prev_req);
+            }
+            self.pre_resize_dimensions = None;
+            self.pending_attach = false;
+            self.pending_restore_physical = false;
+            self.pending_reattach = None;
+            self.detaching_virtual_display_id = None;
+            self.restore_prev_request = None;
+            self.clear_pending_deadline();
+            self.resync_pending = false;
+            self.known_virtual_ids.clear();
+            return true;
         }
         self.enabled = false;
         self.exclusive = false;
@@ -361,18 +459,32 @@ impl AdaptiveDisplayState {
         self.pending_restore_physical = false;
         self.pending_reattach = None;
         self.detaching_virtual_display_id = None;
+        self.restore_prev_request = None;
         self.clear_pending_deadline();
+        self.clear_resize_context();
         self.resync_pending = false;
         self.request = None;
         self.known_virtual_ids.clear();
         true
     }
 
-    /// 被控端拒绝卸载虚拟屏时清除恢复等待或两段式重挂过渡态，防止过渡态卡死。
+    /// 被控端拒绝卸载虚拟屏时清除恢复等待或两段式重挂过渡态，防止过渡态卡死；
+    /// 若在退出独占等待恢复期间被拒绝且存在待卸载虚拟屏 ID，则恢复独占活跃态与原请求，避免与宿主状态失同步。
     pub fn on_detach_rejected(&mut self) -> bool {
         if self.pending_restore_physical {
+            let prev_vid = self.detaching_virtual_display_id.take();
+            let prev_req = self.restore_prev_request.take();
             self.pending_restore_physical = false;
             self.clear_pending_deadline();
+            self.clear_resize_context();
+            if let Some(vid) = prev_vid {
+                self.enabled = true;
+                self.exclusive = true;
+                self.virtual_display_id = Some(vid);
+                if prev_req.is_some() {
+                    self.request = prev_req;
+                }
+            }
             return true;
         }
         if self.pending_reattach.is_some() {
@@ -380,6 +492,7 @@ impl AdaptiveDisplayState {
             self.pending_reattach = None;
             self.pending_attach = false;
             self.clear_pending_deadline();
+            self.clear_resize_context();
             self.exclusive = self.reattach_prev_exclusive;
             if self.reattach_prev_request.is_some() {
                 self.request = self.reattach_prev_request.take();
@@ -395,26 +508,54 @@ impl AdaptiveDisplayState {
     /// 重连或服务接管成功后调用：旧连接上的在途挂载已作废，下次拓扑结算时统一重新切换或重挂自适应视口。
     pub fn arm_resync(&mut self) {
         if self.enabled {
+            if self.virtual_display_id.is_none() {
+                self.virtual_display_id = self.pre_resize_vid.take();
+            }
             self.pending_attach = false;
             self.pending_reattach = None;
             self.detaching_virtual_display_id = None;
+            self.restore_prev_request = None;
             self.clear_pending_deadline();
+            self.clear_resize_context();
             self.resync_pending = true;
         }
     }
 
     /// 退出独占模式且 `detach_virtual_display` 成功后调用：
-    /// 保留 `previous_physical_display_id` 并进入等待物理拓扑恢复态，待物理屏上线后自动切回。
+    /// 保留 `previous_physical_display_id` 与待卸载目标 `detaching_virtual_display_id` 并进入等待物理拓扑恢复态。
     pub fn mark_exclusive_detached_for_restore(&mut self) {
+        self.mark_exclusive_detached_for_restore_of(None);
+    }
+
+    /// 指定真实待卸载虚拟屏 ID 进入独占恢复等待态（优先保留显式 ID，其次当前/改前活跃虚拟屏 ID），
+    /// 并缓存恢复前已确认请求供异步卸载被拒绝时回滚（重挂态优先 `reattach_prev_request`，未确认原地缩放态优先 `pre_resize_request`）。
+    pub fn mark_exclusive_detached_for_restore_of(&mut self, detaching_vid: Option<u16>) {
+        let target_vid = detaching_vid
+            .or(self.virtual_display_id)
+            .or(self.pre_resize_vid)
+            .or(self.detaching_virtual_display_id);
+        let prev_req = if self.pending_reattach.is_some() {
+            self.reattach_prev_request
+                .or(self.pre_resize_request)
+                .or(self.request)
+        } else if self.virtual_display_id.is_some() {
+            self.request.or(self.pre_resize_request)
+        } else {
+            self.pre_resize_request.or(self.request)
+        };
         self.enabled = false;
         self.exclusive = false;
         self.pending_attach = false;
         self.pending_reattach = None;
-        self.detaching_virtual_display_id = None;
+        self.reattach_prev_exclusive = false;
+        self.reattach_prev_request = None;
+        self.detaching_virtual_display_id = target_vid;
+        self.restore_prev_request = prev_req;
         self.resync_pending = false;
         self.request = None;
         self.virtual_display_id = None;
         self.known_virtual_ids.clear();
+        self.clear_resize_context();
         self.pending_restore_physical = true;
         self.arm_pending_deadline(ADAPTIVE_PENDING_TTL);
     }
@@ -425,6 +566,7 @@ impl AdaptiveDisplayState {
             .virtual_display_id
             .take()
             .or_else(|| self.detaching_virtual_display_id.take())
+            .or_else(|| self.pre_resize_vid.take())
             .or_else(|| {
                 (self.enabled && self.exclusive)
                     .then_some(u16::from(EXCLUSIVE_VIRTUAL_DISPLAY_SLOT))
@@ -434,7 +576,9 @@ impl AdaptiveDisplayState {
         self.pending_attach = false;
         self.pending_restore_physical = false;
         self.pending_reattach = None;
+        self.restore_prev_request = None;
         self.clear_pending_deadline();
+        self.clear_resize_context();
         self.resync_pending = false;
         self.request = None;
         self.known_virtual_ids.clear();
@@ -445,14 +589,16 @@ impl AdaptiveDisplayState {
     pub fn forget_if_matches(&mut self, display_id: u16) {
         if self.matches_active_virtual_display(display_id) {
             if self.exclusive {
-                self.mark_exclusive_detached_for_restore();
+                self.mark_exclusive_detached_for_restore_of(Some(display_id));
             } else {
                 self.enabled = false;
                 self.exclusive = false;
                 self.pending_attach = false;
                 self.pending_reattach = None;
                 self.detaching_virtual_display_id = None;
+                self.restore_prev_request = None;
                 self.clear_pending_deadline();
+                self.clear_resize_context();
                 self.virtual_display_id = None;
                 self.resync_pending = false;
                 self.request = None;
@@ -502,7 +648,7 @@ impl MobileRemoteSession {
         let staged_prev = self.with_adaptive_armed(|state| {
             if state.exclusive && state.matches_active_virtual_display(target) {
                 let snapshot = state.clone();
-                state.mark_exclusive_detached_for_restore();
+                state.mark_exclusive_detached_for_restore_of(Some(target));
                 Some(snapshot)
             } else {
                 None
@@ -546,8 +692,7 @@ impl MobileRemoteSession {
             if exclusive {
                 if snap.remote_os != Some(DeviceOs::Windows) {
                     return Err(MobileError::Unsupported {
-                        reason: "当前仅 Windows 被控端支持独占虚拟屏模式（关闭物理显示器）"
-                            .to_owned(),
+                        reason: "当前仅 Windows 被控端支持独占虚拟屏模式".to_owned(),
                     });
                 }
                 let supports_vdd = snap
@@ -601,14 +746,14 @@ impl MobileRemoteSession {
                 return Ok(());
             }
 
-            // 若当前已有活跃虚拟屏（折叠屏改分辨率或独占↔扩展切换），严格走两段式：
-            // 仅发送 `detach_virtual_display`，待宿主机广播新拓扑确认旧屏彻底消失后，
-            // 再由 `on_topology` 返回 `Reattach(request)` 发送 `AttachVirtualDisplay`，彻底避免宿主机抢锁乱序。
+            // 仅同模式「独占 → 独占」改分辨率直接下发 `AttachVirtualDisplay(slot=0)` 走宿主机原地改分辨率；
+            // 「独占 → 扩展」、「扩展 → 独占」及「扩展 → 扩展」改分辨率均先走两段式卸载旧虚拟屏，避免孤立屏泄漏。
             let prev_vid_to_detach = self.with_adaptive(|state| {
-                if state.enabled && state.exclusive {
+                if state.enabled && state.exclusive && !exclusive {
                     Some(
                         state
                             .virtual_display_id
+                            .or(state.pre_resize_vid)
                             .unwrap_or(u16::from(EXCLUSIVE_VIRTUAL_DISPLAY_SLOT)),
                     )
                 } else if state.enabled && !state.exclusive {
@@ -634,14 +779,14 @@ impl MobileRemoteSession {
                 return Ok(());
             }
 
-            self.with_adaptive_armed(|state| {
+            let prev_state = self.with_adaptive_armed(|state| {
+                let snapshot = state.clone();
                 state.begin_request(request, snap.active_display_id, &snap.displays);
+                snapshot
             });
             self.emit_snapshot_changed();
             if let Err(err) = self.send_adaptive_attach(request).await {
-                if self.is_adaptive_op_current(op_gen) {
-                    self.with_adaptive_armed(|state| state.on_attach_rejected());
-                }
+                self.rollback_adaptive_if_current(op_gen, prev_state);
                 drop(op_guard);
                 self.emit_snapshot_changed();
                 return Err(err);
@@ -650,11 +795,10 @@ impl MobileRemoteSession {
         } else {
             let already_detaching = self.with_adaptive_armed(|state| {
                 if state.pending_reattach.is_some() {
-                    let was_exclusive = state.exclusive
-                        || state.detaching_virtual_display_id
-                            == Some(u16::from(EXCLUSIVE_VIRTUAL_DISPLAY_SLOT));
+                    let detaching_vid = state.detaching_virtual_display_id;
+                    let was_exclusive = state.exclusive || state.reattach_prev_exclusive;
                     if was_exclusive {
-                        state.mark_exclusive_detached_for_restore();
+                        state.mark_exclusive_detached_for_restore_of(detaching_vid);
                     } else {
                         let _ = state.disable();
                     }
@@ -673,6 +817,7 @@ impl MobileRemoteSession {
                     Some(
                         state
                             .virtual_display_id
+                            .or(state.pre_resize_vid)
                             .unwrap_or(u16::from(EXCLUSIVE_VIRTUAL_DISPLAY_SLOT)),
                     )
                 } else {
@@ -684,7 +829,7 @@ impl MobileRemoteSession {
                 // 绝不向离线物理屏发 switch_display，也不让快拓扑在写入返回前丢失切回；失败则按代次回滚。
                 let prev_state = self.with_adaptive_armed(|state| {
                     let snapshot = state.clone();
-                    state.mark_exclusive_detached_for_restore();
+                    state.mark_exclusive_detached_for_restore_of(Some(vid));
                     snapshot
                 });
                 self.emit_snapshot_changed();

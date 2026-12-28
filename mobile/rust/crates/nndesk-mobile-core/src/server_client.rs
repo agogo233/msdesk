@@ -75,6 +75,39 @@ pub struct ServerHealthDto {
     pub relay_stun_ports: Option<[u16; 2]>,
     #[serde(default)]
     pub relay_quic_cert_pem: Option<String>,
+    #[serde(default)]
+    pub nat_discovery: Option<ServerNatDiscoveryDto>,
+}
+
+/// 移动端镜像服务端 v2 契约；基础设施的同名 DTO 仅在 desktop feature 下可用。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerNatDiscoveryDto {
+    #[serde(default)]
+    pub version: u8,
+    #[serde(default)]
+    pub stun_sites: Vec<ServerStunSiteDto>,
+    #[serde(default)]
+    pub qad: Vec<ServerQadEndpointDto>,
+}
+
+/// 单个 STUN 站点发现元数据（保留 `supports_rfc5780` 能力标记）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerStunSiteDto {
+    #[serde(default)]
+    pub id: String,
+    pub host: String,
+    #[serde(default)]
+    pub ports: [u16; 2],
+    #[serde(default)]
+    pub supports_rfc5780: bool,
+}
+
+/// 单个自建中继 QAD 的公开主机和端口，不等同于服务端绑定端口。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerQadEndpointDto {
+    pub relay_url: String,
+    pub host: String,
+    pub port: u16,
 }
 
 /// 旧版/部分网关可能把未声明的 registration_mode 编码为 null；与缺失字段一样归为 unknown。

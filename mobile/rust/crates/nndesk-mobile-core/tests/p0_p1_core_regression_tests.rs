@@ -522,6 +522,193 @@ fn exclusive_adaptive_virtual_display_handles_headless_ttl_inflight_and_mode_swi
         AdaptiveTopologyAction::SwitchTo(0)
     );
     assert!(!foldable.is_pending() && foldable.virtual_display_id == Some(0));
+
+    // 6. macOS 镜像独占首次挂载 + 原地改分辨率（has_physical = true 且同 ID 虚拟屏尺寸变更）：
+    // 首次挂载时物理屏仍在线，新出现的虚拟屏 23 立即确认；随后原地缩放时旧尺寸拓扑应被忽略，新尺寸拓扑应立即确认 SwitchTo(23) 并清掉 pending_attach。
+    let mut mac_excl = AdaptiveDisplayState::with_previous_display(Some(1));
+    let mut mac_v_old = make_display(23, true);
+    mac_v_old.width = 1448;
+    mac_v_old.height = 1568;
+    let mut mac_v_new = make_display(23, true);
+    mac_v_new.width = 1024;
+    mac_v_new.height = 2400;
+    let mac_phys = make_display(1, false);
+    mac_excl.begin_request(inner_req, Some(1), std::slice::from_ref(&mac_phys));
+    assert_eq!(
+        mac_excl.on_topology(&[mac_phys.clone(), mac_v_old.clone()]),
+        AdaptiveTopologyAction::SwitchTo(23)
+    );
+    assert!(!mac_excl.is_pending() && mac_excl.virtual_display_id == Some(23));
+
+    mac_excl.begin_request(outer_req, Some(23), &[mac_phys.clone(), mac_v_old.clone()]);
+    assert_eq!(
+        mac_excl.on_topology(&[mac_phys.clone(), mac_v_old.clone()]),
+        AdaptiveTopologyAction::None
+    );
+    // 7. 原地改分辨率收到异步拒绝时，恢复已确认的虚拟屏 23 与原请求，并清理 pre_resize 上下文。
+    assert!(mac_excl.on_attach_rejected());
+    assert!(mac_excl.enabled && mac_excl.exclusive && !mac_excl.is_pending());
+    assert_eq!(mac_excl.virtual_display_id, Some(23));
+    assert_eq!(mac_excl.request, Some(inner_req));
+    assert_eq!(mac_excl.pre_resize_dimensions, None);
+
+    // 再次发起原地缩放：中间异常尺寸不得提前确认，仅匹配目标尺寸才确认 SwitchTo(23)。
+    mac_excl.begin_request(outer_req, Some(23), &[mac_phys.clone(), mac_v_old]);
+    let mut mac_v_mid = make_display(23, true);
+    mac_v_mid.width = 1280;
+    mac_v_mid.height = 1280;
+    assert_eq!(
+        mac_excl.on_topology(&[mac_phys.clone(), mac_v_mid]),
+        AdaptiveTopologyAction::None
+    );
+    assert_eq!(
+        mac_excl.on_topology(&[mac_phys.clone(), mac_v_new.clone()]),
+        AdaptiveTopologyAction::SwitchTo(23)
+    );
+    assert!(!mac_excl.is_pending() && mac_excl.virtual_display_id == Some(23));
+
+    // 8. 退出非零 ID 独占屏：物理屏持续在线时，必须等目标虚拟屏 23 真正从拓扑消失后再切回物理屏 1。
+    mac_excl.mark_exclusive_detached_for_restore_of(Some(23));
+    assert!(mac_excl.pending_restore_physical);
+    assert_eq!(
+        mac_excl.on_topology(&[mac_phys.clone(), mac_v_new]),
+        AdaptiveTopologyAction::None
+    );
+    assert!(mac_excl.pending_restore_physical);
+    assert_eq!(
+        mac_excl.on_topology(&[mac_phys]),
+        AdaptiveTopologyAction::SwitchTo(1)
+    );
+    assert!(!mac_excl.pending_restore_physical && !mac_excl.is_pending());
+}
+
+/// 验证独占原地改分辨率在 UI TTL 到期后再次发起缩放并收到拒绝时，仍回滚到最后一个已确认请求。
+#[test]
+fn exclusive_in_place_resize_after_ui_ttl_preserves_confirmed_request_on_reject() {
+    let mut state = AdaptiveDisplayState::with_previous_display(Some(1));
+    let r1 = AdaptiveDisplayRequest {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        exclusive: true,
+    };
+    let r2 = AdaptiveDisplayRequest {
+        width: 2160,
+        height: 2400,
+        refresh_hz: 60,
+        exclusive: true,
+    };
+    let r3 = AdaptiveDisplayRequest {
+        width: 1024,
+        height: 2400,
+        refresh_hz: 60,
+        exclusive: true,
+    };
+    let excl_r1 = make_display(0, true);
+    state.begin_request(r1, Some(1), &[make_display(1, false)]);
+    assert_eq!(
+        state.on_topology(std::slice::from_ref(&excl_r1)),
+        AdaptiveTopologyAction::SwitchTo(0)
+    );
+    assert_eq!(state.virtual_display_id, Some(0));
+    assert_eq!(state.request, Some(r1));
+
+    // 首次原地缩放未确认时 UI TTL 到期，再发起第二次缩放不得用未确认的 r2 覆盖 pre_resize_request。
+    state.begin_request(r2, Some(0), std::slice::from_ref(&excl_r1));
+    assert_eq!(state.virtual_display_id, None);
+    assert_eq!(state.pre_resize_request, Some(r1));
+    let pending_gen = state.pending_generation;
+    assert!(state.expire_pending_ui(pending_gen));
+    assert!(!state.is_pending());
+
+    state.begin_request(r3, Some(0), std::slice::from_ref(&excl_r1));
+    assert_eq!(state.pre_resize_request, Some(r1));
+    assert!(state.on_attach_rejected());
+    assert!(state.enabled && state.exclusive && !state.is_pending());
+    assert_eq!(state.virtual_display_id, Some(0));
+    assert_eq!(state.request, Some(r1));
+    assert_eq!(state.pre_resize_vid, None);
+    assert_eq!(state.pre_resize_request, None);
+}
+
+/// 验证退出独占等待恢复期间卸载被拒可无损恢复独占态与原请求（含在途两段式重挂切换场景），
+/// 且正常拓扑恢复完成时会清空 `restore_prev_request`。
+#[test]
+fn exclusive_detach_rejected_during_restore_restores_state_and_topology_clears_saved_request() {
+    let r1 = AdaptiveDisplayRequest {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        exclusive: true,
+    };
+    let r2_extend = AdaptiveDisplayRequest {
+        width: 2160,
+        height: 2400,
+        refresh_hz: 60,
+        exclusive: false,
+    };
+    let excl_r1 = make_display(0, true);
+    let phys_1 = make_display(1, false);
+
+    // 场景 1：稳态独占屏退出时被宿主拒绝卸载，恢复独占活跃态与 r1。
+    let mut state = AdaptiveDisplayState::with_previous_display(Some(1));
+    state.begin_request(r1, Some(1), std::slice::from_ref(&phys_1));
+    assert_eq!(
+        state.on_topology(std::slice::from_ref(&excl_r1)),
+        AdaptiveTopologyAction::SwitchTo(0)
+    );
+    state.mark_exclusive_detached_for_restore_of(Some(0));
+    assert!(state.pending_restore_physical);
+    assert_eq!(state.restore_prev_request, Some(r1));
+    assert!(state.on_detach_rejected());
+    assert!(state.enabled && state.exclusive && !state.pending_restore_physical);
+    assert_eq!(state.virtual_display_id, Some(0));
+    assert_eq!(state.request, Some(r1));
+    assert_eq!(state.restore_prev_request, None);
+    assert!(!state.is_pending());
+
+    // 场景 2：在途两段式重挂（独占 -> 扩展）期间改为退出独占，随后卸载被拒时优先恢复 reattach_prev_request（r1）并清空重挂回滚元数据。
+    state.begin_reattach(0, r2_extend, Some(0), std::slice::from_ref(&excl_r1));
+    assert!(state.pending_reattach.is_some());
+    state.mark_exclusive_detached_for_restore_of(Some(0));
+    assert_eq!(state.restore_prev_request, Some(r1));
+    assert!(!state.reattach_prev_exclusive && state.reattach_prev_request.is_none());
+    assert!(state.on_detach_rejected());
+    assert!(state.enabled && state.exclusive && !state.pending_restore_physical);
+    assert_eq!(state.pending_reattach, None);
+    assert_eq!(state.virtual_display_id, Some(0));
+    assert_eq!(state.request, Some(r1));
+    assert_eq!(state.restore_prev_request, None);
+    assert!(!state.is_pending());
+
+    // 场景 3：独占原地改分辨率未确认时改为退出独占，随后卸载被拒时优先恢复已确认的 pre_resize_request（r1），而非未确认的 r3_resize。
+    let r3_resize = AdaptiveDisplayRequest {
+        width: 1024,
+        height: 2400,
+        refresh_hz: 60,
+        exclusive: true,
+    };
+    state.begin_request(r3_resize, Some(0), std::slice::from_ref(&excl_r1));
+    assert_eq!(state.virtual_display_id, None);
+    assert_eq!(state.pre_resize_request, Some(r1));
+    state.mark_exclusive_detached_for_restore_of(Some(0));
+    assert_eq!(state.restore_prev_request, Some(r1));
+    assert!(state.on_detach_rejected());
+    assert!(state.enabled && state.exclusive && !state.pending_restore_physical);
+    assert_eq!(state.virtual_display_id, Some(0));
+    assert_eq!(state.request, Some(r1));
+    assert_eq!(state.restore_prev_request, None);
+    assert!(!state.is_pending());
+
+    // 场景 4：正常完成物理屏恢复拓扑时清空 restore_prev_request。
+    state.mark_exclusive_detached_for_restore_of(Some(0));
+    assert_eq!(state.restore_prev_request, Some(r1));
+    assert_eq!(
+        state.on_topology(std::slice::from_ref(&phys_1)),
+        AdaptiveTopologyAction::SwitchTo(1)
+    );
+    assert!(!state.pending_restore_physical && !state.is_pending());
+    assert_eq!(state.restore_prev_request, None);
 }
 
 #[test]
