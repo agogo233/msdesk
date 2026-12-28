@@ -617,9 +617,22 @@ impl SystemVirtualDisplayPort {
     /// 当系统中仅存在唯一一个托管句柄与唯一一个匹配的 IDD 槽位记录，且原设备名因 Windows PnP 重排失效
     /// （如 `DISPLAY84 -> DISPLAY86`）时，若当前系统同样仅存唯一一个非基线、同驱动族的在线虚拟适配器，
     /// 则通过统一事务同步更新底层驱动控制器槽位表、端口内存态、槽位改名别名表、持久化状态与通知队列。
+    ///
+    /// 设计约束：在调用 `enumerate_adapters()` 前先持短锁预检是否存在唯一改名候选，
+    /// 既避免无候选时触发冗余后端枚举，也防止枚举失败提前覆盖调用方对未匹配句柄的 `InvalidState` 报错语义；
+    /// 释放锁后状态可能并发变化，因此枚举后的阶段 1/2/3 校验必须完整保留。
     pub(super) fn rebind_single_renamed_virtual_device_if_unique(
         &self,
     ) -> Result<Option<(String, String)>, InfraError> {
+        let has_unique_candidate = {
+            let g = self.lock_state()?;
+            g.active_handles.len() == 1
+                && g.active_idd_slots.len() == 1
+                && g.conflicting_slot_device().is_none()
+        };
+        if !has_unique_candidate {
+            return Ok(None);
+        }
         let adapters = self.backend.enumerate_adapters()?;
         let active_virtuals: Vec<&_> = adapters
             .iter()
