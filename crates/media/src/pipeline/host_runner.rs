@@ -1524,102 +1524,94 @@ impl HostLoopState {
             crate::capture::win_dxgi_enum::resolve_canonical_device_name_for_id(display_id);
         #[cfg(windows)]
         let pending_rollback = self.pending_switch_rollback_capturer.take();
-        if let Err(err) = self.select_display_for_switch(
-            display_id,
-            #[cfg(windows)]
-            target_device_name.as_deref(),
-        ) {
-            #[cfg(windows)]
-            {
-                let reselect_previous = should_reselect_previous_after_switch_error(
-                    self.capturer.backend_label(),
-                    &err,
-                );
-                let gdi = match self.build_exact_target_gdi_for_switch(
-                    display_id,
-                    target_device_name.as_deref(),
-                    err,
-                ) {
-                    Ok(cap) => cap,
-                    Err(switch_err) => {
-                        if let Some(saved) = pending_rollback {
-                            match self.restore_pending_switch_rollback_capturer(
-                                saved,
-                                previous_display_id,
-                            ) {
-                                Ok(actual_id) => {
-                                    self.active_display_id = actual_id;
-                                    self.active_display_device_name = self
-                                        .capturer
-                                        .active_display_device_name()
-                                        .map(str::to_owned);
-                                    self.shared_active_display_id
-                                        .store(actual_id, Ordering::Release);
-                                }
-                                Err(restore_err) => {
-                                    return Err(self.suspend_after_rollback_restore_failure(
-                                        previous_display_id,
-                                        &format!("切屏至 #{display_id} 失败（{switch_err}）"),
-                                        &restore_err,
-                                    ));
-                                }
+        #[cfg(windows)]
+        if let Err(err) = self.select_display_for_switch(display_id, target_device_name.as_deref())
+        {
+            let reselect_previous =
+                should_reselect_previous_after_switch_error(self.capturer.backend_label(), &err);
+            let gdi = match self.build_exact_target_gdi_for_switch(
+                display_id,
+                target_device_name.as_deref(),
+                err,
+            ) {
+                Ok(cap) => cap,
+                Err(switch_err) => {
+                    if let Some(saved) = pending_rollback {
+                        match self
+                            .restore_pending_switch_rollback_capturer(saved, previous_display_id)
+                        {
+                            Ok(actual_id) => {
+                                self.active_display_id = actual_id;
+                                self.active_display_device_name = self
+                                    .capturer
+                                    .active_display_device_name()
+                                    .map(str::to_owned);
+                                self.shared_active_display_id
+                                    .store(actual_id, Ordering::Release);
                             }
-                        } else if reselect_previous {
-                            let restored = self
-                                .select_display_for_switch(
+                            Err(restore_err) => {
+                                return Err(self.suspend_after_rollback_restore_failure(
+                                    previous_display_id,
+                                    &format!("切屏至 #{display_id} 失败（{switch_err}）"),
+                                    &restore_err,
+                                ));
+                            }
+                        }
+                    } else if reselect_previous {
+                        let restored = self
+                            .select_display_for_switch(
+                                previous_display_id,
+                                previous_device_name.as_deref(),
+                            )
+                            .and_then(|()| {
+                                self.validate_and_resolve_restored_display(
                                     previous_display_id,
                                     previous_device_name.as_deref(),
                                 )
-                                .and_then(|()| {
-                                    self.validate_and_resolve_restored_display(
-                                        previous_display_id,
-                                        previous_device_name.as_deref(),
-                                    )
-                                });
-                            match restored {
-                                Ok(actual_id) => {
-                                    self.active_display_id = actual_id;
-                                    self.active_display_device_name = self
-                                        .capturer
-                                        .active_display_device_name()
-                                        .map(str::to_owned);
-                                    self.shared_active_display_id
-                                        .store(actual_id, Ordering::Release);
-                                }
-                                Err(restore_err) => {
-                                    return Err(self.suspend_after_rollback_restore_failure(
-                                        previous_display_id,
-                                        &format!("切屏至 #{display_id} 失败（{switch_err}）"),
-                                        &restore_err,
-                                    ));
-                                }
+                            });
+                        match restored {
+                            Ok(actual_id) => {
+                                self.active_display_id = actual_id;
+                                self.active_display_device_name = self
+                                    .capturer
+                                    .active_display_device_name()
+                                    .map(str::to_owned);
+                                self.shared_active_display_id
+                                    .store(actual_id, Ordering::Release);
+                            }
+                            Err(restore_err) => {
+                                return Err(self.suspend_after_rollback_restore_failure(
+                                    previous_display_id,
+                                    &format!("切屏至 #{display_id} 失败（{switch_err}）"),
+                                    &restore_err,
+                                ));
                             }
                         }
-                        return Err(switch_err);
                     }
-                };
-                self.capturer = gdi;
-                *self
-                    .capture_backend_label
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = Some("GDI");
-                let epoch = self.cursor_mode.commit_forced_transition(
-                    CursorCaptureMode::Excluded,
-                    self.counters.next_frame_seq.load(Ordering::Acquire).max(1),
-                );
-                self.capture_suspended_after_rollback_failure = false;
-                self.active_display_id = display_id;
-                self.active_display_device_name = self
-                    .capturer
-                    .active_display_device_name()
-                    .map(str::to_owned);
-                self.reset_display_switch_state();
-                self.begin_cursor_epoch(epoch);
-                return Ok(self.active_display_id);
-            }
-            #[cfg(not(windows))]
-            return Err(err);
+                    return Err(switch_err);
+                }
+            };
+            self.capturer = gdi;
+            *self
+                .capture_backend_label
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some("GDI");
+            let epoch = self.cursor_mode.commit_forced_transition(
+                CursorCaptureMode::Excluded,
+                self.counters.next_frame_seq.load(Ordering::Acquire).max(1),
+            );
+            self.capture_suspended_after_rollback_failure = false;
+            self.active_display_id = display_id;
+            self.active_display_device_name = self
+                .capturer
+                .active_display_device_name()
+                .map(str::to_owned);
+            self.reset_display_switch_state();
+            self.begin_cursor_epoch(epoch);
+            return Ok(self.active_display_id);
         }
+        #[cfg(not(windows))]
+        self.select_display_for_switch(display_id)?;
         match capturer_display_confirmed(self.capturer.as_ref(), display_id) {
             Ok(true) => {}
             Ok(false) => {
@@ -1718,22 +1710,12 @@ impl HostLoopState {
             .capturer
             .active_display_device_name()
             .map(str::to_owned);
-        if let Err(err) = self.select_display_for_switch(
-            display_id,
-            #[cfg(windows)]
-            target_device_name,
-        ) {
-            #[cfg(windows)]
-            {
-                let reselect_previous = should_reselect_previous_after_switch_error(
-                    self.capturer.backend_label(),
-                    &err,
-                );
-                let gdi = match self.build_exact_target_gdi_for_switch(
-                    display_id,
-                    target_device_name,
-                    err,
-                ) {
+        #[cfg(windows)]
+        if let Err(err) = self.select_display_for_switch(display_id, target_device_name) {
+            let reselect_previous =
+                should_reselect_previous_after_switch_error(self.capturer.backend_label(), &err);
+            let gdi =
+                match self.build_exact_target_gdi_for_switch(display_id, target_device_name, err) {
                     Ok(cap) => cap,
                     Err(switch_err) => {
                         if reselect_previous {
@@ -1770,26 +1752,25 @@ impl HostLoopState {
                         return Err(switch_err);
                     }
                 };
-                let prev_label = *self
-                    .capture_backend_label
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                let prev_cap = std::mem::replace(&mut self.capturer, gdi);
-                if self.pending_switch_rollback_capturer.is_none() {
-                    self.pending_switch_rollback_capturer = Some(PendingSwitchRollbackCapturer {
-                        capturer: prev_cap,
-                        backend_label: prev_label,
-                        needs_reselect_previous: reselect_previous,
-                        previous_device_name,
-                    });
-                }
-                self.capture_suspended_after_rollback_failure = false;
-                self.reset_display_switch_state();
-                return Ok(display_id);
+            let prev_label = *self
+                .capture_backend_label
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let prev_cap = std::mem::replace(&mut self.capturer, gdi);
+            if self.pending_switch_rollback_capturer.is_none() {
+                self.pending_switch_rollback_capturer = Some(PendingSwitchRollbackCapturer {
+                    capturer: prev_cap,
+                    backend_label: prev_label,
+                    needs_reselect_previous: reselect_previous,
+                    previous_device_name,
+                });
             }
-            #[cfg(not(windows))]
-            return Err(err);
+            self.capture_suspended_after_rollback_failure = false;
+            self.reset_display_switch_state();
+            return Ok(display_id);
         }
+        #[cfg(not(windows))]
+        self.select_display_for_switch(display_id)?;
         self.capture_suspended_after_rollback_failure = false;
         self.reset_display_switch_state();
         Ok(display_id)
