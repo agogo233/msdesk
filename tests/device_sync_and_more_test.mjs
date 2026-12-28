@@ -144,7 +144,7 @@ test("projectAccountDevices 在没有远端主机时仍把本机浏览器放在�
   });
 });
 
-test("projectAccountDevices 折叠已配对桌面主控并保留未配对手机、浏览器和未知主控", () => {
+test("projectAccountDevices 屏蔽所有桌面与未知主控，仅保留本机、手机和浏览器主控", () => {
   const result = projectAccountDevices(
     [
       { endpoint_id: "Host-A", name: "工作站", os: "windows", role: "host", online: true },
@@ -155,6 +155,13 @@ test("projectAccountDevices 折叠已配对桌面主控并保留未配对手机�
         role: "controller",
         client_kind: "desktop",
         host_endpoint_id: "hOsT-a",
+      },
+      {
+        endpoint_id: "legacy-desktop-controller",
+        name: "DESKTOP-L9FG31V",
+        os: "windows",
+        role: "controller",
+        online: false,
       },
       {
         endpoint_id: "mobile-controller",
@@ -176,7 +183,7 @@ test("projectAccountDevices 折叠已配对桌面主控并保留未配对手机�
       {
         endpoint_id: "unknown-controller",
         name: "未知控制端",
-        os: "linux",
+        os: "unknown",
         role: "controller",
         online: false,
       },
@@ -187,12 +194,11 @@ test("projectAccountDevices 折叠已配对桌面主控并保留未配对手机�
   assert.deepEqual(result.devices.map((device) => device.endpoint_id), ["Host-A"]);
   assert.deepEqual(
     result.moreDevices.map((device) => device.endpoint_id),
-    ["local-browser", "mobile-controller", "browser-controller", "unknown-controller"]
+    ["local-browser", "mobile-controller", "browser-controller"]
   );
   assert.equal(result.moreDevices[1].kind_label, "手机主控端");
   assert.equal(result.moreDevices[2].kind_label, "浏览器主控端");
   assert.deepEqual(result.moreDevices[2].controller_endpoint_ids, ["trusted-host"]);
-  assert.equal(result.moreDevices[3].kind_label, "主控端");
 });
 
 test("projectAccountDevices 按 client_kind 优先区分 Windows 浏览器主控端", () => {
@@ -201,6 +207,67 @@ test("projectAccountDevices 按 client_kind 优先区分 Windows 浏览器主控
     { localEndpointId: "local" }
   );
   assert.equal(moreDevices[1].kind_label, "浏览器主控端");
+});
+
+test("projectAccountDevices 折叠绑定云主机或本机的网页与手机主控", () => {
+  const { devices, moreDevices } = projectAccountDevices(
+    [
+      { endpoint_id: " Cloud-HOST ", role: "host", os: "windows" },
+      { endpoint_id: "cloud-web", role: "controller", client_kind: " WeB ", os: "windows", host_endpoint_id: " cLoUd-hOsT " },
+      { endpoint_id: "cloud-mobile", role: "controller", client_kind: "mobile", os: "android", host_endpoint_id: "cloud-host" },
+      { endpoint_id: "local-web", role: "controller", client_kind: "web", os: "windows", host_endpoint_id: " local-ep " },
+      { endpoint_id: "local-mobile", role: "controller", client_kind: "mobile", os: "ios", host_endpoint_id: "LOCAL-EP" },
+      { endpoint_id: "unpaired-web", role: "controller", client_kind: "web", os: "windows", host_endpoint_id: " " },
+      { endpoint_id: "unpaired-mobile", role: "controller", client_kind: "mobile", os: "android" },
+      { endpoint_id: "other-host-web", role: "controller", client_kind: "web", os: "windows", host_endpoint_id: "other-host" },
+    ],
+    { localEndpointId: " LoCaL-Ep " }
+  );
+  assert.deepEqual(devices.map((device) => device.endpoint_id), [" Cloud-HOST "]);
+  assert.deepEqual(
+    moreDevices.map((device) => device.endpoint_id).sort(),
+    [" LoCaL-Ep ", "other-host-web", "unpaired-mobile", "unpaired-web"].sort()
+  );
+
+  const withoutLocalId = projectAccountDevices(
+    [{ endpoint_id: "unpaired", role: "controller", client_kind: "web", host_endpoint_id: " " }],
+    { localEndpointId: " " }
+  );
+  assert.deepEqual(withoutLocalId.moreDevices.map((device) => device.endpoint_id), [" ", "unpaired"]);
+});
+
+test("projectAccountDevices 对旧版 os=web 与显式网页主控使用相同排序级别", () => {
+  for (const [legacyName, explicitName, expected] of [
+    ["Alpha", "Zulu", ["legacy", "explicit"]],
+    ["Zulu", "Alpha", ["explicit", "legacy"]],
+  ]) {
+    const { moreDevices } = projectAccountDevices([
+      { endpoint_id: "legacy", name: legacyName, role: "controller", os: " WeB ", online: true },
+      { endpoint_id: "explicit", name: explicitName, role: "controller", client_kind: " WeB ", os: " WiNdOwS ", online: true },
+    ]);
+    assert.deepEqual(moreDevices.slice(1).map((device) => device.endpoint_id), expected);
+    assert.deepEqual(moreDevices.slice(1).map((device) => device.kind_label), ["浏览器主控端", "浏览器主控端"]);
+  }
+});
+
+test("projectAccountDevices 按桌面端优先级处理冲突的主控类型与平台", () => {
+  const { moreDevices } = projectAccountDevices([
+    { endpoint_id: "web-windows", name: "Beta", role: "controller", client_kind: " WeB ", os: " WiNdOwS ", online: true },
+    { endpoint_id: "desktop-android", name: "Zulu", role: "controller", client_kind: " DeSkToP ", os: " AnDrOiD ", online: true },
+    { endpoint_id: "mobile-web", name: "Alpha", role: "controller", client_kind: " MoBiLe ", os: " WeB ", online: true },
+    { endpoint_id: "web-android", name: "Gamma", role: "controller", client_kind: " WeB ", os: " AnDrOiD ", online: true },
+    { endpoint_id: "offline-mobile", name: "Offline", role: "controller", client_kind: "mobile", os: "ios", online: false },
+  ]);
+  assert.deepEqual(
+    moreDevices.slice(1).map((device) => [device.endpoint_id, device.kind_label]),
+    [
+      ["desktop-android", "手机主控端"],
+      ["mobile-web", "浏览器主控端"],
+      ["web-windows", "浏览器主控端"],
+      ["web-android", "手机浏览器"],
+      ["offline-mobile", "手机主控端"],
+    ]
+  );
 });
 
 test("projectAccountDevices 忽略大小写重复的本机 controller", () => {
@@ -1196,6 +1263,30 @@ function installFakeDom(ids) {
     },
   };
 }
+
+test("更多设备的侧栏提示包含主控类型并兼容缺失类型", () => {
+  const dom = installFakeDom(["sidebar-more-list"]);
+  try {
+    const { moreDevices } = projectAccountDevices(
+      [
+        { endpoint_id: "web-win", name: "Windows 浏览器", role: "controller", client_kind: "web", os: "windows" },
+        { endpoint_id: "web-phone", name: "手机浏览器", role: "controller", client_kind: "web", os: "android" },
+      ],
+      { localEndpointId: "local", localName: "本机测试", localOs: "windows" }
+    );
+    moreDevices.push({ endpoint_id: "legacy", os: "windows" });
+    const state = makeSyncState({ localEndpointId: "local", moreDevices });
+    renderDevices(state);
+    const buttons = dom.elements.get("sidebar-more-list").children;
+    const byKey = Object.fromEntries(buttons.map((button) => [button.dataset.selectionKey, button.title]));
+    assert.equal(byKey[LOCAL_BROWSER_KEY], "本机测试 · 本机 · 浏览器主控端");
+    assert.equal(byKey["web-win"], "Windows 浏览器 · 浏览器主控端");
+    assert.equal(byKey["web-phone"], "手机浏览器 · 手机浏览器");
+    assert.equal(byKey.legacy, "legacy");
+  } finally {
+    dom.restore();
+  }
+});
 
 test("本机浏览器选择跨 EndpointId 初始化保持且切换视图清除更多高亮", async () => {
   await withLocalStorage(async () => {

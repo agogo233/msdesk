@@ -257,6 +257,7 @@ function renderInfoPane(device) {
 
 /**
  * 渲染主机列表、始终可展开的「更多」只读节点列表，以及按选择类型隔离的详情面板。
+ * 侧栏提示保留主控类型，避免相同平台的浏览器与其他设备混淆。
  */
 export function renderDevices(state) {
   const devices = Array.isArray(state.devices) ? state.devices : [];
@@ -357,7 +358,7 @@ export function renderDevices(state) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = `more-device-item${isSelected ? " selected" : ""}${device.online ? "" : " offline"}`;
-      button.title = device.name || endpointId;
+      button.title = [device.name || endpointId, device.kind_label].filter(Boolean).join(" · ");
       button.dataset.selectionKey = selectionKey;
       if (isSelected) button.setAttribute("aria-current", "true");
       const dot = document.createElement("span");
