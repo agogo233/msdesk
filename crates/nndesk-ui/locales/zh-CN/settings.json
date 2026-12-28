@@ -109,7 +109,7 @@
   "settings.host_service.action_start": "启动服务",
   "settings.host_service.action_switch_normal": "切回普通模式",
   "settings.host_service.action_switch_normal_busy": "切换中…",
-  "settings.host_service.desc": "支持息屏唤醒、锁屏界面远程解锁及操作 UAC 管理员窗口",
+  "settings.host_service.desc": "支持息屏唤醒、锁屏界面远程解锁，以及操作任务管理器、UAC 等管理员高权限窗口",
   "settings.host_service.err_invalid_action": "无效的系统服务切换动作",
   "settings.host_service.not_connected_error": "后台系统服务尚未连接",
   "settings.host_service.not_connected_notice": "后台系统服务尚未连接，请稍后重试",

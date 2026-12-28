@@ -704,3 +704,77 @@ async fn failed_virtual_display_attach_reclaims_only_unconfirmed_screen() {
     );
     h.teardown().await;
 }
+
+/// 回归测试（Issue #70）：
+/// 1) `MouseButton(Pressed)` 被 UIPI 拦截后，随后的 `MouseButton(Released)` 与普通 `MouseMove`
+///    均不得清除被控端阻断态或发送 `InputElevationRequired(accepted=true)`，`viewer.uac_warning()` 维持 `true`；
+/// 2) 真实 `MouseButton(Pressed)` 恢复成功时被控端发被动 `InputElevationRequired(accepted=true, detail=None)`，
+///    而主控端仍保持 `viewer.uac_warning()` 粘性可见，防止用户伸手点击横幅途中闪退。
+#[tokio::test]
+async fn uipi_block_ignores_release_and_mouse_move_and_keeps_viewer_banner_sticky_on_passive_recovery()
+ {
+    let h = DesktopLoopbackHarness::start(None, None, AccessMode::FullControl).await;
+
+    // 1. 按下触发 UIPI 拦截 -> 收到 accepted=false，点亮 uac_warning
+    h.simulate_uipi.store(true, Ordering::Release);
+    h.bridge
+        .send_reliable_input(ReliableInputEvent::MouseButton {
+            button: MouseButton::Left,
+            state: KeyState::Pressed,
+            display_id: 0,
+            pos: None,
+        })
+        .expect("uipi press");
+    let blocked_ack = h
+        .wait_for_ack(SystemControlKind::InputElevationRequired)
+        .await;
+    assert!(!blocked_ack.accepted);
+    assert!(h.viewer.uac_warning());
+
+    // 2. 解除模拟阻断后先发送 Released 与普通 MouseMove：两者都绝不能触发恢复 ACK
+    h.simulate_uipi.store(false, Ordering::Release);
+    h.bridge
+        .send_reliable_input(ReliableInputEvent::MouseButton {
+            button: MouseButton::Left,
+            state: KeyState::Released,
+            display_id: 0,
+            pos: None,
+        })
+        .expect("release after block");
+    h.bridge
+        .send_mouse_move(0, 32_768, 32_768)
+        .expect("mouse move after block");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let spurious = h
+        .bridge
+        .poll_system_control_acks()
+        .into_iter()
+        .filter(|a| a.action == SystemControlKind::InputElevationRequired)
+        .collect::<Vec<_>>();
+    assert!(
+        spurious.is_empty(),
+        "Released 与 MouseMove 绝不得发出恢复 ACK：{spurious:?}"
+    );
+    assert!(h.viewer.uac_warning());
+
+    // 3. 真实正向交互（Pressed）恢复成功 -> 被控端发射被动 recovery ACK，但主控端横幅仍保持粘性 true
+    h.bridge
+        .send_reliable_input(ReliableInputEvent::MouseButton {
+            button: MouseButton::Left,
+            state: KeyState::Pressed,
+            display_id: 0,
+            pos: None,
+        })
+        .expect("recovery press");
+    let recovery_ack = h
+        .wait_for_ack(SystemControlKind::InputElevationRequired)
+        .await;
+    assert!(recovery_ack.accepted);
+    assert!(recovery_ack.detail.is_none());
+    assert!(
+        h.viewer.uac_warning(),
+        "被动恢复探测不得自动撤掉主控端 uac_warning 横幅"
+    );
+
+    h.teardown().await;
+}

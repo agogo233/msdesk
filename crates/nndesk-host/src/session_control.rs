@@ -30,7 +30,8 @@ use std::{
 };
 
 use nndesk_application::{
-    CodecCapabilities, ControlMessage, HostSessionOrchestrator, ShutdownDeadline,
+    CodecCapabilities, ControlMessage, HostSessionOrchestrator, InputUipiBlockTracker,
+    ShutdownDeadline, is_uipi_recovery_candidate_reliable_event,
     ports::{
         media::{AudioPlayer, EncoderConfig, InputInjector},
         system::HostPowerControlPort,
@@ -108,7 +109,7 @@ pub(crate) struct ControlRxArgs {
     pub(crate) reclaim_notify: CancellationToken,
     pub(crate) voice_op_lock: Arc<AsyncMutex<()>>,
     pub(crate) runner_op_lock: Arc<AsyncMutex<()>>,
-    pub(crate) input_uipi_blocked: Arc<AtomicBool>,
+    pub(crate) input_uipi_blocked: Arc<InputUipiBlockTracker>,
     /// 启动时主屏媒体运行器的可恢复编码故障监听接收端（由控制任务立即接管）。
     pub(crate) primary_recovery_rx: Option<nndesk_media::HostEncoderRecoveryReceiver>,
 }
@@ -167,7 +168,7 @@ pub(crate) struct ControlContext {
     /// 恢复候选耗尽后可观测终态。
     pub(crate) primary_recovery_exhausted: Arc<AtomicBool>,
     pub(crate) voice_op_lock: Arc<AsyncMutex<()>>,
-    pub(crate) input_uipi_blocked: Arc<AtomicBool>,
+    pub(crate) input_uipi_blocked: Arc<InputUipiBlockTracker>,
 }
 
 impl From<ControlRxArgs> for ControlContext {
@@ -428,8 +429,15 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 ControlMessage::InputReliable(ref ev)
                     if !matches!(ev, nndesk_protocol::ReliableInputEvent::ReleaseAllModifiers)
             );
+            let is_uipi_recovery_candidate = matches!(
+                msg,
+                ControlMessage::InputReliable(ref ev)
+                    if is_uipi_recovery_candidate_reliable_event(ev)
+            );
             let mut media_profile_transaction = None;
             let mut explicit_display_switch_revision = None;
+            let mut input_attempt_seq = None;
+            let mut input_dispatched = false;
             let handle_res = match &msg {
                 ControlMessage::UpdateProfile(profile) => ctx
                     .orchestrator
@@ -446,8 +454,16 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                     .authorize_hardware_codec_change(ctx.session_id, *enabled),
                 _ => {
                     let mut inj = ctx.injector.lock().unwrap_or_else(|p| p.into_inner());
-                    ctx.orchestrator
-                        .handle_control_message(ctx.session_id, &msg, &mut **inj)
+                    if is_interactive_input_msg {
+                        input_attempt_seq = Some(ctx.input_uipi_blocked.begin_attempt());
+                    }
+                    let res =
+                        ctx.orchestrator
+                            .handle_control_message(ctx.session_id, &msg, &mut **inj);
+                    if is_interactive_input_msg {
+                        input_dispatched = inj.take_last_input_dispatched();
+                    }
+                    res
                 }
             };
             if let Err(err) = handle_res {
@@ -455,7 +471,8 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 if is_interactive_input_msg
                     && ctx.granted_mode == AccessMode::FullControl
                     && matches!(err, nndesk_application::AppError::PermissionDenied(_))
-                    && !ctx.input_uipi_blocked.swap(true, Ordering::AcqRel)
+                    && let Some(attempt_seq) = input_attempt_seq
+                    && ctx.input_uipi_blocked.record_blocked(attempt_seq)
                 {
                     enqueue_system_control_ack(
                         &ctx.peer,
@@ -513,7 +530,11 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 }
                 continue;
             }
-            if is_interactive_input_msg && ctx.input_uipi_blocked.swap(false, Ordering::AcqRel) {
+            if is_uipi_recovery_candidate
+                && input_dispatched
+                && let Some(attempt_seq) = input_attempt_seq
+                && ctx.input_uipi_blocked.record_recovered(attempt_seq)
+            {
                 enqueue_system_control_ack(
                     &ctx.peer,
                     &ctx.webrtc_slot,

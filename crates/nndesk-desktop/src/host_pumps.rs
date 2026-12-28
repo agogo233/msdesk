@@ -50,7 +50,7 @@ use std::{
 
 use crossbeam_channel::bounded;
 use nndesk_application::{
-    AppError, ControlMessage, HostSessionRecord,
+    AppError, ControlMessage, HostSessionRecord, InputUipiBlockTracker,
     ports::{
         media::{AudioPlayer, EncoderConfig, InputInjector},
         transport::PeerTransport,
@@ -475,7 +475,7 @@ pub async fn spawn_session_pumps(
         );
     }
 
-    let input_uipi_blocked = Arc::new(AtomicBool::new(false));
+    let input_uipi_blocked = Arc::new(InputUipiBlockTracker::new());
     let local_clip_shelf = Arc::new(VirtualClipboardShelf::new());
     let clip_gate = Arc::new(clip_bulk::ClipGate::new(
         clipboard_sync.load(Ordering::SeqCst),

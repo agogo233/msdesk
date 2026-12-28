@@ -109,7 +109,7 @@
   "settings.host_service.action_start": "Start Service",
   "settings.host_service.action_switch_normal": "Switch to Standard Mode",
   "settings.host_service.action_switch_normal_busy": "Switching…",
-  "settings.host_service.desc": "Enables wake support, lock-screen unlock, and elevated UAC prompt control",
+  "settings.host_service.desc": "Enables wake support, lock-screen unlock, and control of elevated admin windows (e.g., Task Manager, UAC prompts)",
   "settings.host_service.err_invalid_action": "Invalid host service action",
   "settings.host_service.not_connected_error": "Host service is not connected",
   "settings.host_service.not_connected_notice": "Host service is not connected yet. Please try again shortly.",

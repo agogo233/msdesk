@@ -93,9 +93,9 @@ pub use control_center_quality::{
     settle_pending_quality_codec_change_with_context,
 };
 pub use control_center_security::{
-    HostAudioSwitchGate, evaluate_host_audio_switch_gates,
-    evaluate_host_audio_switch_gates_with_confirmation, format_privacy_mode_hint,
-    restore_host_audio_switch_disabled,
+    HostAudioSwitchGate, RemoteElevationActionGate, evaluate_host_audio_switch_gates,
+    evaluate_host_audio_switch_gates_with_confirmation, evaluate_remote_elevation_action_gate,
+    format_privacy_mode_hint, restore_host_audio_switch_disabled,
 };
 pub use display_resolution_model::{
     DisplayResolutionMode, OTHER_RESOLUTIONS_FLYOUT_WIDTH_PX, PendingResolutionTransition,

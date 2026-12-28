@@ -52,7 +52,7 @@ pub use console::{
 };
 pub use file_transfer::FileTransferView;
 pub use session::{
-    HostAudioSwitchGate, RemoteSessionView,
+    HostAudioSwitchGate, RemoteElevationActionGate, RemoteSessionView,
     capabilities::{
         AckOutcome, BannerTone, ControlCapabilityDecision, SessionFeature, SystemControlAckTracker,
         TrackedSystemControlAck, evaluate_feature_capability, localize_permission_label,
@@ -64,6 +64,7 @@ pub use session::{
         resolve_os_input_lock_plan, resolve_window_input_lock_toggle,
     },
     evaluate_host_audio_switch_gates, evaluate_host_audio_switch_gates_with_confirmation,
+    evaluate_remote_elevation_action_gate,
     fullscreen_hud::{FULLSCREEN_INITIAL_REVEAL_DURATION, FullscreenHudState},
     input_bridge::{
         InputBridge, KeyDispatchOutcome, LOCAL_CAPTURE_KEY_CONTEXT, LocalShortcutAction,

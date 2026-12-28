@@ -19,6 +19,61 @@ use crate::{
     theme::ThemeTokens,
 };
 
+/// 控制中心「安全」分页「启用高权限控制」常驻按钮的可用性门控结果。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RemoteElevationActionGate {
+    pub enabled: bool,
+    /// 不可用时的 i18n 键名（区分未串流、仅观看、非 Windows 远端与请求在途四态）。
+    pub disabled_reason: Option<&'static str>,
+}
+
+impl RemoteElevationActionGate {
+    /// 将禁用原因键解析为当前语言的提示文案（保留字面量 `t(...)` 调用以通过词典孤儿键审计）。
+    pub fn localized_disabled_reason(&self) -> Option<&'static str> {
+        match self.disabled_reason? {
+            "session.control_center.sec_elevation_not_streaming" => Some(crate::i18n::t(
+                "session.control_center.sec_elevation_not_streaming",
+            )),
+            "session.control_center.sec_elevation_view_only" => Some(crate::i18n::t(
+                "session.control_center.sec_elevation_view_only",
+            )),
+            "session.control_center.sec_elevation_unsupported_os" => Some(crate::i18n::t(
+                "session.control_center.sec_elevation_unsupported_os",
+            )),
+            "session.control_center.sec_elevation_pending_toast" => Some(crate::i18n::t(
+                "session.control_center.sec_elevation_pending_toast",
+            )),
+            other => Some(crate::i18n::t(other)),
+        }
+    }
+}
+
+/// 统一计算「启用高权限控制」常驻入口可用性：
+/// - 仅在已串流、完全控制、远端为 Windows（或尚未上报 OS 的旧端）且无在途提权请求时可操作；
+/// - 返回结构化 i18n 键名，便于外置回归测试与 UI 禁用提示共用同一真值源。
+pub fn evaluate_remote_elevation_action_gate(
+    streaming: bool,
+    full_control: bool,
+    remote_os: Option<DeviceOs>,
+    pending: bool,
+) -> RemoteElevationActionGate {
+    let disabled_reason = if !streaming {
+        Some("session.control_center.sec_elevation_not_streaming")
+    } else if !full_control {
+        Some("session.control_center.sec_elevation_view_only")
+    } else if !matches!(remote_os, Some(DeviceOs::Windows) | None) {
+        Some("session.control_center.sec_elevation_unsupported_os")
+    } else if pending {
+        Some("session.control_center.sec_elevation_pending_toast")
+    } else {
+        None
+    };
+    RemoteElevationActionGate {
+        enabled: disabled_reason.is_none(),
+        disabled_reason,
+    }
+}
+
 /// 远端扬声器静音与「断开后恢复远端声音设置」开关的统一门控结果。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostAudioSwitchGate {
@@ -478,27 +533,71 @@ pub(crate) fn render_security_tab(
         .disabled_reason
         .clone()
         .unwrap_or_else(|| crate::i18n::t("session.actions.cad_unsupported").to_owned());
+    let elevation_pending = view.uipi_elevation.is_pending();
+    let elevation_gate = evaluate_remote_elevation_action_gate(
+        view.is_streaming(),
+        view.effective_access_mode() == AccessMode::FullControl,
+        view.snapshot.remote_os,
+        elevation_pending,
+    );
+    let elevation_enabled = elevation_gate.enabled;
+    let elevation_reason = elevation_gate
+        .localized_disabled_reason()
+        .unwrap_or("")
+        .to_owned();
+    let elevation_label = if elevation_pending {
+        crate::i18n::t("session.overlays.requesting_ellipsis")
+    } else {
+        crate::i18n::t("session.overlays.uipi_elevation_action")
+    };
     let cad_card = apple_group_card(theme)
         .child(apple_section_header(
             theme,
             crate::i18n::t("session.control_center.sec_cad_header"),
             Some(SharedString::from(cad_sc)),
         ))
-        .child(apple_action_button(
-            "cc-sec-cad",
-            Some(IconName::Shield),
-            crate::i18n::t("session.control_center.sec_send_cad"),
-            false,
-            !cad_cap.enabled,
-            theme,
-            cx.listener(move |view, _, window, cx| {
-                if cad_cap.enabled {
-                    view.send_ctrl_alt_del(Some(window), cx);
-                } else {
-                    view.show_banner_with_tone(BannerTone::Info, cad_reason.clone(), cx);
-                }
-            }),
-        ));
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(apple_action_button(
+                    "cc-sec-cad",
+                    Some(IconName::Shield),
+                    crate::i18n::t("session.control_center.sec_send_cad"),
+                    false,
+                    !cad_cap.enabled,
+                    theme,
+                    cx.listener(move |view, _, window, cx| {
+                        if cad_cap.enabled {
+                            view.send_ctrl_alt_del(Some(window), cx);
+                        } else {
+                            view.show_banner_with_tone(BannerTone::Info, cad_reason.clone(), cx);
+                        }
+                    }),
+                ))
+                .child(apple_action_button(
+                    "cc-sec-request-elevation",
+                    Some(IconName::Shield),
+                    elevation_label,
+                    false,
+                    !elevation_enabled,
+                    theme,
+                    cx.listener(move |view, _, window, cx| {
+                        if elevation_enabled {
+                            view.close_control_center_with_focus(window, cx);
+                            view.request_remote_input_elevation(window, cx);
+                        } else {
+                            view.show_banner_with_tone(
+                                BannerTone::Info,
+                                elevation_reason.clone(),
+                                cx,
+                            );
+                        }
+                    }),
+                )),
+        );
 
     div()
         .flex()
