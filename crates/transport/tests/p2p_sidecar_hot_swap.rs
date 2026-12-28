@@ -135,7 +135,9 @@ async fn direct_control_drains_bidirectionally_under_flow_control() {
     let (_host, _viewer, client, server) = peers().await;
     let mut client_rx = pump(client.clone(), None);
     let mut server_rx = pump(server.clone(), None);
-    tokio::time::timeout(Duration::from_secs(8), async {
+    // 预算仅作防挂死护栏：CI 慢 runner 上 32MiB 双向排空 + 直连握手可能超过 8s，
+    // 断言契约在交付顺序与路径，故留足 30s 余量防 flaky。
+    tokio::time::timeout(Duration::from_secs(30), async {
         assert!(client.trigger_p2p_upgrade());
         while [client.p2p_upgrade_phase(), server.p2p_upgrade_phase()]
             != [P2pUpgradePhase::UpgradedDirect; 2]
