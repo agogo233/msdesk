@@ -26,9 +26,9 @@
 
 - **容器化开箱部署**：`ghcr.io/agogo233/msdesk-server` 提供 `linux/amd64` 单架构镜像（仅 `latest` 标签），固定非 root 用户/组 `10001:10001`，内置 `--healthcheck`、持久化 `/data` 卷，并提供单域名自动 HTTPS 的 Compose + Caddy 覆盖方案。
 - **账号与安全加固**：`Argon2id v19` 密码哈希、随机 32 字节 `nnds_` Bearer Token（仅落盘 `BLAKE3` 摘要并自动定期回收过期/吊销会话）、命名空间隔离与 IPv6 `/64` 归并的登录/注册防爆破限流（注册重名 `409` 前置校验免扣配额）、`open / closed / invite` 注册模式、可信反向代理 CIDR 白名单（`--trusted-proxy`）与受控 CORS（`--cors-allow-origin`）。
-- **多端设备簿与跨端免密信任**：内置 SQLite（bundled WAL + 外键 + schema v2 自动迁移），同时支持桌面受控主机（`role = "host"`）与移动端/浏览器主控设备（`role = "controller"`）；基于 `heartbeat_ttl` 判定在线状态、严格隔离跨账号访问，下发 `controller_endpoint_ids` 实现 `nnDesk`、`nnDesk Web` 与 `nnDesk Mobile` 同账号免密信任，并防止占位名称或短哈希覆盖真实主机名。
+- **多端设备簿与跨端免密信任**：内置 SQLite（bundled WAL + 外键 + schema v3 自动迁移），同时支持桌面受控主机（`role = "host"`）与移动端/浏览器主控设备（`role = "controller"`）；基于 `heartbeat_ttl` 判定在线状态、严格隔离跨账号访问，实现服务端权威命名、持久解绑墓碑（防旧客户端心跳复活）、WoL 端口持久化与主机删除级联清理关联桌面主控，并下发 `controller_endpoint_ids` 实现 `nnDesk`、`nnDesk Web` 与 `nnDesk Mobile` 同账号免密信任。
 - **同源 Web 托管与 `/relay` 代理网关**：通过 `--web-dir` 在 `/web/` 直接托管 [**nnDesk Web**](https://github.com/kongweiguang/nndesk-web) 静态 WASM 包（附严格安全头、`ETag / 304` 与防错配缓存控制），同时在主端口同源反代 `/relay` HTTP 与 WebSocket 流量并清洗伪造反代头，单域名单端口即可 HTTPS 开箱运行。
-- **内置 Iroh 1.5 中继与 QAD 证书热轮换**：同时提供 HTTP/WebSocket `/relay`（默认 TCP `:18443`）与 QUIC/UDP 地址发现（`UDP :19000`），协助跨 NAT 客户端完成 P2P 打洞与加密中继兜底；支持自动签发、`0600` 原子落盘并在线热轮换 QAD 证书，客户端按 PEM 证书固定校验。
+- **内置 Iroh 1.5 中继、双端口 STUN 与 QAD 证书热轮换**：同时提供 HTTP/WebSocket `/relay`（默认 TCP `:18443`）、QUIC/UDP 地址发现（`UDP :19000`）与内置双端口 STUN（`UDP :19001` / `:19002`，基础模式规范返回 RFC 5780 `420`，支持通过 `--stun-alt-ip` 启用可选 4-socket 完整 RFC 5780 模式），协助跨 NAT 客户端完成 P2P 打洞与加密中继兜底；支持自动签发、`0600` 原子落盘并在线热轮换 QAD 证书，客户端按 PEM 证书固定校验。
 - **端到端零信任边界**：远程桌面的画面、音频、键鼠、终端与文件全程由客户端通过 Iroh QUIC（TLS 1.3）端到端加密，服务端与中继层**无法解密**任何内容。
 
 > 客户端只需填入服务端地址，即可通过 `GET /api/v1/health` 自动发现 `relay_url`、`relay_quic_port` 与固定证书 `relay_quic_cert_pem`。完整接口契约见 [docs/api.md](docs/api.md)。
@@ -202,6 +202,7 @@ session_ttl_secs = 2592000
 - `NNDESK_SERVER_EXTRA_STUN_SITES`
 - `NNDESK_SERVER_STUN_BIND`
 - `NNDESK_SERVER_STUN_ALT_BIND`
+- `NNDESK_SERVER_STUN_ALT_IP`
 - `NNDESK_SERVER_DISABLE_EMBEDDED_STUN`
 - `NNDESK_SERVER_DISABLE_EMBEDDED_RELAY`
 - `NNDESK_SERVER_DISABLE_RELAY_QUIC`
