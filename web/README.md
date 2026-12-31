@@ -66,7 +66,7 @@ nndesk-server --web-dir ./nndesk-web-v0.1.32
 #### Prerequisites
 
 - Clone sibling core repository `../nndesk` (provides shared `nndesk-domain` and `nndesk-protocol` crates)
-- Rust toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml) (`1.98.1`, with `wasm32-unknown-unknown` target)
+- Rust toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml) (`1.100.0`, with `wasm32-unknown-unknown` target)
 - `wasm-bindgen-cli` `0.2.130` (strictly matching `Cargo.toml`)
 - Node.js 20+ (for frontend unit tests)
 

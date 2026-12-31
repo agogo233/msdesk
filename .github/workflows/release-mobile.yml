@@ -341,7 +341,7 @@ jobs:
           set -euo pipefail
           xcodebuild -version
           swift --version
-          # 在 rust/ 目录下运行以确保 rustup 读取 rust-toolchain.toml 锁定的 1.98.1 工具链。
+          # 在 rust/ 目录下运行以确保 rustup 读取 rust-toolchain.toml 锁定的 1.100.0 工具链。
           cd mobile/rust
           bash ../ios/scripts/build_xcframework_macos.sh --release
 

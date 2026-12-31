@@ -66,7 +66,7 @@ nndesk-server --web-dir ./nndesk-web-v0.1.32
 #### 前置要求
 
 - 同级目录检出配套核心仓库 `../nndesk`（提供 `nndesk-domain` 与 `nndesk-protocol` 共享协议 crate）
-- 安装 [rust-toolchain.toml](rust-toolchain.toml) 锁定的 Rust 工具链（`1.98.1`，含 `wasm32-unknown-unknown` 目标）
+- 安装 [rust-toolchain.toml](rust-toolchain.toml) 锁定的 Rust 工具链（`1.100.0`，含 `wasm32-unknown-unknown` 目标）
 - `wasm-bindgen-cli` `0.2.130`（与 `Cargo.toml` 锁定版本严格一致）
 - Node.js 20+（用于运行前端单元测试）
 

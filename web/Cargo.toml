@@ -10,7 +10,7 @@
 name = "nndesk-web"
 version = "0.1.32"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 authors = ["kongweiguang"]
 license = "GPL-3.0-or-later"
 repository = "https://github.com/agogo233/msdesk.git"
