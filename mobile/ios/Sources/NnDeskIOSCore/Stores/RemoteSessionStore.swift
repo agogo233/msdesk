@@ -45,6 +45,8 @@ public final class RemoteSessionStore {
     public internal(set) var isRetryingVideoRecovery: Bool = false
     /// 被控端高权限系统服务已就绪并触发平滑移交重连过渡标记。
     public internal(set) var serviceTakeoverReconnecting: Bool = false
+    /// 最近一次握手因会话槽位占用被拒绝时收到的结构化冲突详情（非 `.failed` 态自动清空）。
+    public internal(set) var takeoverConflict: SessionTakeoverConflictInfo?
     /// 最近一次从远端电脑同步到达的剪贴板文本。
     public internal(set) var lastRemoteClipboardText: String?
     /// 最近一次针对当前远控会话执行的 1.5s 无感白话链路诊断报告。
@@ -149,6 +151,7 @@ public final class RemoteSessionStore {
         inputElevationRequired = false
         inputElevationInFlight = false
         serviceTakeoverReconnecting = false
+        takeoverConflict = nil
         linkDiagnosis = nil
         isDiagnosingLink = false
         linkDiagnosisError = nil
@@ -158,7 +161,10 @@ public final class RemoteSessionStore {
         windowFitResizeDebounceTask = nil
         lastSyncedWindowFitSizePt = nil
         credentialFailure = onConnectionFailure
-        lastConnectRequest = req
+        // 持久化的重连参数始终清零 forceTakeover，确保普通重连绝不隐式抢占其他设备会话。
+        var persistedReq = req
+        persistedReq.forceTakeover = false
+        lastConnectRequest = persistedReq
         videoRenderer.reset()
         snapshot = SessionSnapshot(
             phase: .connecting,
@@ -284,10 +290,23 @@ public final class RemoteSessionStore {
             }
             onConnectionFailure?(error)
             let reason = LiveRustTypeMappers.describeError(error)
+            takeoverConflict = LiveRustTypeMappers.extractTakeoverConflict(error)
             snapshot.phase = .failed
             snapshot.lastError = reason
             return false
         }
+    }
+
+    /// 经用户在冲突弹窗显式确认后，以单次 `forceTakeover = true` 重新建连。
+    public func reconnectWithTakeover() async {
+        guard snapshot.phase == .failed,
+              takeoverConflict?.takeoverAllowed == true,
+              var req = lastConnectRequest
+        else { return }
+        resetCursorForNewGeneration()
+        teardownTerminalClient()
+        req.forceTakeover = true
+        _ = await connect(req, onConnectionFailure: credentialFailure)
     }
 
     /// 重新连接当前远控会话（终态自动走完整新建链，非终态带 `connectGeneration` 守卫原地重连）。
@@ -338,6 +357,7 @@ public final class RemoteSessionStore {
         inputElevationRequired = false
         inputElevationInFlight = false
         serviceTakeoverReconnecting = false
+        takeoverConflict = nil
         linkDiagnosis = nil
         isDiagnosingLink = false
         linkDiagnosisError = nil
@@ -389,7 +409,11 @@ public final class RemoteSessionStore {
         )
     }
 
-    /// 同步内核确认的鉴权方法，确保全新重连不会重新推断或再次尝试已失败的 PIN。
+    /// 合并内核推送的会话快照并同步已确认的鉴权方法，确保全新重连不会重新推断或再次尝试已失败的 PIN。
+    ///
+    /// 设计原因与约束：仅当当前已处于 `.failed` 且新快照仍为 `.failed` 时保留 `takeoverConflict`，
+    /// 防止同一连接代次排队的迟到 `.failed` 快照误清刚刚展示的接管冲突详情；切至其他任意阶段一律置为 `nil`
+    /// （`connect` 与 `disconnect` 已显式清零）。
     func applyIncomingSnapshot(_ next: SessionSnapshot) {
         let previousPhase = snapshot.phase
         let sizeChanged = next.videoWidth != snapshot.videoWidth || next.videoHeight != snapshot.videoHeight
@@ -401,6 +425,9 @@ public final class RemoteSessionStore {
             request.authKind = sanitized.authKind
             request.allowUnattendedFallback = false
             lastConnectRequest = request
+        }
+        if !(sanitized.phase == .failed && snapshot.phase == .failed) {
+            takeoverConflict = nil
         }
         snapshot = sanitized
         if sanitized.phase == .closed || sanitized.phase == .failed {
