@@ -26,7 +26,7 @@ Deploy the static bundle directly on [**nnDesk Server**](https://github.com/kong
 
 ## Screenshots
 
-![nnDesk Web light console: minimal topbar with Theme, Account & Settings, clean sidebar with Quick Connect & My Devices, Apple HIG Device Command Card, and 2x2 quick tools](docs/assets/readme/console-light.png)
+![nnDesk Web light console: minimal topbar with Theme, Account & Settings, sidebar with My Devices & collapsible More group, Apple HIG Device Command Card, host management (favorite/rename/WoL/delete), and 2x2 quick tools](docs/assets/readme/console-light.png)
 
 <details>
 <summary>View more screenshots (Dark Console / Quick Connect)</summary>
@@ -41,11 +41,11 @@ Deploy the static bundle directly on [**nnDesk Server**](https://github.com/kong
 
 ## Key Highlights
 
-- **Apple HIG Workbench Aligned with nnDesk Desktop**: 40px brand topbar with `[Theme][Account][Settings]` toggle-back, clean 228px sidebar (`Quick Connect` + collapsible `My Devices` with original geometric OS badges), Device Command Card + `2×2` quick tools grid, `356px` 3-tab segmented Control Center (`Quality / View / Tools` with `1–3` / `←` / `→` shortcuts and pinned footer), and bottom-right dual-column frosted HUD aligned with zero overlap.
+- **Apple HIG Workbench Aligned with nnDesk Desktop**: 40px brand topbar with `[Theme][Account][Settings]` toggle-back, clean 228px sidebar (`Quick Connect`, collapsible `My Devices` with original geometric OS badges, and a collapsible read-only `More` group for local browser &amp; mobile/web controller info), Device Command Card + `2×2` quick tools grid with **server-first host management** (rename, favorite, WoL config, delete) and **narrow-viewport responsiveness**, `356px` 3-tab segmented Control Center (`Quality / View / Tools` with `1–3` / `←` / `→` shortcuts and pinned footer), and bottom-right dual-column frosted HUD aligned with zero overlap.
 - **Zero-Install Static Bundle &amp; Atomic Cache Hygiene**: Pure static HTML / ES Modules / CSS + WASM hosted directly by `nndesk-server --web-dir`. Content-hash build IDs atomically bind the Service Worker (`sw.js`) and WASM binary (`?v=<BUILD_ID>`) so upgrades never mix stale JS glue with new WASM.
 - **Scheme B Hybrid Transport &amp; Link Diagnostics**: Connects immediately through encrypted Iroh 1.5 QUIC over same-origin `/relay`, races background **WebRTC P2P** upgrade for zero-relay direct media/input/bulk transport, and falls back seamlessly on disconnect. Includes a 5-step non-disruptive link probe and 8-branch plain-language diagnosis with one-click Clash/Surge rule export.
-- **WebCodecs Hardware Decode, Popout Windows &amp; 64 KiB Streaming Files**: Supports reversible **HEVC / H.264** WebCodecs hardware decoding with 3-tier self-healing, `48 kHz` Opus WebAudio playback, 1:1 detached system popup windows (bypassing background-tab rAF throttling) &amp; Document Picture-in-Picture, multi-display switching, pinyin-searchable remote app launcher, and constant-memory (`< 4 MiB`) **64 KiB** streaming uploads/downloads with incremental `BLAKE3` verification.
-- **End-to-End Security &amp; Zero Stuck Keys**: Generates a local Ed25519 controller identity (`EndpointId`), supports same-account passwordless trust (`role = "controller"`) and temporary 6-digit PINs, revokes controller trust + rotates local identity on sign-out, isolates local popovers/drawers from remote key capture, and symmetrically releases all modifiers and mouse buttons on blur/display switch.
+- **WebCodecs Hardware Decode, Popout Windows &amp; 64 KiB Streaming Files**: Supports reversible **HEVC / H.264** WebCodecs hardware decoding with 3-tier self-healing, `48 kHz` Opus WebAudio playback, single-owner lossless cursor sync, 1:1 detached system popup windows (bypassing background-tab rAF throttling) &amp; Document Picture-in-Picture, multi-display switching, pinyin-searchable remote app launcher, and constant-memory (`< 4 MiB`) **64 KiB** streaming uploads/downloads (`AcceptWithPath` compatible with incremental `BLAKE3` verification).
+- **End-to-End Security, Cross-Tab Session Arbitration &amp; Zero Stuck Keys**: Generates a local Ed25519 controller identity (`EndpointId`), supports same-account passwordless trust (`role = "controller"`), 6-digit unattended/temporary PIN negotiation, registration-policy awareness with `429` cooldown countdowns, **Web Locks** serialized cross-tab session ownership with 30s polling recovery, and automatic trust revocation + key rotation on sign-out. Isolates local popovers/drawers from remote key capture and symmetrically releases all modifiers and mouse buttons on blur/display switch.
 
 ## Quick Start
 
@@ -55,8 +55,8 @@ Deploy the static bundle directly on [**nnDesk Server**](https://github.com/kong
 2. Extract and pass the directory to [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server):
 
 ```bash
-tar -xzf nndesk-web-v0.1.12-dist.tar.gz
-nndesk-server --web-dir ./nndesk-web-v0.1.12
+tar -xzf nndesk-web-v0.1.32-dist.tar.gz
+nndesk-server --web-dir ./nndesk-web-v0.1.32
 ```
 
 3. Open `https://<your-server>/web/` in any modern Chromium/WebCodecs-capable browser (or `http://localhost:21116/web/` locally).
