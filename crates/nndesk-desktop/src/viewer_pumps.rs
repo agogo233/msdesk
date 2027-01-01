@@ -290,7 +290,6 @@ pub(crate) async fn start_viewer_pipelines(
                         primary_gate.mark_wire_gap();
                     }
                 }
-                }
                 bytes_video.fetch_add(incoming.payload.len() as u64, Ordering::Relaxed);
                 update_frame_encode_timing(&incoming, &enc_timing_video, &clock_video);
             }
