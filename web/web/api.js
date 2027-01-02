@@ -8,13 +8,16 @@ import {
   normalizeDeviceRecord,
 } from "./api_http.js";
 import { normalizeServerBase, saveAuthSession } from "./api_session.js";
+import { detectPlatformOs } from "./transport.js";
 
 // 保持既有 api.js 导出面不变，具体实现按存储、HTTP 和登出职责拆分，避免循环依赖。
 export {
   AUTH_SESSION_KEY,
   AUTH_SESSION_LOCK_NAME,
+  BROWSER_IDENTITY_STORAGE_KEY,
   clearAuthSessionIfMatching,
   clearAuthSessionIfMatchingLocked,
+  clearBrowserIdentityKey,
   commitAuthSessionCore,
   commitAuthSessionIfUnchanged,
   loadAuthSession,
@@ -43,7 +46,9 @@ export function loadServerSettings() {
     customIceUser: "",
     customIceCredential: "",
     theme: "system",
+    macWheelPercent: 75,
     swapCtrlCmd: true,
+    textMode: false,
   };
   try {
     const raw = localStorage.getItem(SERVER_CFG_KEY);
@@ -126,15 +131,28 @@ export function sanitizeRelayUrlsForPage(
   const sameOriginRelay = parsedPage ? `${parsedPage.origin}/relay` : "";
   const defaultRelay = resolveDefaultRelayUrl(serverUrl, customRelayUrl);
 
-  const preferred = [];
-  const fallback = [];
-  const seen = new Set();
+  const preferred = new Map();
+  const fallback = new Map();
+  // 只有页面和配置的服务器是已知网关。第三方中继的不同路径可能是独立服务。
+  const gatewayRoots = new Map();
+  for (const site of [parsedPage, parsedServer]) {
+    if (!site || site.origin === "null") continue;
+    const root = site.origin + "/";
+    for (const suffix of ["", "relay", "relay/"]) gatewayRoots.set(root + suffix, root);
+  }
+  const advertisedRoots = new Set();
 
-  const pushUnique = (bucket, urlStr) => {
-    const clean = String(urlStr || "").trim();
-    if (!clean || seen.has(clean)) return;
-    seen.add(clean);
-    bucket.push(clean);
+  // 按浏览器规范化的完整地址去重，保留非默认端口和查询参数。设备通告根地址时
+  // 只替换对应网关的值，Map 的插入顺序保持不变。
+  const pushUnique = (bucket, url, href = url) => {
+    const root = gatewayRoots.get(href);
+    const key = root ?? href;
+    if (href === root && !advertisedRoots.has(root)) {
+      advertisedRoots.add(root);
+      bucket.set(root, url);
+    } else if (!bucket.has(key)) {
+      bucket.set(key, url);
+    }
   };
 
   const candidates = [];
@@ -154,12 +172,8 @@ export function sanitizeRelayUrlsForPage(
       continue;
     }
     const hostLoopback = isLoopbackHostname(parsed.hostname);
-    // 远端页面绝不拨号不可达的 127.0.0.1 中继（对应 server-guard P2-2 客户端兜底）
-    if (hostLoopback && parsedPage && !pageIsLoopback) {
-      if (defaultRelay) pushUnique(preferred, defaultRelay);
-      if (sameOriginRelay) pushUnique(preferred, sameOriginRelay);
-      continue;
-    }
+    // 默认地址和本站网关已列入候选，不能在此绕过它们各自的协议及环回检查。
+    if (hostLoopback && parsedPage && !pageIsLoopback) continue;
     if (isHttpsPage && parsed.protocol === "http:") {
       const sameAsPage = parsedPage && parsed.hostname === parsedPage.hostname;
       const sameAsServer = parsedServer && parsed.hostname === parsedServer.hostname;
@@ -168,16 +182,16 @@ export function sanitizeRelayUrlsForPage(
       } else if (sameAsServer && parsedServer?.protocol === "https:") {
         pushUnique(preferred, `${parsedServer.origin}/relay`);
       } else if (hostLoopback) {
-        pushUnique(fallback, clean);
+        pushUnique(fallback, clean, parsed.href);
       }
       // 其他跨主机明文 http:// 在 HTTPS 页面必遭 Mixed Content 拒绝，直接剔除
       continue;
     }
-    if (parsed.protocol === "https:") pushUnique(preferred, clean);
-    else if (parsed.protocol === "http:") pushUnique(fallback, clean);
+    if (parsed.protocol === "https:") pushUnique(preferred, clean, parsed.href);
+    else if (parsed.protocol === "http:") pushUnique(fallback, clean, parsed.href);
   }
 
-  return [...preferred, ...fallback];
+  return [...preferred.values(), ...fallback.values()];
 }
 
 /**
@@ -241,7 +255,7 @@ export function normalizeRegistrationMode(raw) {
 export async function probeServerHealth(baseUrl) {
   const t0 = performance.now();
   const data = await apiFetch(baseUrl, "/api/v1/health");
-  const embeddedRelay = data?.embedded_relay_enabled ?? data?.relay_enabled;
+  const embeddedRelay = data?.embedded_relay_enabled;
   const relayUrl = typeof data?.relay_url === "string" ? data.relay_url.trim() : "";
   return {
     ...data,
@@ -348,12 +362,7 @@ export {
  * 该浏览器的 `endpoint_id` 写入 `controller_endpoint_ids` 信任白名单。
  */
 export async function registerDevice(baseUrl, token, endpointId, deviceName, relayUrl, { signal } = {}) {
-  const ua = navigator.userAgent || "";
-  let os = "linux";
-  if (/iPhone|iPad/i.test(ua)) os = "ios";
-  else if (/Android/i.test(ua)) os = "android";
-  else if (/Mac OS X|Macintosh/i.test(ua)) os = "macos";
-  else if (/Windows/i.test(ua)) os = "windows";
+  const os = detectPlatformOs();
 
   const data = await apiFetch(baseUrl, "/api/v1/devices/register", {
     method: "POST",
@@ -372,9 +381,6 @@ export async function registerDevice(baseUrl, token, endpointId, deviceName, rel
   return normalizeDeviceRecord(data);
 }
 
-/** 兼容既有调用名：注册浏览器主控节点并返回解析后的服务端记录或 null。 */
-export const registerBrowserController = registerDevice;
-
 /**
  * 续期浏览器主控节点在线心跳（`POST /api/v1/devices/heartbeat`），返回解析后的服务端记录或 null。
  */
@@ -390,9 +396,6 @@ export async function heartbeatDevice(baseUrl, token, endpointId, relayUrl, { si
   });
   return normalizeDeviceRecord(data);
 }
-
-/** 兼容既有调用名：续期心跳并返回解析后的服务端记录或 null。 */
-export const heartbeatBrowserController = heartbeatDevice;
 
 /**
  * 将 Windows 原始设备名（如 `\\.\DISPLAY1`）与显示器型号规整为易读中文标签（如 `显示器 1 · PHL 279P1`）。

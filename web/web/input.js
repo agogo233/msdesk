@@ -15,6 +15,7 @@ import {
   isEditableLocalControl,
   pointerToUnitCoord,
 } from "./input_ime.js";
+import { readWheelDelta, WheelInput } from "./wheel.js";
 
 export { buildModifierBits, getContainedCanvasRect, pointerToUnitCoord };
 
@@ -25,6 +26,7 @@ export class RemoteInputController {
   constructor(opts) {
     Object.assign(this, opts);
     this.mouseSeq = 1;
+    this.wheel = new WheelInput(this);
     this.isComposing = false;
     this.lastPhysicalKeyAt = 0;
     this.latchedMods = 0;
@@ -88,6 +90,7 @@ export class RemoteInputController {
    * 主动释放全部按住的鼠标按键并发送 `ReleaseAllModifiers`，彻底杜绝远端卡键/卡拖拽。
    */
   releaseAllModifiers() {
+    this.wheel.reset();
     this.stopMomentum();
     this.activeTouchPointers.clear();
     this.activeTouchId = null;
@@ -413,13 +416,7 @@ export class RemoteInputController {
 
     canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
-      if (this.isViewOnly()) return;
-      const transport = this.getTransport();
-      if (!transport?.wasm) return;
-      const scale = e.deltaMode === 1 ? 40 : 1.5;
-      const dx = Math.max(-1200, Math.min(1200, Math.round(-e.deltaX * scale)));
-      const dy = Math.max(-1200, Math.min(1200, Math.round(-e.deltaY * scale)));
-      if (dx !== 0 || dy !== 0) transport.sendControlBytes(transport.wasm.wasm_encode_mouse_wheel(dx, dy, true));
+      this.wheel.send(readWheelDelta(e));
     }, { passive: false, signal: this.ac.signal });
 
     canvas.addEventListener("dragover", (e) => {

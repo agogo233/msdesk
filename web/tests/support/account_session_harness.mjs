@@ -184,6 +184,12 @@ function createFakeElement(tagName = "div") {
       html = String(value ?? "");
       if (!html) element.children = [];
     },
+    replaceChildren(...nodes) {
+      html = "";
+      element.children = nodes.map((node) =>
+        typeof node === "string" ? { tagName: "#text", textContent: node } : node
+      );
+    },
     classList: {
       add: (token) => classes.add(token),
       remove: (token) => classes.delete(token),
@@ -408,7 +414,6 @@ export function makeState(overrides = {}) {
       serverUrl: "https://desk.example",
       user: { username: "alice" },
     },
-    authGeneration: 0,
     sessionGeneration: 0,
     mutationVersion: 0,
     devices: [],

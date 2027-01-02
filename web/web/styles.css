@@ -109,6 +109,11 @@ button, input, select { font-family: inherit; font-size: var(--text-sm); color: 
 .action-row { display: flex; gap: 8px; align-items: center; }
 .check-row { display: flex; align-items: center; gap: 8px; height: 34px; cursor: pointer; }
 
+.relay-preferences { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 20px; margin-top: 8px; }
+.relay-preferences.check-row, .relay-preferences .check-row { font-size: var(--text-xs); gap: 6px; min-height: 28px; height: auto; }
+.relay-preferences small { color: var(--muted); font-size: inherit; }
+.relay-preferences input { accent-color: var(--accent); flex: 0 0 auto; }
+
 /* 主控制台布局（40px 顶栏 + 228px 纯净左侧导航 + Apple HIG 精密工作台） */
 .app-shell { display: flex; flex-direction: column; width: 100%; height: 100%; }
 .console-header {
@@ -285,7 +290,7 @@ button, input, select { font-family: inherit; font-size: var(--text-sm); color: 
 .tool-card-arrow { color: var(--subtle); font-size: 16px; flex-shrink: 0; }
 
 /* 快速连接命令条、最近胶囊与能力清单 */
-.assist-bar { display: grid; grid-template-columns: 1fr 146px auto; gap: 8px; align-items: center; }
+.assist-bar { display: grid; grid-template-columns: 1fr 168px auto; gap: 8px; align-items: center; }
 .chip-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
 .chip {
   display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 6px 0 10px;
@@ -345,8 +350,22 @@ button, input, select { font-family: inherit; font-size: var(--text-sm); color: 
 .sig-bars.connecting i { background: var(--subtle); }
 .ctrl-trigger.active { background: var(--selected); border-color: var(--accent); color: var(--accent); }
 
-.stage-wrap { flex: 1; min-height: 0; position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center; background: var(--stage-bg); }
+.stage-wrap { flex: 1; min-height: 0; position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center; background: var(--stage-bg); touch-action: none; }
 .remote-canvas { max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; outline: none; touch-action: none; display: block; }
+.pixel-viewport { position: absolute; inset: 0; overflow: hidden; display: flex; }
+.pixel-viewport.native-pixels { overflow: auto; overscroll-behavior: contain; }
+.native-pixels .remote-canvas { flex: none; margin: auto; max-width: none; max-height: none; }
+.pixel-tools {
+  position: absolute; left: 12px; bottom: 18px; z-index: 5; display: flex; align-items: center;
+  color: var(--hud-fg); background: var(--hud-bg); border: 1px solid var(--hud-border);
+  backdrop-filter: blur(10px); border-radius: var(--radius-panel); font-size: var(--text-xs); user-select: none;
+}
+#pixel-pan { cursor: grab; touch-action: none; padding: 11px; }
+#pixel-pan:active { cursor: grabbing; }
+#pixel-fit { font: inherit; color: inherit; background: transparent; border: 0; padding: 11px; cursor: pointer; }
+#pixel-pan:not([hidden]) + #pixel-fit { border-left: 1px solid var(--hud-border); }
+#pixel-fit:hover { text-decoration: underline; }
+@media (max-width: 520px) { .pixel-tools { bottom: auto; top: 10px; } }
 .ime-proxy { position: fixed; left: -9999px; top: 0; width: 2px; height: 2px; opacity: 0; pointer-events: none; }
 
 /* 右下角双列磨砂性能遥测 HUD（稳固锚定 right:12px bottom:18px，与控制中心零重叠） */
@@ -400,6 +419,11 @@ button, input, select { font-family: inherit; font-size: var(--text-sm); color: 
 
 .cc-body { flex: 1; min-height: 0; overflow-y: auto; padding: 10px; }
 .cc-pane { display: flex; flex-direction: column; gap: 8px; }
+.cc-stream {
+  display: flex; align-items: center; justify-content: space-between; gap: 4px; flex-wrap: wrap;
+  padding: 2px 4px; color: var(--muted); font-size: var(--text-xs);
+}
+.cc-stream .mono { font-size: 11px; color: var(--fg); }
 .cc-card { padding: 9px 10px; border-radius: 8px; background: var(--surface-subtle); border: 1px solid var(--border); }
 .cc-section-head { display: flex; align-items: center; justify-content: space-between; font-size: var(--text-xs); font-weight: 500; color: var(--muted); margin-bottom: 7px; }
 .cc-meta { font-size: 11px; color: var(--subtle); font-weight: 400; }
@@ -534,3 +558,12 @@ button, input, select { font-family: inherit; font-size: var(--text-sm); color: 
   .modal-actions > .btn { flex: 1 1 auto; }
   .device-manage-actions { grid-template-columns: 1fr; }
 }
+
+.m-0 { margin: 0; }
+.mt-8 { margin-top: 8px; }
+.mt-14 { margin-top: 14px; }
+.mb-12 { margin-bottom: 12px; }
+.gap-4 { gap: 4px; }
+.flex-wrap { flex-wrap: wrap; }
+.fw-600 { font-weight: 600; }
+.cursor-pointer { cursor: pointer; }

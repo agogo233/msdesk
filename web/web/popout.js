@@ -10,6 +10,7 @@
 import { applyCursorToCanvas, normalizeCursorCss } from "./cursor.js";
 import { buildModifierBits, pointerToUnitCoord } from "./input.js";
 import { detectBrowserOs } from "./transport.js";
+import { readWheelDelta, WheelInput } from "./wheel.js";
 
 /** frameSeq 0 也是有效线缆序号；只有缺失值才不允许确认。 */
 function hasFrameSeq(frameSeq) {
@@ -39,6 +40,7 @@ export class SessionPopoutManager {
     getHostName,
     getActiveDisplayId,
     getRemoteOs,
+    getMacWheelPercent,
     getTransport,
     isViewOnly,
     shouldSwapCtrlCmd,
@@ -52,6 +54,8 @@ export class SessionPopoutManager {
     this.getHostName = getHostName;
     this.getActiveDisplayId = getActiveDisplayId || (() => 0);
     this.getRemoteOs = getRemoteOs;
+    this.getMacWheelPercent = getMacWheelPercent;
+    this.popupWheel = new WheelInput(this);
     this.getTransport = getTransport;
     this.isViewOnly = isViewOnly || (() => false);
     this.shouldSwapCtrlCmd = shouldSwapCtrlCmd || (() => true);
@@ -206,6 +210,7 @@ export class SessionPopoutManager {
     if (!win) return false;
 
     this.popupWin = win;
+    this.popupWheel.reset();
     if (this.popupPollTimer) clearInterval(this.popupPollTimer);
     this.popupPollTimer = setInterval(() => {
       if (!this.popupWin || this.popupWin.closed) {
@@ -295,11 +300,13 @@ export class SessionPopoutManager {
    */
   bindPipInput(pip, canvas) {
     const localOs = detectBrowserOs();
+    const wheel = new WheelInput(this);
     const pressedButtons = new Set();
     let mouseSeq = 1;
     let lastCoord = { x: 0.5, y: 0.5 };
 
     const releasePipInputs = () => {
+      wheel.reset();
       const transport = this.getTransport();
       const disp = this.getActiveDisplayId();
       for (const btn of Array.from(pressedButtons)) {
@@ -364,13 +371,7 @@ export class SessionPopoutManager {
       "wheel",
       (e) => {
         e.preventDefault();
-        if (this.isViewOnly()) return;
-        const transport = this.getTransport();
-        if (!transport?.wasm) return;
-        const s = e.deltaMode === 1 ? 40 : 1.5;
-        const dx = Math.max(-1200, Math.min(1200, Math.round(-e.deltaX * s)));
-        const dy = Math.max(-1200, Math.min(1200, Math.round(-e.deltaY * s)));
-        if (dx !== 0 || dy !== 0) transport.sendControlBytes(transport.wasm.wasm_encode_mouse_wheel(dx, dy, true));
+        wheel.send(readWheelDelta(e));
       },
       { passive: false }
     );
@@ -433,7 +434,7 @@ export class SessionPopoutManager {
    * 处理 `popup.html` 发回主页面的输入、快捷键、剪贴板、收回指令与文件拖拽上传（严格受 `isViewOnly` 门控）。
    */
   handlePopupMessage(ev) {
-    if (ev.origin !== window.location.origin) return;
+    if (ev.origin !== window.location.origin || !this.popupWin || ev.source !== this.popupWin) return;
     const msg = ev.data;
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "nndesk_frame_presented") {
@@ -454,6 +455,7 @@ export class SessionPopoutManager {
       return;
     }
     if (msg.type === "popup_release_mods") {
+      this.popupWheel.reset();
       transport.sendControlBytes(wasm.wasm_encode_release_modifiers());
       return;
     }
@@ -466,7 +468,10 @@ export class SessionPopoutManager {
       return;
     }
     // 以下所有输入与文件写操作一律受「仅观看模式」强门禁拦截
-    if (this.isViewOnly()) return;
+    if (this.isViewOnly()) {
+      this.popupWheel.reset();
+      return;
+    }
 
     if (msg.type === "popup_mouse_move") {
       transport.sendDatagramBytes(
@@ -477,7 +482,7 @@ export class SessionPopoutManager {
         wasm.wasm_encode_mouse_button(msg.button, msg.pressed, msg.displayId, msg.x, msg.y)
       );
     } else if (msg.type === "popup_wheel") {
-      transport.sendControlBytes(wasm.wasm_encode_mouse_wheel(msg.dx, msg.dy, true));
+      this.popupWheel.send(msg);
     } else if (msg.type === "popup_clipboard_text" && typeof msg.text === "string") {
       this.onPopupClipboardText?.(msg.text);
     } else if (msg.type === "popup_key") {

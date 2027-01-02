@@ -1,28 +1,29 @@
 // @author kongweiguang
 // 账号设备投影、分型选择与只读主控端列表/详情渲染。
 
-import { LOCAL_BROWSER_KEY, formatLocalTimestamp, projectAccountDevices } from "./device_projection.js";
-import { detectBrowserClientName, detectBrowserOs } from "./transport.js";
+import {
+  LOCAL_BROWSER_KEY,
+  formatLocalTimestamp,
+  isAuthoritativeLocalBrowserName,
+  projectAccountDevices,
+} from "./device_projection.js";
+import { detectBrowserClientName, detectPlatformOs } from "./transport.js";
 import { createOsBadgeElement, formatOsName } from "./ui_icons.js";
 
+export { isAuthoritativeLocalBrowserName };
+
 const LOCAL_BROWSER_NAME_STORAGE_KEY = "nndesk_web_local_browser_name_v1";
-const LOCAL_BROWSER_PLACEHOLDER_NAMES = new Set([
-  "",
-  "当前浏览器",
-  "本机",
-  "本机浏览器",
-  "未知设备",
-  "未命名设备",
-  "windows 设备",
-  "macos 设备",
-  "linux 设备",
-  "nndesk",
-  "nndesk web",
-  "nndesk-host",
-  "browser",
-]);
 
 const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
+
+/** 安全填充在线/离线状态徽章，避免通过 `innerHTML` 拼接 HTML 片段。 */
+function renderStatusBadge(el, online) {
+  if (!el) return;
+  el.className = `status-badge${online ? " online" : ""}`;
+  const dot = document.createElement("span");
+  dot.className = `dot${online ? " online" : ""}`;
+  el.replaceChildren(dot, online ? "在线" : "离线");
+}
 
 /** 读取已持久化的本机浏览器名称；无本地存储或未设置时返回空串。 */
 export function readPersistedLocalBrowserName() {
@@ -44,15 +45,6 @@ export function persistLocalBrowserName(name) {
     }
   } catch {}
   return clean;
-}
-
-/** 判断服务端返回的本机名称是否可作为权威名称覆盖本地缓存。 */
-export function isAuthoritativeLocalBrowserName(raw) {
-  const clean = String(raw ?? "").trim();
-  if (!clean) return false;
-  if (LOCAL_BROWSER_PLACEHOLDER_NAMES.has(clean.toLowerCase())) return false;
-  if (/^[0-9a-f]{32,}$/i.test(clean)) return false;
-  return true;
 }
 
 /** 本机浏览器展示名：优先复用本地持久化名称，默认回退浏览器探测名。 */
@@ -116,16 +108,10 @@ export function selectedMoreDevice(state) {
  * 构造本机浏览器只读行；保持退出登录和零主机状态下「更多」仍可访问。
  */
 export function localBrowserDevice(state) {
-  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
-  const localOs = /iPhone|iPad/i.test(ua)
-    ? "ios"
-    : /Android/i.test(ua)
-      ? "android"
-      : detectBrowserOs();
   return projectAccountDevices([], {
     localEndpointId: state?.localEndpointId || "",
     localName: localBrowserDisplayName(),
-    localOs,
+    localOs: detectPlatformOs(),
   }).moreDevices[0];
 }
 
@@ -223,19 +209,14 @@ function controllerPlatformName(os) {
 function renderInfoPane(device) {
   const osSlot = $("dev-info-os-slot");
   if (osSlot) {
-    osSlot.innerHTML = "";
     const platformBadge = document.createElement("span");
     platformBadge.className = "device-info-platform-badge";
     platformBadge.textContent = controllerPlatformName(device.os);
-    osSlot.appendChild(platformBadge);
+    osSlot.replaceChildren(platformBadge);
   }
   if ($("dev-info-title")) $("dev-info-title").textContent = device.name || device.endpoint_id || "主控端";
   if ($("dev-info-role-badge")) $("dev-info-role-badge").textContent = device.is_local ? "本机" : "主控端";
-  const statusBadge = $("dev-info-status-badge");
-  if (statusBadge) {
-    statusBadge.className = `status-badge${device.online ? " online" : ""}`;
-    statusBadge.innerHTML = `<span class="dot${device.online ? " online" : ""}"></span>${device.online ? "在线" : "离线"}`;
-  }
+  renderStatusBadge($("dev-info-status-badge"), Boolean(device.online));
   if ($("dev-info-platform")) $("dev-info-platform").textContent = controllerPlatformName(device.os);
   if ($("dev-info-kind")) $("dev-info-kind").textContent = device.kind_label || "主控端";
   if ($("dev-info-online")) $("dev-info-online").textContent = device.online ? "在线" : "离线";
@@ -246,7 +227,7 @@ function renderInfoPane(device) {
   if ($("dev-info-last-seen")) {
     $("dev-info-last-seen").textContent = device.last_seen_at ? formatLocalTimestamp(device.last_seen_at) : "";
   }
-  const relayInfo = device.relay_url || device.relay_info || "";
+  const relayInfo = device.relay_url || "";
   const relayRow = $("dev-info-relay-row");
   if (relayRow) relayRow.hidden = !relayInfo;
   if ($("dev-info-relay")) {
@@ -289,7 +270,7 @@ export function renderDevices(state) {
   if (countEl) countEl.textContent = `${onlineCount}/${devices.length}`;
 
   if (listEl) {
-    listEl.innerHTML = "";
+    listEl.replaceChildren();
     listEl.hidden = Boolean(state.devicesCollapsed);
     if (!state.auth?.token) {
       const button = document.createElement("button");
@@ -349,7 +330,7 @@ export function renderDevices(state) {
   if (moreToggle) moreToggle.setAttribute("aria-expanded", String(!state.moreCollapsed));
   $("more-chevron")?.classList.toggle("collapsed", Boolean(state.moreCollapsed));
   if (moreList) {
-    moreList.innerHTML = "";
+    moreList.replaceChildren();
     moreList.hidden = Boolean(state.moreCollapsed);
     for (const device of state.moreDevices) {
       const endpointId = String(device.endpoint_id ?? "");
@@ -426,14 +407,10 @@ export function renderDevices(state) {
   if (workbench) workbench.hidden = false;
   const osSlot = $("dev-os-slot");
   if (osSlot) {
-    osSlot.innerHTML = "";
-    osSlot.appendChild(createOsBadgeElement(selectedHost.os, Boolean(selectedHost.online), "lg"));
+    osSlot.replaceChildren(createOsBadgeElement(selectedHost.os, Boolean(selectedHost.online), "lg"));
   }
   if ($("dev-title")) $("dev-title").textContent = selectedHost.name || selectedHost.endpoint_id.slice(0, 12);
-  if ($("dev-status-badge")) {
-    $("dev-status-badge").className = `status-badge${selectedHost.online ? " online" : ""}`;
-    $("dev-status-badge").innerHTML = `<span class="dot${selectedHost.online ? " online" : ""}"></span>${selectedHost.online ? "在线" : "离线"}`;
-  }
+  renderStatusBadge($("dev-status-badge"), Boolean(selectedHost.online));
   const shortEndpointId = `${selectedHost.endpoint_id.slice(0, 14)}…`;
   if ($("dev-summary")) {
     $("dev-summary").textContent = `${formatOsName(selectedHost.os)} · 同账号 Ed25519 免密信任 · ${shortEndpointId}`;

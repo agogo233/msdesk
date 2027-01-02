@@ -16,9 +16,11 @@ use crate::codec::{
     encode_release_all_modifiers_frame, encode_telemetry_ping_datagram, encode_unicode_text_frame,
     evaluate_web_diagnosis, evaluate_web_local_diagnosis, parse_video_header,
 };
+use crate::control_projection::control_message_to_js;
 use crate::keymap_hid::{build_key_event, parse_device_os};
-use crate::session::load_or_create_browser_secret_hex;
-use crate::session_auth::control_message_to_js;
+use crate::session::{
+    IDENTITY_KEY_STORAGE, clear_browser_secret_hex, load_or_create_browser_secret_hex,
+};
 use crate::ticket::{
     WebShareTicket, generate_secret_key_hex, parse_assist_share_input,
     public_endpoint_id_from_secret,
@@ -43,6 +45,18 @@ pub fn get_or_create_browser_identity() -> Result<JsValue, JsValue> {
     let _ = Reflect::set(&obj, &"secret_key_hex".into(), &secret_key_hex.into());
     let _ = Reflect::set(&obj, &"endpoint_id".into(), &endpoint_id.into());
     Ok(obj.into())
+}
+
+/// 返回浏览器持久化 Ed25519 私钥的 `localStorage` 键名（单点真值，供前端登出与测试复用）。
+#[wasm_bindgen]
+pub fn wasm_browser_identity_storage_key() -> String {
+    IDENTITY_KEY_STORAGE.to_owned()
+}
+
+/// 清除浏览器本地持久化的 Ed25519 私钥（登出轮换身份的 WASM 单点入口）。
+#[wasm_bindgen]
+pub fn wasm_clear_browser_identity() {
+    clear_browser_secret_hex();
 }
 
 /// 生成新的 32 字节 Ed25519 私钥十六进制串。
@@ -84,7 +98,7 @@ pub fn wasm_encode_control_msg(msg_js: JsValue) -> Result<Uint8Array, JsValue> {
 #[wasm_bindgen]
 pub fn wasm_decode_control_frame(framed: &[u8]) -> Result<JsValue, JsValue> {
     match decode_control_frame_tolerant(framed).map_err(js_err)? {
-        // 与 Iroh 共用同一转换器，CursorShape/CursorState 的 u64 不会在 WebRTC 路径丢失。
+        // 与 Iroh 共用同一转换器，CursorPresentationChanged/CursorState 的 u64 不会在 WebRTC 路径丢失。
         Some(msg) => control_message_to_js(&msg).map_err(js_err),
         None => Ok(JsValue::UNDEFINED),
     }

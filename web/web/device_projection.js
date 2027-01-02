@@ -4,6 +4,32 @@
 /** 本机浏览器在「更多」列表中的稳定逻辑键，用于 WASM EndpointId 初始化前后保持选择。 */
 export const LOCAL_BROWSER_KEY = "__local_browser__";
 
+/** 服务端返回的本机浏览器占位名集合（单点真值，供投影与设置页共用）。 */
+export const LOCAL_BROWSER_PLACEHOLDER_NAMES = new Set([
+  "",
+  "当前浏览器",
+  "本机",
+  "本机浏览器",
+  "未知设备",
+  "未命名设备",
+  "windows 设备",
+  "macos 设备",
+  "linux 设备",
+  "nndesk",
+  "nndesk web",
+  "nndesk-host",
+  "browser",
+]);
+
+/** 判断服务端返回的本机名称是否可作为权威名称覆盖本地缓存或占位名。 */
+export function isAuthoritativeLocalBrowserName(raw) {
+  const clean = String(raw ?? "").trim();
+  if (!clean) return false;
+  if (LOCAL_BROWSER_PLACEHOLDER_NAMES.has(clean.toLowerCase())) return false;
+  if (/^[0-9a-f]{32,}$/i.test(clean)) return false;
+  return true;
+}
+
 /** 将服务端 ISO/RFC3339 时间格式化为本地 `YYYY-MM-DD HH:mm`，无法解析时保留原文。 */
 export function formatLocalTimestamp(raw) {
   if (raw === null || raw === undefined) return "";
@@ -83,22 +109,7 @@ export function projectAccountDevices(rawDevices, { localEndpointId = "", localN
     const matchesLocal = Boolean(localKey) && key === localKey;
     if (matchesLocal) {
       const serverName = String(controller.name ?? "").trim();
-      const placeholderNames = new Set([
-        "",
-        "当前浏览器",
-        "本机",
-        "本机浏览器",
-        "未知设备",
-        "未命名设备",
-        "windows 设备",
-        "macos 设备",
-        "linux 设备",
-        "nndesk",
-        "nndesk web",
-        "nndesk-host",
-        "browser",
-      ]);
-      if (serverName && !placeholderNames.has(serverName.toLowerCase())) localDevice.name = serverName;
+      if (isAuthoritativeLocalBrowserName(serverName)) localDevice.name = serverName;
       if (controller.last_seen_at !== undefined) localDevice.last_seen_at = controller.last_seen_at;
       if (controller.relay_url !== undefined) localDevice.relay_url = controller.relay_url;
       if (controller.online !== undefined) localDevice.online = Boolean(controller.online);

@@ -1,6 +1,7 @@
 // @author kongweiguang
-// 远端光标所有权策略与形状渲染器：现代呈现/状态事件和旧版 Shape/后端推断共用同一套单光标决策，
-// 支持按 `shape_id` 有界缓存、超过浏览器 128px 上限时等比缩放热点，并同步至弹出窗与画中画。
+// 远端光标所有权策略与形状渲染器：基于现代 CursorPresentationChanged / CursorState 事件
+// 实现单一光标互斥决策，支持按 `shape_id` 有界缓存、超过浏览器 128px 上限时等比缩放热点，
+// 并同步至弹出窗与画中画。
 
 const MAX_CSS_CURSOR_DIM = 128;
 const MAX_CURSOR_CACHE_ENTRIES = 32;
@@ -44,26 +45,6 @@ function supportsCursorPresentation(featureBits) {
   return (protocolBigInt(featureBits) & BigInt(FEAT_CURSOR_PRESENTATION)) !== 0n;
 }
 
-/**
- * 与领域层 `CursorBackendCapabilities::legacy_capture_mode_for_backend` 保持一致。
- * 未知标签返回 `null`，不得擅自获得内嵌或独立形状能力。
- */
-export function legacyCaptureModeForBackend(label) {
-  switch (String(label ?? "").trim()) {
-    case "SCK":
-    case "PipeWire":
-      return "Embedded";
-    case "DXGI":
-    case "X11":
-      return "Separate";
-    case "GDI":
-    case "Stub":
-      return "Excluded";
-    default:
-      return null;
-  }
-}
-
 /** 只允许策略产生的 `none`、`auto` 或自定义 `url(...)`，旧 `default` 统一归一为 `auto`。 */
 export function normalizeCursorCss(css) {
   if (css === "none" || css === "auto") return css;
@@ -96,7 +77,7 @@ function cursorScopeIdentity(update) {
   return { displayId, generation };
 }
 
-/** 校验并规范化现代 CursorBitmap 或旧版 CursorShape，拒绝畸形像素长度。 */
+/** 校验并规范化现代 CursorBitmap，拒绝畸形像素长度。 */
 function normalizedShape(update) {
   const bitmap = update?.shape ?? update?.active_shape ??
     (update?.width !== undefined ? update : null);
@@ -235,7 +216,7 @@ export class RemoteCursorRenderer {
  * 单连接、单活跃显示器的光标所有权状态机。
  *
  * 设计原因：内嵌视频、原生指针和自定义形状必须互斥；现代事件按 Scope/epoch/sequence
- * 隔离，旧版事件只在未协商现代能力时生效，切屏与重连则清空所有可能产生幽灵光标的状态。
+ * 隔离，切屏与重连则清空所有可能产生幽灵光标的状态。
  */
 export class CursorOwnershipPolicy {
   constructor(renderer = new RemoteCursorRenderer()) {
@@ -243,7 +224,6 @@ export class CursorOwnershipPolicy {
     this.activeDisplayId = 0;
     this.peerKey = null;
     this.presentationSupported = false;
-    this.legacyCaptureMode = null;
     this.configured = false;
     this.pendingMessages = [];
     this.lastPresentedFrameSeq = 0n;
@@ -252,7 +232,7 @@ export class CursorOwnershipPolicy {
 
   /** 清空当前流状态，保留连接级能力；形状缓存不允许跨显示器或绑定代次复用。 */
   clearStream() {
-    this.captureMode = this.presentationSupported ? null : this.legacyCaptureMode;
+    this.captureMode = null;
     this.effectiveMode = null;
     this.visible = null;
     this.activeShapeId = null;
@@ -272,7 +252,6 @@ export class CursorOwnershipPolicy {
     this.activeDisplayId = 0;
     this.peerKey = null;
     this.presentationSupported = false;
-    this.legacyCaptureMode = null;
     this.configured = false;
     this.pendingMessages = [];
     this.lastPresentedFrameSeq = 0n;
@@ -281,7 +260,7 @@ export class CursorOwnershipPolicy {
   }
 
   /**
-   * 应用握手或运行期 PeerCapabilitiesExt；现代能力明确存在时禁用旧后端猜测。
+   * 应用握手或运行期 PeerCapabilitiesExt，仅信任显式协商的现代光标呈现能力位。
    */
   setPeerCapabilities(ext, options = {}, canvas = null) {
     const displayId = protocolNumber(options.displayId, this.activeDisplayId);
@@ -289,12 +268,7 @@ export class CursorOwnershipPolicy {
       ?? ext?.cursor_presentation_supported
       ?? supportsCursorPresentation(ext?.feature_bits);
     const label = ext?.capture_backend_label ?? ext?.capture_backend ?? "";
-    const legacyMode = options.legacyCaptureMode !== undefined
-      ? options.legacyCaptureMode
-      : ext?.legacy_capture_mode !== undefined
-        ? ext.legacy_capture_mode
-        : supported ? null : legacyCaptureModeForBackend(label);
-    const peerKey = JSON.stringify([supported, label, legacyMode]);
+    const peerKey = JSON.stringify([Boolean(supported), label]);
     if (this.configured && peerKey === this.peerKey && displayId === this.activeDisplayId) {
       return this.effectiveCss();
     }
@@ -302,7 +276,6 @@ export class CursorOwnershipPolicy {
     this.activeDisplayId = displayId;
     this.peerKey = peerKey;
     this.presentationSupported = Boolean(supported);
-    this.legacyCaptureMode = this.presentationSupported ? null : legacyMode;
     // 首次 bootstrap 保留连接期间已呈现的帧；运行期能力变化重新建立帧边界。
     if (this.configured) this.lastPresentedFrameSeq = 0n;
     this.clearStream();
@@ -488,26 +461,11 @@ export class CursorOwnershipPolicy {
     return this.effectiveCss();
   }
 
-  /** 旧版 Shape 只服务旧主机；现代主机忽略它，防止两套 Ownership 同时叠加。 */
-  onLegacyShape(shape) {
-    if (this.presentationSupported) return this.effectiveCss();
-    this.captureMode = this.legacyCaptureMode ?? this.captureMode;
-    this.effectiveMode ??= this.captureMode === "Embedded" ? "EmbeddedVideo"
-      : this.captureMode === "Separate" ? "LocalOverlay"
-        : this.captureMode === "Excluded" ? "NativeLocal" : null;
-    this.visible = typeof shape?.visible === "boolean" ? shape.visible : null;
-    this.activeShapeId = normalizeShapeId(shape?.shape_id);
-    const normalized = normalizedShape(shape);
-    if (normalized) this.cacheShape(normalized);
-    else if (this.activeShapeId !== null) this.shapes.delete(this.activeShapeId);
-    return this.effectiveCss();
-  }
-
-  /** 分发光标相关控制消息；非光标消息返回 `null`，由 UI 继续原有分派。 */
+  /** 分发规范化后的现代光标控制消息；非光标消息返回 `null`，由 UI 继续原有分派。 */
   handleCursorMessage(msg, displayId = this.activeDisplayId, canvas = null) {
     if (!msg || typeof msg !== "object") return null;
     const cursorMessage = msg.PeerCapabilitiesExt || msg.CursorPresentationChanged ||
-      msg.CursorState || msg.CursorShape;
+      msg.CursorState;
     if (!cursorMessage) return null;
     // QUIC pump 可在 connect() 返回前投递首帧；暂存到 bootstrap 确定显示器和能力后再重放。
     if (!this.configured) {
@@ -519,8 +477,7 @@ export class CursorOwnershipPolicy {
       return this.setPeerCapabilities(msg.PeerCapabilitiesExt, { displayId }, canvas);
     }
     if (msg.CursorPresentationChanged) return this.onPresentation(msg.CursorPresentationChanged);
-    if (msg.CursorState) return this.onState(msg.CursorState);
-    return this.onLegacyShape(msg.CursorShape);
+    return this.onState(msg.CursorState);
   }
 
   /** 按 shape_id 保存位图，位置-only 增量可复用；超限时优先淘汰非当前形状。 */

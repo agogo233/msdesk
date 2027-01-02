@@ -50,7 +50,7 @@ hash_cmd() {
   fi
 }
 BUILD_HASH="$(
-  find "$DIST_DIR" -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.html' -o -name '*.css' \) \
+  find "$DIST_DIR" -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.html' -o -name '*.css' -o -name '*.svg' -o -name '*.webmanifest' \) \
     | LC_ALL=C sort \
     | while IFS= read -r f; do
         printf '%s:%s\n' "${f#"$DIST_DIR/"}" "$(hash_cmd "$f")"

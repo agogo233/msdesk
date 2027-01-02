@@ -9,13 +9,9 @@ import { clearAccountDeviceSnapshot, switchConsoleView } from "./ui_devices.js";
 
 const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
 
-/** 读取当前账号会话代次，同时兼容既有的 authGeneration 状态字段。 */
+/** 读取当前账号会话代次（唯一真值字段 `sessionGeneration`）。 */
 export function currentSessionGeneration(state) {
-  const session = Number(state?.sessionGeneration);
-  if (Number.isFinite(session) && state?.sessionGeneration !== undefined && state?.sessionGeneration !== null) {
-    return session;
-  }
-  return Number(state?.authGeneration) || 0;
+  return Number(state?.sessionGeneration) || 0;
 }
 
 /** 清理账号设备同步周期计时器，避免登出或切换账号后继续发送旧账号请求。 */
@@ -42,12 +38,10 @@ export function abortSessionRequests(state) {
 }
 
 /**
- * 递增账号会话代次并中止旧会话请求；同时同步 authGeneration 与 sessionGeneration，
- * 让界面与测试读取任一字段都得到同一代次。
+ * 递增账号会话代次并中止旧会话请求，确保所有在途旧账号异步响应被统一隔离。
  */
 export function advanceAuthGeneration(state) {
-  const next = Math.max(Number(state.authGeneration) || 0, currentSessionGeneration(state)) + 1;
-  state.authGeneration = next;
+  const next = currentSessionGeneration(state) + 1;
   state.sessionGeneration = next;
   stopAccountSyncTimer(state);
   abortSessionRequests(state);
@@ -192,6 +186,9 @@ export function resetAccountSessionUi(
   state,
   { clearLocalIdentity = false, resetAuthForm = true } = {}
 ) {
+  // 强制中继仅在本次账号会话中有效，画质选择属于浏览器偏好。
+  const forceRelay = $("assist-force-relay");
+  if (forceRelay) forceRelay.checked = false;
   if (clearLocalIdentity) {
     state.localEndpointId = "";
     const display = $("local-ep-display");

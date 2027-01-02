@@ -24,7 +24,6 @@ import {
   FEAT_CURSOR_PRESENTATION,
   RemoteCursorRenderer,
   applyCursorToCanvas,
-  legacyCaptureModeForBackend,
   normalizeCursorCss,
   normalizeShapeId,
 } from "../web/cursor.js";
@@ -690,7 +689,7 @@ test("apiFetch 保留结构化错误 status/code/retryAfterSec 且 probeServerHe
     handler = async () =>
       makeResp({
         status: 200,
-        body: { status: "ok", relay_enabled: false, relay_url: null },
+        body: { status: "ok", embedded_relay_enabled: false, relay_url: null },
       });
     const legacy = await probeServerHealth("https://legacy.example");
     assert.equal(legacy.registration_mode, "unknown");
@@ -1411,7 +1410,7 @@ test("Web 布局与桌面端同步契约及 Service Worker 预缓存完整性检
   assert.equal(html.includes("全部设备"), false);
   assert.ok(html.includes('id="btn-nav-settings"'));
   assert.ok(html.includes('id="local-ep-display" class="field mono" readonly value="" placeholder="首次连接或登录时生成"'));
-  assert.ok(html.includes('placeholder="验证码 / PIN / 无人值守密码"'));
+  assert.ok(html.includes('placeholder="验证码 / 密码"'));
   assert.ok(html.includes("6 位数字会自动兼容临时 PIN 与无人值守密码"));
   // 2. 控制中心为三分段（画质 / 视图 / 工具）+ 固定底栏，HUD 为双列网格
   assert.ok(html.includes('data-cc-tab="quality"'));
@@ -1524,23 +1523,7 @@ const testCursorBitmap = () => ({
   rgba_pixels: [255, 0, 0, 255, 0, 255, 0, 255],
 });
 
-test("CursorOwnershipPolicy 对现代及 SCK/PipeWire 旧主机的内嵌视频统一使用 none", () => {
-  for (const label of ["SCK", "PipeWire"]) {
-    const { policy } = cursorPolicyHarness();
-    assert.equal(legacyCaptureModeForBackend(label), "Embedded");
-    const canvas = { style: { cursor: "auto" } };
-    const css = policy.setPeerCapabilities({
-      feature_bits: 0,
-      capture_backend: label,
-    }, { displayId: 1 });
-    assert.equal(applyCursorToCanvas(canvas, css), "none");
-    assert.equal(canvas.style.cursor, "none");
-    // 旧主机即使补发形状也不得再叠加本地自定义光标。
-    assert.equal(policy.handleCursorMessage({
-      CursorShape: { shape_id: 5, visible: true, ...testCursorBitmap() },
-    }, 1), "none");
-  }
-
+test("CursorOwnershipPolicy 对现代主机的内嵌视频在到达帧边界后统一使用 none", () => {
   const { policy } = cursorPolicyHarness();
   policy.setPeerCapabilities({
     feature_bits: FEAT_CURSOR_PRESENTATION,
@@ -1593,22 +1576,10 @@ test("CursorOwnershipPolicy 独立形状使用自定义 CSS、位置增量复用
   assert.equal(policy.shapes.has("77"), false);
 });
 
-test("CursorOwnershipPolicy 旧 DXGI 分离形状与显式隐藏遵循同一所有权策略", () => {
-  assert.equal(legacyCaptureModeForBackend("DXGI"), "Separate");
-  assert.equal(legacyCaptureModeForBackend("X11"), "Separate");
-  assert.equal(legacyCaptureModeForBackend("GDI"), "Excluded");
-  assert.equal(legacyCaptureModeForBackend("unknown"), null);
+test("CursorOwnershipPolicy 忽略未协商现代能力的旧后端标签猜测", () => {
   const { policy } = cursorPolicyHarness();
-  policy.setPeerCapabilities({ feature_bits: 0, capture_backend: "DXGI" }, { displayId: 1 });
-  assert.equal(policy.handleCursorMessage({
-    CursorShape: { shape_id: 9, visible: true, ...testCursorBitmap() },
-  }, 1), 'url("data:image/png;base64,shape-9") 1 0, auto');
-  assert.equal(policy.handleCursorMessage({
-    CursorShape: {
-      shape_id: 9, visible: false, width: 0, height: 0,
-      hotspot_x: 0, hotspot_y: 0, rgba_pixels: [],
-    },
-  }, 1), "none");
+  policy.setPeerCapabilities({ feature_bits: 0, capture_backend: "SCK" }, { displayId: 1 });
+  assert.equal(policy.effectiveCss(), "auto");
 });
 
 test("CursorOwnershipPolicy 重连和切屏清空形状缓存且拒绝旧显示器状态", () => {
@@ -1668,7 +1639,6 @@ test("CursorOwnershipPolicy 暂存 bootstrap 前的能力与首帧并在之后�
       feature_bits: FEAT_CURSOR_PRESENTATION,
       capture_backend: "SCK",
       cursor_presentation_supported: true,
-      legacy_capture_mode: null,
     },
   }, 4), null);
   assert.equal(policy.handleCursorMessage({
@@ -1902,15 +1872,6 @@ test("CursorOwnershipPolicy 的 Excluded + NativeLocal 不受无关 visible=fals
       effective_from_frame_seq: 0,
     },
   }, 1), "none");
-
-  const { policy: legacy } = cursorPolicyHarness();
-  legacy.setPeerCapabilities({ feature_bits: 0, capture_backend: "GDI" }, { displayId: 1 });
-  assert.equal(legacy.handleCursorMessage({
-    CursorShape: {
-      shape_id: 7, visible: false, width: 0, height: 0,
-      hotspot_x: 0, hotspot_y: 0, rgba_pixels: [],
-    },
-  }, 1), "auto");
 });
 
 test("DisplayVideoDecoder 将线缆 frameSeq 原样交给解码输出回调", async () => {
@@ -1961,7 +1922,7 @@ test("DisplayVideoDecoder 将线缆 frameSeq 原样交给解码输出回调", as
       close() {},
     });
     assert.equal(receivedSeq, MAX_U64_STRING);
-    assert.equal(decoder.pendingFrameSeqs.size, 0);
+    assert.equal(decoder.pendingFrames.size, 0);
     decoder.close();
   } finally {
     if (previousVideoDecoder === undefined) delete globalThis.VideoDecoder;
@@ -2312,10 +2273,19 @@ test("系统弹窗的确认来自弹窗绘制回执，主画布次级快照不�
     assert.equal(acknowledgements.length, 0);
     assert.equal(policy.effectiveCss(), "none");
 
+    // 伪造的跨窗口/非 popupWin 来源消息必须被拒绝。
+    mgr.handlePopupMessage({
+      origin: "https://desk.example",
+      source: {},
+      data: { type: "nndesk_frame_presented", displayId: 1, frameSeq: "10" },
+    });
+    assert.equal(acknowledgements.length, 0);
+
     // 模拟弹窗自身 drawImage 成功后的回执；此前主画布快照不能确认。
     cloned.close();
     mgr.handlePopupMessage({
       origin: "https://desk.example",
+      source: mgr.popupWin,
       data: { type: "nndesk_frame_presented", displayId: 1, frameSeq: "10" },
     });
     assert.equal(acknowledgements.length, 1);

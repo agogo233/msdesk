@@ -12,18 +12,20 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use nndesk_domain::AccessMode;
 use nndesk_protocol::{
     AuthMethod, ControlMessage, MAX_CONTROL_FRAME_BYTES, PeerCapabilitiesExtInfo,
-    encode_control_frame, try_decode_control_frame_tolerant,
+    SessionTakeoverConflict, encode_control_frame, try_decode_control_frame_tolerant,
 };
 
+use crate::control_projection::cursor_negotiation_for_peer;
 use crate::session_auth::{
-    SessionBootstrapSummary, WebAuthRetryState, cursor_negotiation_for_peer,
+    SessionBootstrapSummary, WebAuthRetryState, negotiation_rejection, takeover_conflict_payload,
 };
 
-/// 握手失败及是否允许调用方在全新 QUIC 连接上执行唯一的无人值守回退。
+/// 握手失败及是否允许调用方在全新 QUIC 连接上执行唯一的无人值守回退或弹出接管确认。
 #[derive(Debug)]
 pub(crate) struct HandshakeError {
     pub message: String,
     pub fallback_method: Option<AuthMethod>,
+    pub takeover_conflict: Option<SessionTakeoverConflict>,
 }
 
 impl HandshakeError {
@@ -32,6 +34,17 @@ impl HandshakeError {
         Self {
             message,
             fallback_method: None,
+            takeover_conflict: None,
+        }
+    }
+
+    /// 结构化接管冲突绝不触发凭据回退重试，交由前端决定是否弹出二次确认。
+    fn takeover_conflict(conflict: SessionTakeoverConflict) -> Self {
+        let message = takeover_conflict_payload(&conflict).message;
+        Self {
+            message,
+            fallback_method: None,
+            takeover_conflict: Some(conflict),
         }
     }
 }
@@ -155,6 +168,7 @@ pub(crate) async fn perform_handshake(
             return Err(HandshakeError {
                 message: reason.unwrap_or_else(|| "验证码或密码错误，对端拒绝认证".to_owned()),
                 fallback_method,
+                takeover_conflict: None,
             });
         }
         other => {
@@ -164,7 +178,17 @@ pub(crate) async fn perform_handshake(
         }
     };
 
-    // 关键约束：鉴权通过后首条必须发送 `UpdateProfile`，确保被控端 `incoming_handshake` 精确匹配
+    // 用户确认同账号接管后，先发 SessionTakeoverRequest，再发 UpdateProfile（严格对齐 incoming_handshake）。
+    if cfg.force_takeover {
+        let takeover_bytes =
+            encode_control_frame(&cfg.build_takeover_request()).map_err(|e| e.to_string())?;
+        ctrl_send
+            .write_all(&takeover_bytes)
+            .await
+            .map_err(|err| format!("发送接管请求失败：{err}"))?;
+    }
+
+    // 关键约束：鉴权通过后发送 `UpdateProfile`，确保被控端 `incoming_handshake` 精确匹配
     let profile_bytes =
         encode_control_frame(&cfg.build_initial_profile()).map_err(|e| e.to_string())?;
     ctrl_send
@@ -179,7 +203,14 @@ pub(crate) async fn perform_handshake(
     let mut peer_ext = None;
 
     let negotiated = loop {
-        match read_handshake_control(ctrl_recv).await? {
+        let message = read_handshake_control(ctrl_recv).await?;
+        if let ControlMessage::SessionTakeoverConflict(conflict) = message {
+            return Err(HandshakeError::takeover_conflict(conflict));
+        }
+        if let Some(reason) = negotiation_rejection(&message) {
+            return Err(HandshakeError::new(reason.to_owned()));
+        }
+        match message {
             ControlMessage::HostInfo {
                 host_os,
                 host_name,
@@ -220,8 +251,7 @@ pub(crate) async fn perform_handshake(
         .await
         .map_err(|err| format!("发送扩展能力声明失败：{err}"))?;
 
-    let (cursor_presentation_supported, legacy_cursor_capture_mode) =
-        cursor_negotiation_for_peer(peer_ext.as_ref());
+    let cursor_presentation_supported = cursor_negotiation_for_peer(peer_ext.as_ref());
 
     Ok(SessionBootstrapSummary {
         local_endpoint_id: local_endpoint_id.to_owned(),
@@ -232,7 +262,6 @@ pub(crate) async fn perform_handshake(
         remote_capabilities,
         peer_ext,
         cursor_presentation_supported,
-        legacy_cursor_capture_mode,
         displays,
         negotiated,
     })

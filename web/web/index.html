@@ -3,7 +3,8 @@
 <html lang="zh-CN" data-theme="system">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https: http: wss: ws:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'" />
   <title>nnDesk Web — 零安装浏览器远程桌面</title>
   <link rel="icon" type="image/svg+xml" href="./assets/nndesk-logo.svg" />
   <link rel="manifest" href="./manifest.webmanifest" />
@@ -81,10 +82,14 @@
               </div>
               <form id="assist-form" class="assist-bar" novalidate>
                 <input id="assist-target" class="field mono" placeholder="粘贴对端设备票据 (nnd1:...) / EndpointId / 完整分享口令" autocomplete="off" />
-                <input id="assist-cred" class="field mono" type="password" placeholder="验证码 / PIN / 无人值守密码" autocomplete="off" />
+                <input id="assist-cred" class="field mono" type="password" placeholder="验证码 / 密码" autocomplete="off" />
                 <button type="submit" id="btn-assist-connect" class="btn btn-primary">发起连接</button>
               </form>
               <p class="hint">同账号已信任设备可留空免密直连；6 位数字会自动兼容临时 PIN 与无人值守密码。</p>
+              <div class="relay-preferences">
+                <label class="check-row"><input type="checkbox" id="assist-text-clarity" autocomplete="off" /> 清晰文字 <small>最高 1440p · H.264 · 30 帧</small></label>
+                <label class="check-row"><input type="checkbox" id="assist-force-relay" autocomplete="off" /> 仅走中继</label>
+              </div>
               <div id="recent-chips" class="chip-row" hidden></div>
             </div>
 
@@ -103,7 +108,7 @@
               <div class="card">
                 <div class="card-head-row"><span class="card-title">浏览器传输与解码能力</span></div>
                 <ul class="cap-list">
-                  <li class="cap-row"><span id="cap-webcodecs-dot" class="dot"></span><span id="cap-webcodecs">WebCodecs 硬解：检测中...</span></li>
+                  <li class="cap-row"><span id="cap-webcodecs-dot" class="dot"></span><span id="cap-webcodecs">WebCodecs 检测中...</span></li>
                   <li class="cap-row"><span id="cap-webrtc-dot" class="dot online"></span><span id="cap-webrtc">WebRTC P2P：就绪（部分可靠媒体通道零队头阻塞）</span></li>
                   <li class="cap-row"><span id="cap-fsa-dot" class="dot"></span><span id="cap-fsa">大文件直写：检测中...</span></li>
                 </ul>
@@ -129,6 +134,7 @@
                       <span id="dev-status-badge" class="status-badge"><span class="dot"></span>离线</span>
                     </div>
                     <div id="dev-summary" class="device-summary mono"></div>
+                    <label class="check-row relay-preferences"><input type="checkbox" id="dev-text-clarity" autocomplete="off" /> 清晰文字 <small>最高 1440p · H.264 · 30 帧</small></label>
                   </div>
                 </div>
                 <div class="device-command-cta">
@@ -219,7 +225,7 @@
               <p class="page-subtitle">登录自建 nnDesk Server 同步同账号设备；不登录也可在「快速连接」用票据直连</p>
             </div>
             <form id="account-logged-out" class="card" novalidate>
-              <div class="card-title" id="acc-form-title" style="margin-bottom:12px;">登录 nnDesk Server 账号</div>
+              <div class="card-title mb-12" id="acc-form-title">登录 nnDesk Server 账号</div>
               <div class="form-row">
                 <label class="field-label" for="acc-server-url">服务器地址（留空默认当前同源站点）</label>
                 <input id="acc-server-url" class="field mono" placeholder="https://desk.example.com" />
@@ -243,7 +249,7 @@
             <div id="account-logged-in" class="card" hidden>
               <div class="card-head-row"><span class="card-title" id="acc-user-title">已登录</span><span class="status-badge online"><span class="dot online"></span>已同步</span></div>
               <p id="acc-user-meta" class="hint mono"></p>
-              <div class="action-row" style="margin-top:14px;">
+              <div class="action-row mt-14">
                 <button type="button" id="btn-acc-sync-now" class="btn">立即同步设备</button>
                 <button type="button" id="btn-acc-logout" class="btn btn-danger">退出登录</button>
               </div>
@@ -257,7 +263,7 @@
               <p class="page-subtitle">所有修改即时自动保存至本地浏览器</p>
             </div>
             <div class="card">
-              <div class="card-title" style="margin-bottom:12px;">本机浏览器</div>
+              <div class="card-title mb-12">本机浏览器</div>
               <form id="form-local-browser-name" class="form-row" novalidate>
                 <label class="field-label" for="set-local-browser-name">本机浏览器名称（用于账号内设备识别）</label>
                 <div class="input-action-row">
@@ -269,7 +275,7 @@
             </div>
 
             <div class="card">
-              <div class="card-title" style="margin-bottom:12px;">网络与中继</div>
+              <div class="card-title mb-12">网络与中继</div>
               <div class="form-row">
                 <label class="field-label" for="set-server-url">自建 nnDesk Server 地址</label>
                 <div class="input-action-row">
@@ -292,7 +298,7 @@
             </div>
 
             <div class="card">
-              <div class="card-title" style="margin-bottom:12px;">外观与键盘</div>
+              <div class="card-title mb-12">外观与键盘</div>
               <div class="grid-2">
                 <div class="form-row">
                   <label class="field-label" for="set-theme">主题模式</label>
@@ -341,11 +347,17 @@
     </header>
 
     <main id="stage-wrap" class="stage-wrap">
-      <canvas id="remote-canvas" class="remote-canvas" tabindex="0"></canvas>
+      <div id="pixel-viewport" class="pixel-viewport">
+        <canvas id="remote-canvas" class="remote-canvas" tabindex="0"></canvas>
+      </div>
+      <div id="pixel-tools" class="pixel-tools" hidden>
+        <span id="pixel-pan" title="拖动查看其他区域，双击回到中心">⠿ 拖动平移</span>
+        <button type="button" id="pixel-fit">适应窗口</button>
+      </div>
       <div id="connecting-card" class="stage-card" hidden>
         <div class="card-title" id="connecting-title">正在连接远端主机</div>
         <p id="connecting-detail" class="hint">初始化中...</p>
-        <div style="margin-top:14px;"><button type="button" id="btn-cancel-connect" class="btn">取消连接</button></div>
+        <div class="mt-14"><button type="button" id="btn-cancel-connect" class="btn">取消连接</button></div>
       </div>
       <div id="stage-banner" class="stage-banner" hidden><span id="stage-banner-text"></span><button type="button" id="btn-banner-action" class="btn btn-sm">操作</button></div>
       <div id="stage-drop-overlay" class="drop-overlay" hidden>松手以 64 KiB 真流式上传至远端落点</div>
@@ -369,15 +381,15 @@
       <div id="popover-network" class="popover wide" hidden>
         <div class="cc-section-head"><span>实时链路与编码</span></div>
         <div id="net-detail-lines" class="diag-box mono"></div>
-        <div class="action-row" style="margin-top:8px;">
+        <div class="action-row mt-8">
           <button type="button" id="btn-run-diag" class="btn btn-sm">无感链路诊断</button>
           <button type="button" id="btn-toggle-hud" class="btn btn-sm">性能浮窗</button>
         </div>
         <div id="diag-result-box" class="diag-box" hidden>
-          <div id="diag-headline" style="font-weight:600;"></div>
+          <div id="diag-headline" class="fw-600"></div>
           <div id="diag-metrics" class="hint mono"></div>
           <div id="diag-detail" class="hint"></div>
-          <div class="action-row" style="margin-top:8px;flex-wrap:wrap;">
+          <div class="action-row mt-8 flex-wrap">
             <button type="button" id="btn-copy-clash" class="btn btn-sm">复制 Clash 规则</button>
             <button type="button" id="btn-copy-surge" class="btn btn-sm">复制 Surge 规则</button>
             <button type="button" id="btn-copy-ai-prompt" class="btn btn-sm">复制 AI 排障提示词</button>
@@ -395,8 +407,12 @@
 
         <div class="cc-body">
           <div id="cc-pane-quality" class="cc-pane">
+            <div class="cc-stream">
+              <span id="cc-mode-label" class="pill-state">普通模式</span>
+              <span>实际画面 <span id="cc-stream-info" class="mono">等待画面</span></span>
+            </div>
             <div class="cc-card">
-              <div class="cc-section-head"><span>码率预设</span><span id="cc-bitrate-label" class="mono cc-meta">超清 · 14 Mbps</span></div>
+              <div class="cc-section-head"><span>码率上限</span><span id="cc-bitrate-label" class="mono cc-meta">超清 · 14 Mbps</span></div>
               <div class="seg-group">
                 <button type="button" class="seg-opt" data-cc-bitrate="30000">原画 30M</button>
                 <button type="button" class="seg-opt active" data-cc-bitrate="14000">超清 14M</button>
@@ -411,7 +427,7 @@
               </div>
             </div>
             <div class="cc-card">
-              <div class="cc-section-head"><span>视频编码</span><span id="cc-codec-note" class="cc-meta">浏览器硬解</span></div>
+              <div class="cc-section-head"><span>视频编码</span><span id="cc-codec-note" class="cc-meta">浏览器解码</span></div>
               <div class="seg-group">
                 <button type="button" class="seg-opt" data-cc-codec="Hevc">HEVC</button>
                 <button type="button" class="seg-opt" data-cc-codec="H264">H.264</button>
@@ -421,8 +437,18 @@
           </div>
 
           <div id="cc-pane-view" class="cc-pane" hidden>
+            <div class="cc-card" id="cc-mac-wheel" hidden>
+              <div class="cc-section-head"><span>Mac 滚动速度</span><span class="cc-meta">鼠标和触控板</span></div>
+              <div class="seg-group" role="group" aria-label="Mac 滚动速度">
+                <button type="button" class="seg-opt" data-cc-wheel="25">25%</button>
+                <button type="button" class="seg-opt" data-cc-wheel="50">50%</button>
+                <button type="button" class="seg-opt" data-cc-wheel="75">75%</button>
+                <button type="button" class="seg-opt" data-cc-wheel="100">100%</button>
+              </div>
+            </div>
             <div class="cc-card">
               <button type="button" class="menu-row" id="menu-view-only"><span>仅观看模式</span><span id="menu-view-only-tag" class="pill-state mono">关</span></button>
+              <button type="button" class="menu-row" id="menu-native-pixels" aria-pressed="false"><span>原始像素 1:1</span><span id="menu-native-tag" class="pill-state mono">关</span></button>
               <button type="button" class="menu-row" id="menu-mobile-fit"><span>单窗就地自适应</span><span id="menu-fit-tag" class="pill-state mono">关</span></button>
               <button type="button" class="menu-row" id="menu-hud-toggle"><span>性能监控浮窗 (HUD)</span><span id="menu-hud-tag" class="pill-state mono">开</span></button>
             </div>
@@ -476,17 +502,17 @@
       <div class="drawer-head">
         <strong>文件传输（64 KiB 流式）</strong>
         <div class="action-row">
-          <label class="btn btn-sm btn-primary" style="cursor:pointer;">上传文件<input id="file-upload-input" type="file" multiple hidden /></label>
+          <label class="btn btn-sm btn-primary cursor-pointer">上传文件<input id="file-upload-input" type="file" multiple hidden /></label>
           <button type="button" id="btn-drawer-close" class="icon-btn" aria-label="关闭">✕</button>
         </div>
       </div>
       <div class="drawer-body">
-        <div class="drawer-subhead"><span class="field-label" style="margin:0;">传输任务</span><button type="button" id="btn-clear-transfers" class="btn btn-sm btn-ghost">清除已完结</button></div>
+        <div class="drawer-subhead"><span class="field-label m-0">传输任务</span><button type="button" id="btn-clear-transfers" class="btn btn-sm btn-ghost">清除已完结</button></div>
         <div id="transfer-list"></div>
         <div class="menu-sep"></div>
-        <div class="drawer-subhead" style="margin-top:8px;">
+        <div class="drawer-subhead mt-8">
           <span id="fs-current-path" class="field-label mono fs-path">远端文件浏览器</span>
-          <div class="action-row" style="gap:4px;"><button type="button" id="btn-fs-up" class="btn btn-sm">上级</button><button type="button" id="btn-fs-refresh" class="btn btn-sm">刷新</button></div>
+          <div class="action-row gap-4"><button type="button" id="btn-fs-up" class="btn btn-sm">上级</button><button type="button" id="btn-fs-refresh" class="btn btn-sm">刷新</button></div>
         </div>
         <div id="fs-entry-list"></div>
       </div>
@@ -539,6 +565,7 @@
               <input id="input-device-wol-port" class="field mono" type="number" min="1" max="65535" step="1" inputmode="numeric" placeholder="9" />
             </div>
           </div>
+          <p class="hint mt-8">保存的 MAC、广播地址与 UDP 端口会同步至当前账号，供同一局域网内的 nnDesk 桌面端或移动端发起网络唤醒（浏览器本身无法直接发送局域网 UDP 魔术包）。</p>
           <div id="error-device-wol" class="form-error" role="alert" aria-live="assertive" hidden></div>
         </div>
         <div class="modal-actions">
@@ -565,6 +592,26 @@
         <div class="modal-actions">
           <button type="button" id="btn-device-delete-cancel" class="btn">取消</button>
           <button type="submit" id="btn-device-delete-confirm" class="btn btn-danger">确认删除主机</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="modal-takeover-confirm" class="modal-backdrop" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-takeover-title">
+      <div class="modal-head">
+        <h2 id="modal-takeover-title" class="modal-title">接管当前远控会话</h2>
+        <button type="button" class="icon-btn" data-modal-close="takeover" aria-label="关闭">✕</button>
+      </div>
+      <form id="form-takeover-confirm" novalidate>
+        <div class="modal-body">
+          <p class="modal-copy">远端桌面正由您的另一台设备「<strong id="takeover-holder-name"></strong>」使用。</p>
+          <p id="takeover-reason" class="hint" hidden></p>
+          <p class="modal-warning">确认接管后，对方会话将立即断开并提示已被当前设备接管。</p>
+        </div>
+        <div class="modal-actions">
+          <button type="button" id="btn-takeover-cancel" class="btn">取消</button>
+          <button type="submit" id="btn-takeover-confirm" class="btn btn-primary">确认接管</button>
         </div>
       </form>
     </div>

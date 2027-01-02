@@ -2,8 +2,10 @@
 // 远程会话面板渲染器：顶栏显示器页签、双列磨砂性能 HUD（诚实连接中态占位）、
 // 356px Apple HIG 三分段控制中心（画质/视图/工具）、8 分支白话链路诊断与 64 KiB 文件抽屉。
 
-import { formatDisplayLabel } from "./api.js";
+import { formatDisplayLabel, saveServerSettings } from "./api.js";
+import { macWheelPercent } from "./wheel.js";
 import { startLinkDiagnosis } from "./diag_probe.js";
+import { installPixelView } from "./pixel_view.js";
 import { copyTextSafely } from "./ui_icons.js";
 import { loadRemoteDir, renderAppsV2List, renderTransferList } from "./ui_session_drawer.js";
 
@@ -62,7 +64,21 @@ export function switchControlCenterTab(state, tab) {
  * 同步控制中心「画质 / 视图」分段选中态、全屏按钮文案与顶栏音频/观看徽标（单一状态真源）。
  */
 export function syncControlCenterVisuals(state) {
+  if ($("cc-mac-wheel")) $("cc-mac-wheel").hidden = state.remoteOs !== "macos";
+  const wheelPercent = macWheelPercent(state.settings?.macWheelPercent);
+  document.querySelectorAll("[data-cc-wheel]").forEach((btn) => {
+    const selected = Number(btn.dataset.ccWheel) === wheelPercent;
+    btn.classList.toggle("active", selected);
+    btn.setAttribute("aria-pressed", String(selected));
+    btn.disabled = !state.grantedFullControl || state.viewOnly;
+  });
+
   const { maxBitrateKbps, targetFps } = state.qualityProfile;
+  const mode = $("cc-mode-label");
+  if (mode) {
+    mode.textContent = state.textMode ? "清晰文字" : "普通模式";
+    mode.classList.toggle("on", Boolean(state.textMode));
+  }
   const bitrateName = maxBitrateKbps >= 25000 ? "原画" : maxBitrateKbps >= 12000 ? "超清" : "高清";
   if ($("cc-bitrate-label")) $("cc-bitrate-label").textContent = `${bitrateName} · ${Math.round(maxBitrateKbps / 1000)} Mbps`;
   if ($("cc-fps-label")) $("cc-fps-label").textContent = `${targetFps} fps`;
@@ -74,15 +90,16 @@ export function syncControlCenterVisuals(state) {
     btn.classList.toggle("active", Number(btn.dataset.ccFps) === targetFps);
   });
 
-  const activeCodec = state.preferredCodec === "H264" || !state.hevcCapable ? "H264" : "Hevc";
+  const activeCodec = state.preferredCodec === "H264" || !state.hevcCapable || state.textMode ? "H264" : "Hevc";
   document.querySelectorAll("[data-cc-codec]").forEach((btn) => {
     const isHevc = btn.dataset.ccCodec === "Hevc";
-    btn.disabled = isHevc && !state.hevcCapable;
+    btn.disabled = isHevc && (!state.hevcCapable || state.textMode);
     btn.classList.toggle("active", btn.dataset.ccCodec === activeCodec);
   });
   if ($("cc-codec-note")) {
-    $("cc-codec-note").textContent = state.hevcCapable ? "支持 HEVC / H.264 硬解" : "当前浏览器仅支持 H.264";
+    $("cc-codec-note").textContent = state.textMode ? "最高 1440p · 仅 H.264" : state.hevcCapable ? "支持 HEVC / H.264" : "当前浏览器使用 H.264";
   }
+
 
   const audioOn = Boolean(state.audio?.enabled);
   if ($("icon-audio-on")) $("icon-audio-on").hidden = !audioOn;
@@ -134,6 +151,7 @@ export function syncMutationControls(state) {
  * 关闭会话时全量清空瞬态字段（含遥测、目录路径、应用目录与编解码偏好），杜绝跨主机串状态。
  */
 export function resetSessionPanelsUi(state) {
+  state.pixelView?.reset();
   Object.assign(state, {
     displays: [],
     activeDisplayId: 0,
@@ -150,19 +168,21 @@ export function resetSessionPanelsUi(state) {
     fsPath: "",
     fsParent: null,
     ccTab: "quality",
-    preferredCodec: state.hevcCapable ? "Hevc" : "H264",
+    textMode: false,
+    hevcCapable: false,
+    preferredCodec: "H264",
     hevcFallbackNotified: false,
     qualityProfile: { maxBitrateKbps: 14_000, targetFps: 60 },
     telemetry: { linkMode: "connecting", p2pActive: false, rttMs: 0, hostEncodeMs: 0 },
   });
   state.audio?.reset();
-  if ($("sess-display-tabs")) $("sess-display-tabs").innerHTML = "";
+  if ($("sess-display-tabs")) $("sess-display-tabs").replaceChildren();
   if ($("diag-result-box")) $("diag-result-box").hidden = true;
   if ($("apps-v2-search")) $("apps-v2-search").value = "";
-  if ($("apps-v2-list")) $("apps-v2-list").innerHTML = "";
+  if ($("apps-v2-list")) $("apps-v2-list").replaceChildren();
   if ($("fs-current-path")) $("fs-current-path").textContent = "远端文件浏览器";
-  if ($("fs-entry-list")) $("fs-entry-list").innerHTML = "";
-  if ($("transfer-list")) $("transfer-list").innerHTML = "";
+  if ($("fs-entry-list")) $("fs-entry-list").replaceChildren();
+  if ($("transfer-list")) $("transfer-list").replaceChildren();
   switchControlCenterTab(state, "quality");
   syncMutationControls(state);
   updateSignalAndHud(state);
@@ -174,7 +194,7 @@ export function resetSessionPanelsUi(state) {
 export function renderDisplayTabs(state, onSelectDisplay) {
   const box = $("sess-display-tabs");
   if (!box) return;
-  box.innerHTML = "";
+  box.replaceChildren();
   const list = state.displays.length ? state.displays : [{ id: 0, name: "显示器 1", model_name: null }];
   list.forEach((d, idx) => {
     const btn = document.createElement("button");
@@ -195,44 +215,68 @@ export function renderDisplayTabs(state, onSelectDisplay) {
  * 连接中或首帧未达前严格使用 `"--"` 诚实占位，绝不显示虚假 `0 fps / 0.0 ms`。
  */
 export function updateSignalAndHud(state) {
-  const elapsed = state.sessionStartAt ? formatDuration(performance.now() - state.sessionStartAt) : "00:00:00";
-  $("sess-timer").textContent = elapsed;
-  $("hud-time").textContent = elapsed;
-
   const t = state.telemetry;
   const isConnecting = t.linkMode === "connecting";
-  const pathText =
-    t.linkMode === "p2p_lan"
-      ? "P2P 局域网"
-      : t.linkMode === "p2p_wan"
-        ? "WebRTC P2P"
-        : t.linkMode === "relay"
-          ? "加密中继"
-          : "连接中";
-  $("sig-bars").className = `sig-bars${isConnecting ? " connecting" : t.p2pActive ? "" : " relay"}`;
-  $("hud-dot").className = `dot${isConnecting ? "" : t.p2pActive ? " online" : " warning"}`;
+  const isTakenOver = t.linkMode === "taken_over";
+  const isDisconnected = t.linkMode === "disconnected";
+  const isTerminal = isTakenOver || isDisconnected;
+  const isInactive = isConnecting || isTerminal;
+  const pathText = isTakenOver
+    ? "已接管"
+    : isDisconnected
+      ? "已断开"
+      : t.linkMode === "p2p_lan"
+        ? "P2P 局域网"
+        : t.linkMode === "p2p_wan"
+          ? "WebRTC P2P"
+          : t.linkMode === "relay"
+            ? "加密中继"
+            : "连接中";
+  const elapsed = state.sessionStartAt ? formatDuration(performance.now() - state.sessionStartAt) : "00:00:00";
+  // 终止态（被接管/已断开）不再继续显示活跃绿灯与递增计时，直接展示中性状态文案。
+  $("sess-timer").textContent = isTerminal ? pathText : elapsed;
+  $("hud-time").textContent = isTerminal ? pathText : elapsed;
+  $("sig-bars").className = `sig-bars${isInactive ? " connecting" : t.p2pActive ? "" : " relay"}`;
+  $("hud-dot").className = `dot${isInactive ? "" : t.p2pActive ? " online" : " warning"}`;
 
   const dec = state.decoders.get(state.activeDisplayId);
   const stats = dec
     ? dec.snapshotStats()
     : { fps: 0, bitrateMbps: 0, decodeMs: 0, width: 0, height: 0, codecName: "--" };
-  const hasFrame = stats.width > 0 && !isConnecting;
+  const hasFrame = stats.width > 0 && !isInactive;
+  const frameRates = hasFrame
+    ? `接收 ${stats.receivedFps} / 解码 ${stats.fps} / 绘制 ${stats.presentedFps} 帧/秒`
+    : "接收 -- / 解码 -- / 绘制 -- 帧/秒";
+  const bitrate = hasFrame ? `${stats.bitrateMbps.toFixed(1)} Mbps` : "--";
   const frmMs = (t.hostEncodeMs || 0) + (stats.decodeMs || 0);
 
   $("hud-path").textContent = pathText;
-  $("hud-fps").textContent = hasFrame ? `${stats.fps} fps` : "--";
-  $("hud-bitrate").textContent = hasFrame ? `${stats.bitrateMbps.toFixed(1)} Mbps` : "--";
-  $("hud-rtt").textContent = !isConnecting && t.rttMs > 0 ? `${t.rttMs} ms` : "--";
+  $("hud-fps").textContent = hasFrame ? `${stats.presentedFps} fps` : "--";
+  $("hud-fps").title = hasFrame ? frameRates : "";
+  $("hud-bitrate").textContent = bitrate;
+  $("hud-rtt").textContent = !isInactive && t.rttMs > 0 ? `${t.rttMs} ms` : "--";
   $("hud-frm").textContent = hasFrame && frmMs > 0 ? `${frmMs.toFixed(1)} ms` : "--";
   $("hud-frm").className = !hasFrame ? "" : frmMs > 35 ? "hud-danger" : frmMs > 18 ? "hud-warn" : "";
   $("hud-codec").textContent = hasFrame ? `${stats.codecName} · WebCodecs` : "--";
   $("hud-res").textContent = hasFrame ? `${stats.width}×${stats.height}` : "--×--";
+  const stream = $("cc-stream-info");
+  if (stream) {
+    stream.textContent = hasFrame
+      ? `${stats.width}×${stats.height} · ${stats.codecName} · ${stats.presentedFps} fps`
+      : "等待画面";
+  }
 
-  $("net-detail-lines").textContent = isConnecting
-    ? "状态：正在建立端到端加密通道...\n延迟：--   编码：--   帧率：--"
-    : `路径：${pathText}   延迟：${t.rttMs > 0 ? `${t.rttMs} ms` : "--"}\n` +
-      `编码：${hasFrame ? stats.codecName : "--"}   帧率：${hasFrame ? `${stats.fps} fps` : "--"}   码率：${hasFrame ? `${stats.bitrateMbps.toFixed(1)} Mbps` : "--"}\n` +
-      `帧耗时：${hasFrame ? `${frmMs.toFixed(1)} ms (编码 ${(t.hostEncodeMs || 0).toFixed(1)} + 解码 ${stats.decodeMs.toFixed(1)})` : "--"}`;
+  $("net-detail-lines").textContent = isTakenOver
+    ? "状态：当前会话已被您的另一台设备接管，已停止音视频与输入。"
+    : isDisconnected
+      ? "状态：连接已断开，已停止音视频与输入。"
+      : isConnecting
+        ? "状态：正在建立端到端加密通道...\n延迟：--   编码：--   帧率：--"
+        : `路径：${pathText}   延迟：${t.rttMs > 0 ? `${t.rttMs} ms` : "--"}\n` +
+          `编码 ${hasFrame ? stats.codecName : "--"} · ${frameRates}\n` +
+          `视频 ${bitrate} · 上限 ${state.qualityProfile.maxBitrateKbps / 1000} Mbps\n` +
+          `上次收帧 ${stats.lastPacketAgeMs == null ? "--" : stats.lastPacketAgeMs + " ms 前"} · 上次绘制 ${stats.lastPresentedAgeMs == null ? "--" : stats.lastPresentedAgeMs + " ms 前"}\n` +
+          `帧耗时：${hasFrame ? `${frmMs.toFixed(1)} ms (编码 ${(t.hostEncodeMs || 0).toFixed(1)} + 解码 ${stats.decodeMs.toFixed(1)})` : "--"}`;
 }
 
 /**
@@ -253,6 +297,7 @@ export function wireSessionEvents({
   restoreDesktopSessionFocus,
 }) {
   const canMutate = () => Boolean(state.grantedFullControl && !state.viewOnly);
+  state.pixelView = installPixelView($, closePopovers, canMutate);
   const guardMutate = (msg) => {
     if (canMutate()) return true;
     showToast(msg);
@@ -317,6 +362,15 @@ export function wireSessionEvents({
   document.querySelectorAll("#popover-control .seg-tab").forEach((btn) => {
     btn.onclick = () => switchControlCenterTab(state, btn.dataset.ccTab);
   });
+  document.querySelectorAll("[data-cc-wheel]").forEach((btn) => {
+    btn.onclick = () => {
+      if (state.remoteOs !== "macos" || !canMutate()) return;
+      const percent = macWheelPercent(Number(btn.dataset.ccWheel));
+      state.settings = { ...state.settings, macWheelPercent: percent };
+      saveServerSettings({ macWheelPercent: percent });
+      syncControlCenterVisuals(state);
+    };
+  });
   document.querySelectorAll("[data-cc-bitrate]").forEach((btn) => {
     btn.onclick = () => {
       const kbps = Number(btn.dataset.ccBitrate);
@@ -336,7 +390,7 @@ export function wireSessionEvents({
   document.querySelectorAll("[data-cc-codec]").forEach((btn) => {
     btn.onclick = () => {
       const codec = btn.dataset.ccCodec;
-      if (codec === "Hevc" && !state.hevcCapable) return;
+      if (codec === "Hevc" && (!state.hevcCapable || state.textMode)) return;
       state.preferredCodec = codec;
       state.hevcFallbackNotified = false;
       sendQualityProfile(null, null, codec);

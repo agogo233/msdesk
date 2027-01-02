@@ -3,6 +3,20 @@
 
 export const AUTH_SESSION_KEY = "nndesk_web_auth_session_v1";
 export const AUTH_SESSION_LOCK_NAME = "nndesk_web_auth_session_v1_lock";
+export const BROWSER_IDENTITY_STORAGE_KEY = "nndesk_web_ed25519_sk_v1";
+
+/** 清除本地持久化的浏览器 Ed25519 私钥，优先走 WASM 单点清理入口，未加载时按共享键名兜底。 */
+export function clearBrowserIdentityKey(wasm = null) {
+  if (typeof wasm?.wasm_clear_browser_identity === "function") {
+    try {
+      wasm.wasm_clear_browser_identity();
+      return;
+    } catch {}
+  }
+  try {
+    localStorage.removeItem(BROWSER_IDENTITY_STORAGE_KEY);
+  } catch {}
+}
 
 /**
  * 规范化后端基准 URL（去除末尾斜杠）；为空时回退当前页面 `location.origin`。

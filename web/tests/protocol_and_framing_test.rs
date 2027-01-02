@@ -8,12 +8,11 @@ use nndesk_domain::{
 };
 use nndesk_protocol::{
     AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ControlMessage, CursorBitmap,
-    CursorPresentationUpdate, CursorShapeUpdate, CursorStateUpdate, CursorStreamScope,
-    DatagramPacket, FEAT_CURSOR_PRESENTATION, FEAT_TRANSFER_RESOLVED_PATH, FileTransferFrame,
-    FrameFlags, KeyState, MAX_APP_PATH_BYTES, MobileViewportFitParams, ModifierFlags,
-    PeerCapabilitiesExtInfo, ReliableInputEvent, VideoFrameHeader, WebRtcChannelKind,
-    WebRtcSignalKind, WireVideoCodec, compute_auth_proof_digest, decode_bulk_frame,
-    encode_control_frame,
+    CursorPresentationUpdate, CursorStateUpdate, CursorStreamScope, DatagramPacket,
+    FEAT_CURSOR_PRESENTATION, FEAT_TRANSFER_RESOLVED_PATH, FileTransferFrame, FrameFlags, KeyState,
+    MAX_APP_PATH_BYTES, MobileViewportFitParams, ModifierFlags, PeerCapabilitiesExtInfo,
+    ReliableInputEvent, VideoFrameHeader, WebRtcChannelKind, WebRtcSignalKind, WireVideoCodec,
+    compute_auth_proof_digest, decode_bulk_frame, encode_control_frame,
 };
 use nndesk_web::codec::{
     STREAMING_FILE_CHUNK_BYTES, StreamingBlake3, WebDcReassembler, decode_control_frame_tolerant,
@@ -23,12 +22,14 @@ use nndesk_web::codec::{
     encode_pong_frame, encode_webrtc_bulk_mux, evaluate_web_diagnosis,
     evaluate_web_local_diagnosis, parse_video_header, split_dc_chunks,
 };
-use nndesk_web::file_transfer_compat::sanitize_resolved_path;
-use nndesk_web::keymap_hid::{build_key_event, dom_code_to_hid};
-use nndesk_web::session_auth::{
-    CREDENTIAL_AUTH_FAILED_REASON, TRUSTED_PEER_CREDENTIAL, WebAuthRetryState, WebConnectConfig,
+use nndesk_web::control_projection::{
     WebCursorControlEvent, cursor_control_message_to_json, cursor_negotiation_for_peer,
     normalize_cursor_control_message,
+};
+use nndesk_web::keymap_hid::{build_key_event, dom_code_to_hid};
+use nndesk_web::path_sanitize::sanitize_resolved_path;
+use nndesk_web::session_auth::{
+    CREDENTIAL_AUTH_FAILED_REASON, TRUSTED_PEER_CREDENTIAL, WebAuthRetryState, WebConnectConfig,
 };
 use nndesk_web::ticket::{
     WebPeerAddress, WebShareTicket, generate_secret_key_hex, parse_assist_share_input,
@@ -642,9 +643,9 @@ fn cursor_modern_events_roundtrip_and_normalize() {
     assert_eq!(shape.rgba_pixels.len(), 8);
 }
 
-/// 验证 Web 显式宣告现代光标能力，且仅旧主机按后端标签保守推断采集形态。
+/// 验证 Web 显式宣告现代光标能力，且不再依据 `capture_backend` 字符串猜测采集形态。
 #[test]
-fn cursor_feature_bit_and_legacy_backend_inference() {
+fn cursor_feature_bit_and_modern_peer_projection() {
     let cfg: WebConnectConfig = serde_json::from_str(
         r#"{"endpoint_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
     )
@@ -656,19 +657,13 @@ fn cursor_feature_bit_and_legacy_backend_inference() {
     };
     assert_ne!(feature_bits & FEAT_CURSOR_PRESENTATION, 0);
 
-    for (label, expected) in [
-        ("SCK", Some(CursorCaptureMode::Embedded)),
-        ("PipeWire", Some(CursorCaptureMode::Embedded)),
-        ("DXGI", Some(CursorCaptureMode::Separate)),
-        ("GDI", Some(CursorCaptureMode::Excluded)),
-        ("unknown", None),
-    ] {
+    for label in ["SCK", "PipeWire", "DXGI", "GDI", "unknown"] {
         let info = PeerCapabilitiesExtInfo {
             feature_bits: 0,
             hw_encode: false,
             capture_backend: label.to_owned(),
         };
-        assert_eq!(cursor_negotiation_for_peer(Some(&info)), (false, expected));
+        assert!(!cursor_negotiation_for_peer(Some(&info)));
         let Some(WebCursorControlEvent::PeerCapabilitiesExt(event)) =
             normalize_cursor_control_message(&info.to_message())
         else {
@@ -676,7 +671,6 @@ fn cursor_feature_bit_and_legacy_backend_inference() {
         };
         assert_eq!(event.capture_backend_label, label);
         assert!(!event.cursor_presentation_supported);
-        assert_eq!(event.legacy_capture_mode, expected);
     }
 
     let modern_sck = PeerCapabilitiesExtInfo {
@@ -684,21 +678,7 @@ fn cursor_feature_bit_and_legacy_backend_inference() {
         hw_encode: false,
         capture_backend: "SCK".to_owned(),
     };
-    assert_eq!(cursor_negotiation_for_peer(Some(&modern_sck)), (true, None));
-
-    let legacy_shape = ControlMessage::CursorShape(CursorShapeUpdate {
-        shape_id: 7,
-        visible: false,
-        width: 0,
-        height: 0,
-        hotspot_x: 0,
-        hotspot_y: 0,
-        rgba_pixels: Vec::new(),
-    });
-    assert!(matches!(
-        normalize_cursor_control_message(&legacy_shape),
-        Some(WebCursorControlEvent::CursorShape(_))
-    ));
+    assert!(cursor_negotiation_for_peer(Some(&modern_sck)));
 }
 
 /// 主机端模拟 Iroh 的控制泵与 WebRTC 的 `wasm_decode_control_frame`：二者都经过同一个转换入口。
@@ -761,26 +741,6 @@ fn cursor_u64_ids_are_lossless_on_iroh_and_webrtc_paths() {
             assert_eq!(
                 event["stream"]["Display"]["binding_generation"].as_str(),
                 Some(expected_max.as_str())
-            );
-        }
-
-        let legacy = ControlMessage::CursorShape(CursorShapeUpdate {
-            shape_id,
-            visible: true,
-            width: 1,
-            height: 1,
-            hotspot_x: 0,
-            hotspot_y: 0,
-            rgba_pixels: vec![255; 4],
-        });
-        let legacy_framed = encode_control_message(&legacy).expect("encode legacy shape");
-        for value in [
-            decode_iroh_cursor_json(&legacy_framed),
-            decode_webrtc_cursor_json(&legacy_framed),
-        ] {
-            assert_eq!(
-                value["CursorShape"]["shape_id"].as_str(),
-                Some(expected_id.as_str())
             );
         }
     }
@@ -934,4 +894,37 @@ fn sanitize_resolved_path_handles_cross_platform_boundaries_and_control_chars() 
         Some(exact_utf8.as_str())
     );
     assert_eq!(sanitize_resolved_path(&over_utf8), None);
+}
+
+/// 文字模式只约束本次协商，默认配置仍允许 4K 与 HEVC，且不需要第二份 WASM。
+#[test]
+fn text_mode_is_opt_in_and_consistent_across_hello_and_profile() {
+    use nndesk_domain::VideoCodecKind;
+    for enabled in [true, false] {
+        let cfg: WebConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoint_id": "a".repeat(64),
+            "text_mode": enabled,
+            "target_fps": 60,
+            "max_bitrate_kbps": 14000,
+            "supports_hevc": true
+        }))
+        .unwrap();
+        let ControlMessage::Hello(hello) = cfg.build_hello() else {
+            panic!("hello")
+        };
+        let ControlMessage::UpdateProfile(profile) = cfg.build_initial_profile() else {
+            panic!("profile")
+        };
+        let caps = hello.capabilities;
+        let dims = if enabled { (2560, 1440) } else { (3840, 2160) };
+        assert_eq!((caps.max_width, caps.max_height), dims);
+        assert_eq!(caps.max_fps, 60);
+        assert_eq!(profile.target_fps, if enabled { 30 } else { 60 });
+        assert_eq!(profile.max_bitrate_kbps, 14_000);
+        assert_eq!(
+            caps.supported_codecs.contains(&VideoCodecKind::Hevc),
+            !enabled
+        );
+        assert_eq!(caps.supported_codecs[0], profile.preferred_codec);
+    }
 }

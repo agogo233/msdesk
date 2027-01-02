@@ -8,6 +8,7 @@ import { applyCursorToCanvas } from "./cursor.js";
 import { buildModifierBits, pointerToUnitCoord } from "./input.js";
 import { bindImeSentinelInput } from "./input_ime.js";
 import { detectBrowserOs } from "./transport.js";
+import { readWheelDelta } from "./wheel.js";
 
 const params = new URLSearchParams(window.location.search);
 let activeDisplayId = Number(params.get("display") || "0");
@@ -141,7 +142,7 @@ window.__nndeskDrawNow = (disp, src, frameSeq) => {
 };
 
 window.addEventListener("message", (ev) => {
-  if (ev.origin !== origin || !ev.data) return;
+  if (ev.origin !== origin || !window.opener || ev.source !== window.opener || !ev.data) return;
   if (ev.data.type === "nndesk_telemetry") {
     const t = ev.data.telemetry || {};
     const tag = t.linkMode === "p2p_lan" ? "LAN P2P" : t.linkMode === "p2p_wan" ? "WAN P2P" : "RELAY";
@@ -191,8 +192,7 @@ canvas.addEventListener(
   "wheel",
   (e) => {
     e.preventDefault();
-    const s = e.deltaMode === 1 ? 40 : 1.5;
-    sendMaster({ type: "popup_wheel", dx: Math.round(-e.deltaX * s), dy: Math.round(-e.deltaY * s) });
+    sendMaster({ type: "popup_wheel", ...readWheelDelta(e) });
   },
   { passive: false }
 );

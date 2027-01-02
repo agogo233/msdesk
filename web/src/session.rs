@@ -5,6 +5,8 @@
 //!
 //! @author kongweiguang
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -22,15 +24,26 @@ use tokio::sync::{Mutex, mpsc};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::control_projection::control_message_to_js;
 use crate::quic_crypto;
-use crate::session_auth::{
-    STREAM_TAG_CONTROL, SessionBootstrapSummary, WebAuthRetryState, WebConnectConfig,
-    control_message_to_js,
-};
-use crate::session_handshake::{HandshakeError, perform_handshake, read_length_prefixed_frame};
+use crate::session_auth::WebConnectConfig;
+use crate::session_dial::{DialAbort, dial_and_handshake};
+use crate::session_handshake::read_length_prefixed_frame;
 use crate::ticket::{generate_secret_key_hex, secret_key_from_hex};
+use crate::video_epoch_gate::{VideoEpochGate, VideoStreamPrefixOutcome};
 
-const IDENTITY_KEY_STORAGE: &str = "nndesk_web_ed25519_sk_v1";
+/// 浏览器本地持久化 Ed25519 私钥的 `localStorage` 键名（供 WASM 导出清理函数与加载共享）。
+pub const IDENTITY_KEY_STORAGE: &str = "nndesk_web_ed25519_sk_v1";
+
+/// 清除浏览器本地持久化的 Ed25519 私钥，使下次连接或登录生成全新节点身份。
+pub fn clear_browser_secret_hex() {
+    if let Some(storage) = web_sys::window()
+        .and_then(|w| w.local_storage().ok())
+        .flatten()
+    {
+        let _ = storage.remove_item(IDENTITY_KEY_STORAGE);
+    }
+}
 
 /// 从浏览器 `localStorage` 加载或首次生成并持久化 32 字节 Ed25519 私钥（64 位十六进制）。
 ///
@@ -68,12 +81,12 @@ fn is_loopback_relay_host(url: &RelayUrl) -> bool {
 }
 
 /// 将任意错误文本转为 `JsValue`。
-fn js_err(msg: impl Into<String>) -> JsValue {
+pub(crate) fn js_err(msg: impl Into<String>) -> JsValue {
     JsValue::from_str(&msg.into())
 }
 
 /// 向 JS 回调上报会话状态变迁。
-fn emit_status(cb: &Function, state: &str, detail: &str) {
+pub(crate) fn emit_status(cb: &Function, state: &str, detail: &str) {
     let _ = cb.call2(
         &JsValue::NULL,
         &JsValue::from_str(state),
@@ -144,6 +157,7 @@ pub struct NnDeskIrohSession {
 impl NnDeskIrohSession {
     /// 连接远端被控端并完成握手与流协商，同时拉起四平面后台读取循环。
     ///
+    /// 可选取消信号覆盖绑定、拨号和握手，旧版 JS 不传该参数时仍正常连接。
     /// 自动推断的 6 位凭据最多回退一次；主机失败会关闭连接，因此重试必须新建 QUIC 连接，
     /// 且第二次尝试使用显式 `unattended`，防止显式 PIN 或错误凭据触发循环重试。
     pub async fn connect(
@@ -152,7 +166,9 @@ impl NnDeskIrohSession {
         on_video: Function,
         on_datagram: Function,
         on_status: Function,
+        signal: Option<web_sys::AbortSignal>,
     ) -> Result<NnDeskIrohSession, JsValue> {
+        let abort = DialAbort::new(signal)?;
         let cfg: WebConnectConfig = serde_json::from_str(&config_json)
             .map_err(|err| js_err(format!("连接配置 JSON 无效：{err}")))?;
 
@@ -205,14 +221,19 @@ impl NnDeskIrohSession {
             "正在通过加密中继寻址远端主机...",
         );
 
-        let endpoint = builder
+        let builder = builder
             .crypto_provider(Arc::new(quic_crypto::provider()))
             .secret_key(secret)
             .alpns(vec![PROTOCOL_ALPN.to_vec()])
-            .transport_config(quic_cfg)
-            .bind()
-            .await
-            .map_err(|err| js_err(format!("初始化浏览器 QUIC 端点失败：{err:#}")))?;
+            .transport_config(quic_cfg);
+        let endpoint = abort
+            .run(async {
+                builder
+                    .bind()
+                    .await
+                    .map_err(|err| js_err(format!("初始化浏览器 QUIC 端点失败：{err:#}")))
+            })
+            .await?;
 
         let addrs: Vec<TransportAddr> = parsed_relays
             .into_iter()
@@ -220,59 +241,16 @@ impl NnDeskIrohSession {
             .collect();
         let target_addr = EndpointAddr::from_parts(target_pk, addrs);
 
-        let mut auth_state = WebAuthRetryState::new(cfg.clone());
-        let (conn, ctrl_send, ctrl_recv, bootstrap) = loop {
-            let conn = match endpoint.connect(target_addr.clone(), PROTOCOL_ALPN).await {
-                Ok(conn) => conn,
-                Err(err) => {
-                    endpoint.close().await;
-                    return Err(js_err(format!("连接远端主机失败：{err:#}")));
-                }
-            };
-
-            emit_status(
-                &on_status,
-                "authenticating",
-                "隧道已建立，正在执行挑战响应鉴权...",
-            );
-
-            let attempt: Result<(SendStream, RecvStream, SessionBootstrapSummary), HandshakeError> =
-                async {
-                    let (mut ctrl_send, mut ctrl_recv) = conn
-                        .open_bi()
-                        .await
-                        .map_err(|err| format!("打开 Plane 0 控制流失败：{err}"))?;
-                    ctrl_send
-                        .write_all(&[STREAM_TAG_CONTROL])
-                        .await
-                        .map_err(|err| format!("写入 Plane 0 路由标签失败：{err}"))?;
-                    let bootstrap = perform_handshake(
-                        &auth_state,
-                        &mut ctrl_send,
-                        &mut ctrl_recv,
-                        &local_endpoint_id,
-                        &conn,
-                    )
-                    .await?;
-                    Ok((ctrl_send, ctrl_recv, bootstrap))
-                }
-                .await;
-
-            match attempt {
-                Ok((ctrl_send, ctrl_recv, bootstrap)) => {
-                    break (conn, ctrl_send, ctrl_recv, bootstrap);
-                }
-                Err(err) => {
-                    conn.close(VarInt::from_u32(1), b"handshake_failed");
-                    if auth_state.retry_with_fallback(err.fallback_method) {
-                        // 与 Desktop 一致：旧连接已经被主机关闭，只能携带同一凭据发起全新握手。
-                        continue;
-                    }
-                    endpoint.close().await;
-                    return Err(js_err(err.message));
-                }
+        let handshake =
+            dial_and_handshake(&endpoint, target_addr, cfg, &local_endpoint_id, &on_status);
+        let (conn, ctrl_send, ctrl_recv, bootstrap) = match abort.run(handshake).await {
+            Ok(session) => session,
+            Err(err) => {
+                endpoint.close().await;
+                return Err(err);
             }
         };
+        drop(abort);
 
         let bootstrap_json = serde_json::to_string(&bootstrap).unwrap_or_else(|_| "{}".to_owned());
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -418,20 +396,45 @@ fn spawn_background_pumps(
     });
 
     let on_vid_cb = Arc::new(on_video);
+    let epoch_gate = Rc::new(RefCell::new(VideoEpochGate::new()));
     spawn_local(async move {
         while let Ok(mut stream) = conn.accept_uni().await {
             let vid_cb = Arc::clone(&on_vid_cb);
+            let gate = Rc::clone(&epoch_gate);
             spawn_local(async move {
                 let mut hdr_buf = [0u8; VIDEO_FRAME_HEADER_SIZE];
+                if stream.read_exact(&mut hdr_buf).await.is_err() {
+                    return;
+                }
+                let mut stream_gen = gate.borrow().current();
+                let mut have_header = match gate.borrow_mut().on_stream_first_block(&hdr_buf) {
+                    VideoStreamPrefixOutcome::AcceptedEpoch(next_gen) => {
+                        stream_gen = next_gen;
+                        false
+                    }
+                    VideoStreamPrefixOutcome::DropStaleEpoch => return,
+                    VideoStreamPrefixOutcome::NotEpochPrefix => true,
+                };
                 loop {
-                    if stream.read_exact(&mut hdr_buf).await.is_err() {
+                    if !gate.borrow().is_current(stream_gen) {
                         break;
                     }
+                    if !have_header && stream.read_exact(&mut hdr_buf).await.is_err() {
+                        break;
+                    }
+                    have_header = false;
                     let Ok(header) = VideoFrameHeader::decode(&hdr_buf) else {
                         break;
                     };
+                    // 读取载荷前后双检路由代际，既省去旧流内存分配也避免慢尾帧覆盖新路径画面。
+                    if !gate.borrow().is_current(stream_gen) {
+                        break;
+                    }
                     let mut payload = vec![0u8; header.payload_len as usize];
                     if header.payload_len > 0 && stream.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    if !gate.borrow().is_current(stream_gen) {
                         break;
                     }
                     let args = Array::new();

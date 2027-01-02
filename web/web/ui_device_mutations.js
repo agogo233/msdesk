@@ -184,7 +184,7 @@ export async function toggleFavoriteHostDevice(state, endpointId, options = {}) 
   });
 }
 
-/** 归一化 WoL 配置为三态 PATCH 字段：null 清除整组，undefined 省略，其余原样/数值校验。 */
+/** 归一化规范 WoL 字段（`wol_mac` / `wol_broadcast` / `wol_port`）为三态 PATCH 对象。 */
 function buildWolPatch(config) {
   if (config === null || config === undefined) {
     return { wol_mac: null, wol_broadcast: null, wol_port: null };
@@ -194,38 +194,18 @@ function buildWolPatch(config) {
   }
   const has = (key) => Object.prototype.hasOwnProperty.call(config, key);
   const patch = {};
-  const mac = has("wol_mac")
-    ? config.wol_mac
-    : has("mac")
-      ? config.mac
-      : has("mac_address")
-        ? config.mac_address
-        : has("macAddress")
-          ? config.macAddress
-          : undefined;
-  if (mac !== undefined) patch.wol_mac = mac === null ? null : String(mac).trim();
-  const broadcast = has("wol_broadcast")
-    ? config.wol_broadcast
-    : has("broadcast")
-      ? config.broadcast
-      : has("broadcast_addr")
-        ? config.broadcast_addr
-        : has("broadcastAddr")
-          ? config.broadcastAddr
-          : undefined;
-  if (broadcast !== undefined) {
-    patch.wol_broadcast = broadcast === null ? null : String(broadcast).trim();
+  if (has("wol_mac") && config.wol_mac !== undefined) {
+    patch.wol_mac = config.wol_mac === null ? null : String(config.wol_mac).trim();
   }
-  const port = has("wol_port")
-    ? config.wol_port
-    : has("port")
-      ? config.port
-      : undefined;
-  if (port !== undefined) {
-    if (port === null) {
+  if (has("wol_broadcast") && config.wol_broadcast !== undefined) {
+    patch.wol_broadcast =
+      config.wol_broadcast === null ? null : String(config.wol_broadcast).trim();
+  }
+  if (has("wol_port") && config.wol_port !== undefined) {
+    if (config.wol_port === null) {
       patch.wol_port = null;
     } else {
-      const numericPort = Number(port);
+      const numericPort = Number(config.wol_port);
       if (!Number.isInteger(numericPort) || numericPort < 1 || numericPort > 65535) {
         throw new Error("WoL 端口必须在 1 到 65535 之间");
       }

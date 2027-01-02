@@ -43,9 +43,9 @@
 
 - **Apple HIG 极简工作台（与桌面端 1:1 视觉同源）**：40px 品牌顶栏收敛 `[主题][账号][设置]`（再点返回原视图），228px 纯净侧栏聚焦「快速连接」、可折叠「我的设备」（配原创几何 OS 图标）与只读「更多」主控节点分组（本机浏览器 + 移动端/网页端信息页）；设备页采用顶部设备指挥卡 + `2×2` 快捷工具网格，补齐**服务端优先主机管理闭环**（重命名、收藏、WoL 配置与删除）与**窄屏自适应**；会话窗配备 `356px` 三分段控制中心（`画质 / 视图 / 工具` + `1~3/←/→` 快捷键 + 固定底栏）与右下角双列磨砂性能 HUD（垂直对齐零重叠）。
 - **零安装静态部署与原子缓存更新**：纯静态 HTML / ES 模块 / CSS + WASM，配合 `nndesk-server --web-dir` 开箱同源托管；构建脚本自动计算内容哈希注入 `sw.js` 与 `transport.js`（`?v=<BUILD_ID>`），彻底杜绝发版新旧缓存混配。
-- **Scheme B 双通道传输与无感链路诊断**：先经同源 `/relay` 建立加密 Iroh QUIC 会话，后台并发竞速 **WebRTC P2P** 零中继直连并在断链时无缝热回退；内置 5 步无感链路诊断与 8 分支白话排障，一键复制 Clash / Surge 分流规则。
-- **WebCodecs 硬解、跨窗弹出与 64 KiB 流式大文件**：支持 **HEVC / H.264** 双向自由切换与三级自愈解码、48 kHz Opus 音频播放、单一光标所有权无损同步、1:1 独立系统弹窗（绕过后台标签 rAF 冻结）与 Document 画中画、多屏切换、拼音搜索启动远端应用，以及恒定 `< 4 MiB` 内存的 **64 KiB** 流式上传/下载（兼容 `AcceptWithPath` 与增量 `BLAKE3` 完整性校验）。
-- **端到端安全、多标签会话仲裁与零卡键防护**：浏览器本地持久化 Ed25519 身份密钥（`EndpointId`），支持同账号免密信任（`role = "controller"`）、6 位无人值守/临时协助口令智能协商，以及服务端注册策略感知与 `429` 冷却倒计时；通过 **Web Locks** 串行保护跨标签页会话所有权与 30s 轮询恢复，登出主动解绑白名单并轮换本地密钥；弹层/抽屉打开自动阻断键盘透传并释放修饰键，跨屏/失焦绝不卡键卡拖拽。
+- **Scheme B 双通道传输、QUIC `video_epoch` 过滤与无感链路诊断**：先经同源 `/relay` 建立加密 Iroh QUIC 会话，Plane 2 在读帧头/载荷前后双检 `NNDeskEpoch1` 路由代次前导并即时丢弃慢旧流尾帧；后台并发竞速 **WebRTC P2P** 零中继直连并在断链时无缝热回退；内置 5 步无感链路诊断与 8 分支白话排障，一键复制 Clash / Surge 分流规则。
+- **WebCodecs 硬解、原始像素 1:1 与 64 KiB 流式大文件**：支持 **HEVC / H.264** 双向自由切换与可持久化**清晰文字模式**（`≤1440p / H.264 / 30 fps`）、防卡死 `lastAcceptedSeq` 与单槽流重启回绕状态机、基于真实呈现时刻的 **HUD 帧率统计**、**原始像素 1:1** 拖动平移视图、macOS 平滑高分辨率滚轮累积与 4 档速度（`25% / 50% / 75% / 100%`）、独立的 `48 kHz` Opus 音频引擎（`media_audio.js`）、现代单一光标所有权无损同步（`CursorPresentationChanged` / `CursorState`）、1:1 独立系统弹窗（校验 `origin + source`，绕过后台标签 rAF 冻结）与 Document 画中画、多屏切换、拼音搜索启动远端应用（`AppsCatalogV2`），以及恒定 `< 4 MiB` 内存的 **64 KiB** 流式上传/下载（兼容 `AcceptWithPath` 与增量 `BLAKE3` 完整性校验）。
+- **端到端安全、同账号显式接管与零卡键防护**：HTML 启用严格 CSP 元标签、全量 DOM 安全渲染（零 `innerHTML` 拼接）与弹窗 `postMessage` 来源+源窗口双校验；浏览器本地持久化 Ed25519 身份密钥（`EndpointId`），支持同账号免密信任（`role = "controller"`）、**同账号显式接管二次确认弹窗与被接管断连横幅**（禁自动重连防互踢）、6 位无人值守/临时协助口令智能协商，以及服务端注册策略感知与 `429` 冷却倒计时；通过 **Web Locks** 串行保护跨标签页会话所有权与 30s 轮询恢复，登出主动解绑白名单并轮换本地密钥；弹层/抽屉打开自动阻断键盘透传并释放修饰键，跨屏/失焦绝不卡键卡拖拽。
 
 ## 快速开始
 
@@ -55,8 +55,8 @@
 2. 解压后将目录路径传给 [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server)：
 
 ```bash
-tar -xzf nndesk-web-v0.1.32-dist.tar.gz
-nndesk-server --web-dir ./nndesk-web-v0.1.32
+tar -xzf nndesk-web-v0.1.33-dist.tar.gz
+nndesk-server --web-dir ./nndesk-web-v0.1.33
 ```
 
 3. 浏览器访问自建服地址 `https://<your-server>/web/`（本机调试访问 `http://localhost:18080/web/`）即可使用。
@@ -83,12 +83,12 @@ nndesk-server --web-dir ./nndesk-web-v0.1.32
 #### 本地验证
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
-cargo test --locked
-node --test tests/web_media_and_stream_test.mjs
-python3 scripts/test-generate-release-notes.py
+cargo fmt -p nndesk-web -- --check
+cargo --locked clippy --all-targets -- -D warnings
+RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo --locked clippy --target wasm32-unknown-unknown -- -D warnings
+cargo --locked test
+node --test tests/*.mjs
+python3 -B scripts/test-generate-release-notes.py
 ```
 
 ## 浏览器支持

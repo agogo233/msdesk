@@ -8,6 +8,7 @@ import {
 } from "./api_http.js";
 import {
   authSessionMatches,
+  clearBrowserIdentityKey,
   hasConflictingAuthSession,
   tryClearAuthSessionIfMatchingLocked,
   loadAuthSession,
@@ -64,9 +65,7 @@ export async function logoutAccount(
     (typeof isStillCurrent !== "function" || Boolean(isStillCurrent()));
   if (!canUseBrowserIdentity) resolvedEndpointId = "";
   if (rotateIdentity && canUseBrowserIdentity) {
-    try {
-      localStorage.removeItem("nndesk_web_ed25519_sk_v1");
-    } catch {}
+    clearBrowserIdentityKey();
   }
 
   const result = {
