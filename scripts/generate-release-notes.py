@@ -48,7 +48,7 @@ NOTICE_LINES = (
     "### 注意",
     "",
     "- 系统安装包当前未做平台代码签名：Windows 可能触发 SmartScreen 提示，macOS 需在“系统设置 → 隐私与安全性”中手动允许或在 Finder 中右键打开。",
-    "- 应用内自更新会在安装前校验安装包 SHA-256 摘要；下载后亦可使用 `SHA256SUMS.txt` 手动校验。",
+    "- 本构建已禁用应用内自动更新，请从 Releases 页下载新版安装包手动安装；安装前可用 `SHA256SUMS.txt` 手动校验摘要。",
     "- nnDesk 采用 `GPL-3.0-or-later` 开源协议，可选配套自建服务端 [nnDesk Server](https://github.com/kongweiguang/nndesk-server) 与移动端 [nnDesk Mobile](https://github.com/kongweiguang/nndesk-mobile)。",
 )
 
@@ -94,8 +94,8 @@ def render_download_section(tag: str) -> list[str]:
         "### 下载与安装",
         "",
         f"- **Windows x64**：`nnDesk-{tag}-windows-x86_64-setup.exe`（Inno Setup 安装包，含桌面客户端与可选 `nndesk-host` 系统服务）",
-        f"- **macOS Apple Silicon**：`nnDesk-{tag}-macos-aarch64.dmg`（打开 DMG 拖入 Applications；`nnDesk-{tag}-macos-aarch64.app.tar.gz` 供应用内自更新使用）",
-        f"- **Linux x64**：`nnDesk-{tag}-linux-x86_64.AppImage`（可直接运行与自更新）或 `nnDesk-{tag}-linux-x86_64.deb`（Debian / Ubuntu 安装包）",
+        f"- **macOS Apple Silicon**：`nnDesk-{tag}-macos-aarch64.dmg`（打开 DMG 拖入 Applications；`nnDesk-{tag}-macos-aarch64.app.tar.gz` 为备用手动下载包）",
+        f"- **Linux x64**：`nnDesk-{tag}-linux-x86_64.AppImage`（可直接运行，更新请下载新版后手动替换）或 `nnDesk-{tag}-linux-x86_64.deb`（Debian / Ubuntu 安装包）",
         "- **完整性校验**：`SHA256SUMS.txt`（SHA-256 校验清单）",
     ]
 
