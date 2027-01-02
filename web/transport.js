@@ -31,42 +31,69 @@ export async function ensureWasmLoaded() {
 }
 
 /**
+ * 统一解析当前浏览器所在的平台标识（与后端 `DeviceOs` 枚举对齐，供注册、展示与按键映射复用）。
+ */
+export function detectPlatformOs() {
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+  if (/iPhone|iPad/i.test(ua)) return "ios";
+  if (/Android/i.test(ua)) return "android";
+  if (/Macintosh|Mac OS X/i.test(ua)) return "macos";
+  if (/Windows/i.test(ua)) return "windows";
+  return "linux";
+}
+
+/**
  * 探测当前浏览器的可读设备名称（用于 `HandshakeHello.client_name` 与账号主控节点注册）。
  */
 export function detectBrowserClientName() {
-  const ua = navigator.userAgent || "";
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
   let browser = "Browser";
   if (ua.includes("Edg/")) browser = "Edge";
   else if (ua.includes("Chrome/")) browser = "Chrome";
   else if (ua.includes("Firefox/")) browser = "Firefox";
   else if (ua.includes("Safari/")) browser = "Safari";
 
-  let os = "";
-  if (/iPhone|iPad/i.test(ua)) os = "iOS";
-  else if (/Android/i.test(ua)) os = "Android";
-  else if (/Macintosh|Mac OS X/i.test(ua)) os = "macOS";
-  else if (/Windows/i.test(ua)) os = "Win";
-  else if (/Linux/i.test(ua)) os = "Linux";
+  const osLabels = { ios: "iOS", android: "Android", macos: "macOS", windows: "Win", linux: "Linux" };
+  const os = osLabels[detectPlatformOs()] || "";
   return os ? `nnDesk Web (${browser}·${os})` : `nnDesk Web (${browser})`;
 }
 
 /**
- * 探测当前浏览器操作系统标识（与后端 `DeviceOs` 对应，用于跨系统快捷键重映射）。
+ * 探测当前浏览器快捷键映射 OS 标识（iOS 复用 macOS Cmd 映射，Android 复用 Linux Ctrl 映射）。
  */
 export function detectBrowserOs() {
-  const ua = navigator.userAgent || "";
-  if (/Macintosh|Mac OS X|iPhone|iPad/i.test(ua)) return "macos";
-  if (/Windows/i.test(ua)) return "windows";
+  const platform = detectPlatformOs();
+  if (platform === "ios" || platform === "macos") return "macos";
+  if (platform === "windows") return "windows";
   return "linux";
+}
+
+/** 将网页画质选项编码为协议已有的档位。14 Mbps 保持默认档，其他码率随自定义配置下发。 */
+export function buildProfileUpdate({ maxBitrateKbps, targetFps, useHevc, audioEnabled }) {
+  return {
+    UpdateProfile: {
+      quality_preset: maxBitrateKbps === 14_000 ? "Balanced" : "Custom",
+      target_fps: targetFps,
+      min_bitrate_kbps: Math.min(2000, maxBitrateKbps),
+      max_bitrate_kbps: maxBitrateKbps,
+      bitrate_mode: maxBitrateKbps === 14_000 ? "Auto" : "Custom",
+      preferred_codec: useHevc ? "Hevc" : "H264",
+      chroma: "Yuv420",
+      color_depth: "Bit8",
+      cursor_mode: "DesktopLocal",
+      audio_enabled: audioEnabled,
+      clipboard_sync: true,
+    },
+  };
 }
 
 /**
  * nnDesk 浏览器混合传输客户端：对外暴露统一的控制/数据报/批量流收发接口。
  */
 export class NnDeskHybridTransport {
-  constructor(callbacks) {
+  constructor(callbacks, wasm = null) {
     this.callbacks = callbacks || {};
-    this.wasm = null;
+    this.wasm = wasm;
     this.iroh = null;
     this.webrtc = null;
 
@@ -76,6 +103,7 @@ export class NnDeskHybridTransport {
     this.lastHostEncodeUs = 0;
     this.bootstrap = null;
     this.closed = false;
+    this.sessionAbort = null;
 
     this.pingSeq = 1;
     this.pingTimer = null;
@@ -86,12 +114,26 @@ export class NnDeskHybridTransport {
    * 建立到远端主机的完整会话：懒加载 WASM → `iroh-relay` 握手协商 → 并发竞速 WebRTC P2P。
    */
   async connect(opts) {
+    if (this.sessionAbort) throw new Error("会话正在连接或已连接");
     this.closed = false;
+    this.linkMode = "connecting";
+    const session = new AbortController();
+    this.sessionAbort = session;
+    try {
+      return await this.connectWithSignal(opts, session.signal);
+    } catch (err) {
+      if (this.sessionAbort === session) this.close();
+      throw err;
+    }
+  }
+
+  /** 关闭时中止本轮 WASM 拨号，防止旧握手在立即重连后继续占用同一个中继身份。 */
+  async connectWithSignal(opts, signal) {
     const onStep = (step, detail) => this.callbacks.onStep?.(step, detail);
 
     onStep("loading_wasm", "正在加载零依赖 WASM 加密与协议内核...");
-    this.wasm = await ensureWasmLoaded();
-    if (this.closed) throw new Error("连接已取消");
+    this.wasm ??= await ensureWasmLoaded();
+    if (signal.aborted) throw new Error("连接已取消");
     const identity = this.wasm.get_or_create_browser_identity();
 
     const relayUrls = (opts.relayUrls || []).map((u) => String(u || "").trim()).filter(Boolean);
@@ -104,16 +146,21 @@ export class NnDeskHybridTransport {
       auth_method: opts.authMethod || "",
       credential: opts.credential || "",
       view_only: Boolean(opts.viewOnly),
+      text_mode: opts.textMode === true,
       supports_hevc: Boolean(opts.supportsHevc),
       audio_enabled: opts.audioEnabled !== false,
       target_fps: opts.targetFps || 60,
       max_bitrate_kbps: opts.maxBitrateKbps || 20_000,
+      force_takeover: Boolean(opts.forceTakeover),
     };
 
     onStep("iroh", "正在通过加密中继建连并执行挑战响应鉴权...");
-    const onControl = (msgObj, rawBytes) => this.handleIncomingControl(msgObj, rawBytes, "iroh");
+    // closed 在重连时会恢复，只有本次会话自己的 signal 能隔离上一轮迟到的消息。
+    const onControl = (msgObj, rawBytes) => {
+      if (!signal.aborted) this.handleIncomingControl(msgObj, rawBytes, "iroh");
+    };
     const onVideo = (seq, tsUs, displayId, codec, flags, encodeTimeUs, payload) => {
-      if (this.closed) return;
+      if (signal.aborted) return;
       this.lastHostEncodeUs = encodeTimeUs || this.lastHostEncodeUs;
       this.callbacks.onVideoFrame?.({
         frameSeq: seq,
@@ -125,9 +172,12 @@ export class NnDeskHybridTransport {
         payload,
       });
     };
-    const onDatagram = (rawBytes) => this.handleIncomingDatagram(rawBytes);
+    const onDatagram = (rawBytes) => {
+      if (!signal.aborted) this.handleIncomingDatagram(rawBytes);
+    };
     const onStatus = (state, detail) => {
-      if (state === "disconnected" && !this.closed) {
+      if (signal.aborted) return;
+      if (state === "disconnected") {
         this.close(false);
         this.callbacks.onDisconnected?.(detail);
       } else {
@@ -140,9 +190,10 @@ export class NnDeskHybridTransport {
       onControl,
       onVideo,
       onDatagram,
-      onStatus
+      onStatus,
+      signal
     );
-    if (this.closed) {
+    if (signal.aborted) {
       try { iroh.close(); } catch {}
       throw new Error("连接已取消");
     }
@@ -158,39 +209,50 @@ export class NnDeskHybridTransport {
         wasm: this.wasm,
         getDisplays: () => this.bootstrap?.displays || [{ id: 0 }],
         getActiveDisplayId: () => this.callbacks.getActiveDisplayId?.() ?? this.bootstrap?.displays?.[0]?.id ?? 0,
-        sendSignal: (k, p, mid, ml) => this.sendWebRtcSignal(k, p, mid, ml),
-        requestIdr: (dispId, code) => this.requestIdrThrottled(dispId, code),
-        onControl: (msg, raw) => this.handleIncomingControl(msg, raw, "webrtc"),
+        sendSignal: (k, p, mid, ml) => {
+          if (!signal.aborted) this.sendWebRtcSignal(k, p, mid, ml);
+        },
+        requestIdr: (dispId, code) => {
+          if (!signal.aborted) this.requestIdrThrottled(dispId, code);
+        },
+        onControl: (msg, raw) => {
+          if (!signal.aborted) this.handleIncomingControl(msg, raw, "webrtc");
+        },
         onVideo: (pkt) => {
+          if (signal.aborted) return;
           this.lastHostEncodeUs = pkt.encodeTimeUs || this.lastHostEncodeUs;
           this.callbacks.onVideoFrame?.(pkt);
         },
-        onDatagram: (raw) => this.handleIncomingDatagram(raw),
+        onDatagram,
         onReady: () => {
+          if (signal.aborted) return;
           this.p2pActive = true;
           this.emitTelemetry();
           this.callbacks.onTransportUpgraded?.();
         },
         onFallback: (reason) => {
+          if (signal.aborted) return;
           this.p2pActive = false;
           this.linkMode = "relay";
           this.emitTelemetry();
           this.callbacks.onRelayFallback?.(reason);
         },
         onPathStats: (mode, rtt) => {
+          if (signal.aborted) return;
           this.linkMode = mode;
           if (rtt > 0) this.rttMs = rtt;
           this.emitTelemetry();
         },
       });
       this.webrtc.start(opts.customIce).catch((err) => {
+        if (signal.aborted) return;
         console.warn("[nnDesk WebRTC] 升级失败，保持 iroh-relay：", err);
         this.webrtc?.triggerFallback(true, "init_error");
       });
     }
 
     this.pingTimer = setInterval(() => {
-      if (this.closed || !this.wasm) return;
+      if (signal.aborted || !this.wasm) return;
       const nowUs = Math.round(performance.now() * 1000);
       this.sendDatagramBytes(this.wasm.wasm_encode_telemetry_ping_dg(this.pingSeq++, nowUs));
     }, 2000);
@@ -202,9 +264,10 @@ export class NnDeskHybridTransport {
    * 节流向被控端发送 `RequestIdr`（200ms 合并窗口防信令风暴）。
    */
   requestIdrThrottled(displayId, reasonCode = 1) {
+    if (this.closed || !this.wasm) return;
     const now = performance.now();
-    const prev = this.lastIdrReqAt.get(displayId) || 0;
-    if (now - prev < 200 || !this.wasm) return;
+    const prev = this.lastIdrReqAt.get(displayId);
+    if (prev !== undefined && now - prev < 200) return;
     this.lastIdrReqAt.set(displayId, now);
     this.sendControlBytes(this.wasm.wasm_encode_request_idr(displayId, reasonCode));
   }
@@ -228,6 +291,21 @@ export class NnDeskHybridTransport {
     if (this.closed || !msgObj || typeof msgObj !== "object") return;
     if (msgObj.WebRtcSignal) {
       this.webrtc?.handleSignal(msgObj.WebRtcSignal);
+      return;
+    }
+    if (msgObj.SessionTakenOver) {
+      const info = msgObj.SessionTakenOver;
+      const byClientName = String(info.by_client_name || "").trim();
+      const reason = String(info.reason || "").trim();
+      // 先关闭传输以中止底层 QUIC 断连回调覆盖原因，再通知 UI 停音视频与输入并严禁自动重连。
+      this.close(false);
+      if (typeof this.callbacks.onTakenOver === "function") {
+        this.callbacks.onTakenOver({ byClientName, reason });
+      } else {
+        this.callbacks.onDisconnected?.(
+          byClientName ? `当前远控已被您的另一台设备「${byClientName}」接管` : "当前远控已被其他设备接管"
+        );
+      }
       return;
     }
     if (msgObj.Ping && this.wasm) {
@@ -346,6 +424,8 @@ export class NnDeskHybridTransport {
   close(notify = false) {
     if (this.closed) return;
     this.closed = true;
+    this.sessionAbort?.abort();
+    this.sessionAbort = null;
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.pingTimer = null;
     this.webrtc?.close();
@@ -353,6 +433,11 @@ export class NnDeskHybridTransport {
     try { this.iroh?.close(); } catch {}
     this.iroh = null;
     this.p2pActive = false;
+    // 同一实例可以立即重连，首帧恢复和链路指标不能沿用旧主机的状态。
+    this.lastIdrReqAt.clear();
+    this.rttMs = 0;
+    this.lastHostEncodeUs = 0;
+    this.bootstrap = null;
     if (notify) this.callbacks.onDisconnected?.("closed");
   }
 }

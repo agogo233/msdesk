@@ -380,7 +380,7 @@ export class AccountAuthController {
     const status = Number(err?.status) || 0;
     const code = String(err?.code || "");
     const message = String(err?.message || "操作失败，请稍后重试");
-    const inviteInvalid = code === "invite_code_invalid" || (status === 403 && /邀请码/.test(message));
+    const inviteInvalid = code === "invite_code_invalid";
     const registrationClosed = code === "registration_closed";
 
     if (registrationClosed || inviteInvalid) this.invalidatePolicyProbe();

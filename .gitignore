@@ -1,5 +1,10 @@
 # @author kongweiguang
 /target/
+**/target/
 /dist/
+/web/pkg/
+.worktrees/
+__pycache__/
+*.py[cod]
 *.log
 .DS_Store

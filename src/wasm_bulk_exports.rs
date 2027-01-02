@@ -17,7 +17,7 @@ use crate::codec::{
     encode_file_chunk_bulk_frame, encode_file_complete_bulk_frame, encode_file_offer_bulk_frame,
     encode_file_transfer_ctrl_frame, encode_webrtc_bulk_mux, parse_transfer_id, split_dc_chunks,
 };
-use crate::file_transfer_compat::sanitize_resolved_path;
+use crate::path_sanitize::sanitize_resolved_path;
 
 fn js_err(msg: impl Into<String>) -> JsValue {
     JsValue::from_str(&msg.into())

@@ -1,7 +1,7 @@
-//! Plane 3 文件传输协议兼容性辅助逻辑（跨平台纯 Rust，宿主端可单测）。
+//! Plane 3 文件传输路径安全校验（跨平台纯 Rust，宿主端可单测）。
 //!
-//! 设计原因：从已超过 500 行的 `src/codec.rs` 独立拆分，集中承载新增线缆变体向 JS 投影前的
-//! 路径安全校验规则，避免在仅 `wasm32` 编译的 `src/wasm_bulk_exports.rs` 中内联业务约束。
+//! 设计原因：集中承载 `AcceptWithPath` 等线缆路径向 JS 投影前的校验规则，
+//! 避免在仅 `wasm32` 编译的 `src/wasm_bulk_exports.rs` 中内联业务约束。
 //!
 //! @author kongweiguang
 

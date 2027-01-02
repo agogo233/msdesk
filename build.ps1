@@ -32,7 +32,7 @@ Push-Location $RootDir
 $prevRustFlags = $env:RUSTFLAGS
 try {
     $env:RUSTFLAGS = '--cfg getrandom_backend="wasm_js"'
-    Invoke-Native "cargo" @("build", "--target", "wasm32-unknown-unknown", "--release") "cargo build wasm32"
+    Invoke-Native "cargo" @("build", "--locked", "--target", "wasm32-unknown-unknown", "--release") "cargo build wasm32"
 } finally {
     if ($null -eq $prevRustFlags) {
         Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
@@ -71,7 +71,7 @@ if ($wasmOpt) {
 
 Write-Host "==> [5/5] 计算产物内容哈希并原子注入 dist/sw.js 与 dist/transport.js ..." -ForegroundColor Cyan
 $hashInputFiles = Get-ChildItem -Recurse -File $DistDir |
-    Where-Object { $_.Extension -in @(".wasm", ".js", ".html", ".css") }
+    Where-Object { $_.Extension -in @(".wasm", ".js", ".html", ".css", ".svg", ".webmanifest") }
 $entries = New-Object System.Collections.Generic.List[string]
 foreach ($f in $hashInputFiles) {
     $fh = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()

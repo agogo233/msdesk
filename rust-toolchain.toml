@@ -1,7 +1,7 @@
 # @author kongweiguang
-# 与 code/nndesk 工具链 1.98.1 严格对齐（domain/protocol 声明 rust-version = 1.98），并自动拉取浏览器目标。
+# 与相邻 nnDesk 的 domain / protocol 共享库使用相同的 Rust 工具链，并安装浏览器目标。
 [toolchain]
-channel = "1.98.1"
+channel = "1.100.0"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
 targets = ["wasm32-unknown-unknown"]

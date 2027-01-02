@@ -118,7 +118,7 @@ export function saveRecentTarget(target, label) {
 export function renderRecentChips() {
   const box = $("recent-chips");
   if (!box) return;
-  box.innerHTML = "";
+  box.replaceChildren();
   const list = loadRecents();
   box.hidden = list.length === 0;
   if (!list.length) return;
@@ -292,6 +292,39 @@ export function wireAuthStorageEvents(state, showToast) {
   return () => window.removeEventListener?.("storage", listener);
 }
 
+/** 快速连接与设备页共享本浏览器的画质选择，不记录设备、账号或本次强制中继选项。 */
+export function wireTextModePreference(state) {
+  const boxes = [$("assist-text-clarity"), $("dev-text-clarity")].filter(Boolean);
+  for (const box of boxes) {
+    box.checked = state.settings.textMode === true;
+    box.onchange = () => {
+      state.settings = { ...state.settings, textMode: box.checked };
+      saveServerSettings({ textMode: box.checked });
+      for (const other of boxes) other.checked = box.checked;
+    };
+  }
+}
+
+/** 连接、仅观看、文件和强制中继共用当前设备及画质选择，点击时再读取，避免切换设备后沿用旧值。 */
+export function wireDeviceSessionButtons(state, selectedHost, startSession) {
+  const connectSelected = (extra = {}) => {
+    const dev = selectedHost();
+    if (!dev || !dev.online || !state.auth?.token) return;
+    startSession({
+      rawTarget: dev.endpoint_id,
+      authMethod: "trusted",
+      relayUrlOverride: dev.relay_url || "",
+      hostNameHint: dev.name,
+      textMode: $("dev-text-clarity")?.checked === true,
+      ...extra,
+    });
+  };
+  $("btn-dev-connect").onclick = () => connectSelected();
+  $("btn-dev-viewonly").onclick = () => connectSelected({ viewOnly: true });
+  $("btn-dev-files").onclick = () => connectSelected({ openFilesAfter: true });
+  $("btn-dev-force-relay").onclick = () => connectSelected({ forceRelay: true });
+}
+
 /**
  * 绑定主控制台事件与协助口令智能拆分；自动拆填的分享 PIN 保留显式来源，手工编辑后立即失效。
  */
@@ -349,6 +382,7 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
   $("set-swap-mod").onchange = (e) => {
     state.settings = saveServerSettings({ swapCtrlCmd: e.target.checked });
   };
+  wireTextModePreference(state);
 
   for (const [id, key] of [
     ["set-server-url", "serverUrl"],
@@ -368,7 +402,7 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
     withButtonBusy($("btn-test-server"), "探测中...", async () => {
       try {
         const res = await probeServerHealth($("set-server-url").value);
-        const relayOn = res.embedded_relay_enabled ?? res.relay_enabled;
+        const relayOn = res.embedded_relay_enabled;
         $("set-server-probe").textContent = `连通正常（${res.rttMs} ms）· 内置中继：${relayOn ? "已启用" : "未启用"}`;
       } catch (err) {
         $("set-server-probe").textContent = `探测失败：${err.message}`;
@@ -399,6 +433,9 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
         rawTarget: $("assist-target").value,
         credential: $("assist-cred").value,
         authMethod: $("assist-cred").dataset.authMethod || "",
+        // 建连以本页当前勾选为准，另一标签页可以有不同选择。
+        textMode: $("assist-text-clarity")?.checked === true,
+        forceRelay: $("assist-force-relay")?.checked === true,
       })
     );
   };
@@ -477,21 +514,7 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
     if (state.selectedItem?.kind !== "host") return null;
     return state.devices.find((device) => String(device.endpoint_id ?? "") === state.selectedItem.endpointId) || null;
   };
-  const connectSelected = (extra = {}) => {
-    const dev = selectedHost();
-    if (!dev || !dev.online || !state.auth?.token) return;
-    startSession({
-      rawTarget: dev.endpoint_id,
-      authMethod: "trusted",
-      relayUrlOverride: dev.relay_url || "",
-      hostNameHint: dev.name,
-      ...extra,
-    });
-  };
-  $("btn-dev-connect").onclick = () => connectSelected();
-  $("btn-dev-viewonly").onclick = () => connectSelected({ viewOnly: true });
-  $("btn-dev-files").onclick = () => connectSelected({ openFilesAfter: true });
-  $("btn-dev-force-relay").onclick = () => connectSelected({ forceRelay: true });
+  wireDeviceSessionButtons(state, selectedHost, startSession);
   $("btn-dev-copy-ep").onclick = async () => {
     const dev = selectedHost();
     if (!dev) return;

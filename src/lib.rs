@@ -7,14 +7,18 @@
 //! @author kongweiguang
 
 pub mod codec;
-pub mod file_transfer_compat;
+pub mod control_projection;
 pub mod keymap_hid;
+pub mod path_sanitize;
 pub mod quic_crypto;
 pub mod session_auth;
 pub mod ticket;
+pub mod video_epoch_gate;
 
 #[cfg(target_arch = "wasm32")]
 pub mod session;
+#[cfg(target_arch = "wasm32")]
+mod session_dial;
 #[cfg(target_arch = "wasm32")]
 mod session_handshake;
 #[cfg(target_arch = "wasm32")]

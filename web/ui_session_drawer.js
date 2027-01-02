@@ -16,7 +16,7 @@ export function renderAppsV2List(state, closePopovers, showToast) {
   if (!box) return;
   const query = $("apps-v2-search")?.value || "";
   const wasm = state.transport?.wasm;
-  box.innerHTML = "";
+  box.replaceChildren();
   if (!state.grantedFullControl || state.viewOnly) {
     const tip = document.createElement("div");
     tip.className = "hint";
@@ -80,7 +80,7 @@ export function renderAppsV2List(state, closePopovers, showToast) {
 export function renderTransferList(state, tasks) {
   const box = $("transfer-list");
   if (!box) return;
-  box.innerHTML = "";
+  box.replaceChildren();
   if (!tasks.length) {
     const empty = document.createElement("p");
     empty.className = "hint";
@@ -142,7 +142,7 @@ export async function loadRemoteDir(state, showToast, path = "") {
     state.fsParent = listing.parent || null;
     $("fs-current-path").textContent = state.fsPath || "此电脑";
     const box = $("fs-entry-list");
-    box.innerHTML = "";
+    box.replaceChildren();
     for (const entry of listing.entries || []) {
       const row = document.createElement("div");
       row.className = "fs-row";
@@ -162,7 +162,7 @@ export async function loadRemoteDir(state, showToast, path = "") {
     }
   } catch (err) {
     const box = $("fs-entry-list");
-    box.innerHTML = "";
+    box.replaceChildren();
     const p = document.createElement("p");
     p.className = "hint";
     p.textContent = `目录加载失败：${err.message}`;

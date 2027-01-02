@@ -1,26 +1,23 @@
 //! `nndesk/1` 浏览器主控端握手鉴权配置、能力矩阵与挑战响应纯逻辑（主机端可单测）。
 //!
 //! 设计原因：把握手消息构造、凭据选择（临时 6 位 PIN / 无人值守密码 / 同账号免密 `TrustedPeerKey`）
-//! 与 `ControlMessage` 容错流解码逻辑独立为纯 Rust 模块，使宿主 `cargo test` 能在不依赖 wasm32
-//! 浏览器的前提下完整验证鉴权证明、流协商与未知扩展变体跳过逻辑。
+//! 与准入冲突投影独立为纯 Rust 模块，使宿主 `cargo test` 能在不依赖 wasm32 浏览器的前提下
+//! 完整验证鉴权证明、流协商与接管冲突脱敏规则；光标/能力 JS 投影已拆至 `control_projection.rs`。
 //!
 //! @author kongweiguang
 
 use nndesk_domain::{
-    AccessMode, ChromaSubsampling, ColorDepth, CursorBackendCapabilities, CursorCaptureMode,
-    CursorFallbackReason, CursorMode, CursorPresentation, DeviceOs, QualityPreset, StreamProfile,
-    VideoCodecKind,
+    AccessMode, BitrateMode, ChromaSubsampling, ColorDepth, CursorMode, DeviceOs, QualityPreset,
+    StreamProfile, VideoCodecKind,
 };
 use nndesk_protocol::{
-    AuthMethod, AuthProof, CodecCapabilities, ControlMessage, CursorBitmap,
-    CursorPresentationUpdate, CursorShapeUpdate, CursorStateUpdate, CursorStreamScope,
-    FEAT_APPS_CATALOG_V2, FEAT_CURSOR_PRESENTATION, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT,
-    FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL, HandshakeHello, PROTOCOL_VERSION,
-    PeerCapabilitiesExtInfo, compute_auth_proof_digest,
+    AuthMethod, AuthProof, CodecCapabilities, ControlMessage, FEAT_APPS_CATALOG_V2,
+    FEAT_CURSOR_PRESENTATION, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER,
+    FEAT_SAME_ACCOUNT_TAKEOVER, FEAT_WEBRTC_SIGNAL, HandshakeHello, PROTOCOL_VERSION,
+    PeerCapabilitiesExtInfo, SessionTakeoverConflict, compute_auth_proof_digest,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::codec::u64_decimal;
 use crate::keymap_hid::parse_device_os;
 
 /// Plane 0 控制流首字节路由标签（与 `nndesk-transport` `STREAM_TAG_CONTROL` 严格一致）。
@@ -31,6 +28,91 @@ pub const TRUSTED_PEER_CREDENTIAL: &[u8] = b"trusted-peer";
 
 /// 主机明确拒绝凭据时的线缆理由；其他拒绝原因不得触发自动换方式重试。
 pub const CREDENTIAL_AUTH_FAILED_REASON: &str = "凭据错误或临时 PIN 已过期";
+
+const DESKTOP_BUSY_MESSAGE: &str = "远端桌面正被其他会话占用，请稍后再试";
+
+/// 鉴权通过后，主机仍可能在分配桌面时拒绝会话；提取面向用户的拒绝原因且不自动重试凭据。
+///
+/// 约束：结构化 `SessionTakeoverConflict` 已由握手主循环优先拦截并走显式接管弹窗路径，
+/// 本函数仅处理 `AuthResult { accepted: false, .. }` 拒绝消息。
+pub fn negotiation_rejection(message: &ControlMessage) -> Option<&str> {
+    match message {
+        ControlMessage::AuthResult {
+            accepted: false,
+            reason,
+            ..
+        } => {
+            let reason = reason.as_deref().unwrap_or_default().trim();
+            if reason.is_empty() {
+                Some("对端拒绝流协商")
+            } else {
+                Some(reason)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 面向浏览器的结构化同账号接管冲突载荷（camelCase 与前端 JS 字段直接对齐）。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebTakeoverConflictPayload {
+    pub code: String,
+    pub holder_name: String,
+    pub takeover_allowed: bool,
+    pub reason: String,
+    pub message: String,
+}
+
+/// 清洗冲突说明文案，空值统一回退通用占用提示。
+fn sanitize_takeover_reason(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DESKTOP_BUSY_MESSAGE.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 将协议 `SessionTakeoverConflict` 转换为浏览器结构化冲突对象。
+///
+/// 约束：仅当 `takeover_allowed == true` 时保留 `holder_name` 供二次确认弹窗展示；
+/// 禁止接管时清空 `holder_name` 并返回通用占用文案，避免向非同账号对端泄露设备名称。
+pub fn takeover_conflict_payload(conflict: &SessionTakeoverConflict) -> WebTakeoverConflictPayload {
+    let allowed = conflict.takeover_allowed;
+    let holder_name = if allowed {
+        conflict.holder_name.trim().to_owned()
+    } else {
+        String::new()
+    };
+    let reason = if allowed {
+        sanitize_takeover_reason(&conflict.reason)
+    } else {
+        DESKTOP_BUSY_MESSAGE.to_owned()
+    };
+    let message = if allowed && !holder_name.is_empty() {
+        format!("远端桌面正由「{holder_name}」使用，是否接管？")
+    } else if allowed {
+        "远端桌面正由您的另一台设备使用，是否接管？".to_owned()
+    } else {
+        DESKTOP_BUSY_MESSAGE.to_owned()
+    };
+    WebTakeoverConflictPayload {
+        code: "takeover_conflict".to_owned(),
+        holder_name,
+        takeover_allowed: allowed,
+        reason,
+        message,
+    }
+}
+
+/// 将结构化接管冲突编码为 JS 异常对象，失败时退回可读错误文本。
+#[cfg(target_arch = "wasm32")]
+pub fn takeover_conflict_to_js(conflict: &SessionTakeoverConflict) -> wasm_bindgen::JsValue {
+    let payload = takeover_conflict_payload(conflict);
+    serde_wasm_bindgen::to_value(&payload)
+        .unwrap_or_else(|_| wasm_bindgen::JsValue::from_str(&payload.message))
+}
 
 /// 浏览器端发起连接时的配置参数（支持协助票据/PIN、无人值守密码与同账号免密直连）。
 #[derive(Clone, Debug, Deserialize)]
@@ -54,12 +136,18 @@ pub struct WebConnectConfig {
     pub view_only: bool,
     #[serde(default = "default_true")]
     pub supports_hevc: bool,
+    /// 本次会话主动选择文字模式时限制协商分辨率，旧调用方保持原来的上限。
+    #[serde(default)]
+    pub text_mode: bool,
     #[serde(default = "default_true")]
     pub audio_enabled: bool,
     #[serde(default = "default_max_fps")]
     pub target_fps: u16,
     #[serde(default = "default_max_bitrate_kbps")]
     pub max_bitrate_kbps: u32,
+    /// 用户确认同账号接管弹窗后置 `true`，握手在 `UpdateProfile` 前显式发送接管请求。
+    #[serde(default)]
+    pub force_takeover: bool,
 }
 
 /// 单次用户连接的鉴权状态；集中保存自动/显式凭据判定与唯一回退预算。
@@ -131,273 +219,11 @@ pub struct SessionBootstrapSummary {
     pub remote_host_name: Option<String>,
     pub remote_capabilities: Option<nndesk_protocol::HostPlatformCapabilities>,
     pub peer_ext: Option<PeerCapabilitiesExtInfo>,
-    /// 是否协商了现代光标呈现协议；现代主机不使用后端标签猜测采集形态。
+    /// 是否显式协商了现代 `FEAT_CURSOR_PRESENTATION` 光标呈现协议。
     #[serde(default)]
     pub cursor_presentation_supported: bool,
-    /// 仅旧版主机根据 `SCK` / `PipeWire` 等后端标签推断的采集形态。
-    #[serde(default)]
-    pub legacy_cursor_capture_mode: Option<CursorCaptureMode>,
     pub displays: Vec<nndesk_protocol::DisplayDescriptor>,
     pub negotiated: nndesk_protocol::StreamNegotiation,
-}
-
-/// JS 版流 Scope；嵌套的 64 位 generation/window_id 也必须避免 Number 序列化。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum WebCursorStreamScope {
-    Display {
-        display_id: u16,
-        #[serde(with = "u64_decimal")]
-        binding_generation: u64,
-    },
-    AppWindow {
-        #[serde(with = "u64_decimal")]
-        window_id: u64,
-        stream_slot: u16,
-        #[serde(with = "u64_decimal")]
-        generation: u64,
-    },
-}
-
-impl From<&CursorStreamScope> for WebCursorStreamScope {
-    fn from(scope: &CursorStreamScope) -> Self {
-        match scope {
-            CursorStreamScope::Display {
-                display_id,
-                binding_generation,
-            } => Self::Display {
-                display_id: *display_id,
-                binding_generation: *binding_generation,
-            },
-            CursorStreamScope::AppWindow {
-                window_id,
-                stream_slot,
-                generation,
-            } => Self::AppWindow {
-                window_id: *window_id,
-                stream_slot: *stream_slot,
-                generation: *generation,
-            },
-        }
-    }
-}
-
-/// 投影到 JS 的现代光标呈现迁移，显式暴露内嵌标记与显示器绑定代次。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct WebCursorPresentationEvent {
-    pub stream: WebCursorStreamScope,
-    pub display_id: Option<u16>,
-    #[serde(with = "u64_decimal")]
-    pub binding_generation: u64,
-    #[serde(with = "u64_decimal")]
-    pub epoch: u64,
-    pub requested_mode: CursorMode,
-    pub capture_mode: CursorCaptureMode,
-    pub embedded: bool,
-    pub effective_mode: CursorPresentation,
-    #[serde(with = "u64_decimal")]
-    pub effective_from_frame_seq: u64,
-    pub fallback_reason: Option<CursorFallbackReason>,
-}
-
-/// 投影到 JS 的光标状态；位置-only 增量保留 `shape_id`，由前端复用已缓存位图。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct WebCursorStateEvent {
-    pub stream: WebCursorStreamScope,
-    pub display_id: Option<u16>,
-    #[serde(with = "u64_decimal")]
-    pub binding_generation: u64,
-    #[serde(with = "u64_decimal")]
-    pub epoch: u64,
-    #[serde(with = "u64_decimal")]
-    pub sequence: u64,
-    pub visible: bool,
-    pub x_norm: u16,
-    pub y_norm: u16,
-    #[serde(with = "u64_decimal")]
-    pub shape_id: u64,
-    pub shape: Option<CursorBitmap>,
-}
-
-/// 旧版 CursorShape 也使用同一套无损 JS 投影，不能退回原始 u64 serde。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct WebCursorShapeEvent {
-    #[serde(with = "u64_decimal")]
-    pub shape_id: u64,
-    pub visible: bool,
-    pub width: u16,
-    pub height: u16,
-    pub hotspot_x: u16,
-    pub hotspot_y: u16,
-    pub rgba_pixels: Vec<u8>,
-}
-
-impl From<&CursorShapeUpdate> for WebCursorShapeEvent {
-    fn from(update: &CursorShapeUpdate) -> Self {
-        Self {
-            shape_id: update.shape_id,
-            visible: update.visible,
-            width: update.width,
-            height: update.height,
-            hotspot_x: update.hotspot_x,
-            hotspot_y: update.hotspot_y,
-            rgba_pixels: update.rgba_pixels.clone(),
-        }
-    }
-}
-
-/// 扩展能力的 JS 投影同时保留原字段，并给出现代能力与旧后端推断结果。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct WebPeerCapabilitiesEvent {
-    #[serde(with = "u64_decimal")]
-    pub feature_bits: u64,
-    pub hw_encode: bool,
-    pub capture_backend: String,
-    pub capture_backend_label: String,
-    pub cursor_presentation_supported: bool,
-    pub legacy_capture_mode: Option<CursorCaptureMode>,
-}
-
-/// 需要规范化的光标相关控制消息；其他控制消息继续使用协议原生 serde 形态。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum WebCursorControlEvent {
-    CursorPresentationChanged(WebCursorPresentationEvent),
-    CursorState(WebCursorStateEvent),
-    CursorShape(WebCursorShapeEvent),
-    PeerCapabilitiesExt(WebPeerCapabilitiesEvent),
-}
-
-/// 返回现代光标协议能力及旧版后端采集形态，避免新主机的 `SCK` 标签覆盖明确协商结果。
-pub fn cursor_negotiation_for_peer(
-    peer_ext: Option<&PeerCapabilitiesExtInfo>,
-) -> (bool, Option<CursorCaptureMode>) {
-    let supported = peer_ext.is_some_and(|ext| ext.supports(FEAT_CURSOR_PRESENTATION));
-    let legacy_capture_mode = if supported {
-        None
-    } else {
-        peer_ext.and_then(|ext| {
-            CursorBackendCapabilities::legacy_capture_mode_for_backend(ext.capture_backend.trim())
-        })
-    };
-    (supported, legacy_capture_mode)
-}
-
-/// 提取显示器流的便捷身份；独立应用流不伪装成桌面显示器，避免污染主画布光标。
-fn cursor_scope_identity(scope: &CursorStreamScope) -> (Option<u16>, u64) {
-    match scope {
-        CursorStreamScope::Display {
-            display_id,
-            binding_generation,
-        } => (Some(*display_id), *binding_generation),
-        CursorStreamScope::AppWindow { generation, .. } => (None, *generation),
-    }
-}
-
-/// 将现代/旧版光标控制消息转换为稳定的 JS 事件，保留位图、热点、可见性与流代次。
-pub fn normalize_cursor_control_message(msg: &ControlMessage) -> Option<WebCursorControlEvent> {
-    match msg {
-        ControlMessage::CursorPresentationChanged(update) => {
-            let CursorPresentationUpdate {
-                stream,
-                epoch,
-                requested_mode,
-                capture_mode,
-                effective_mode,
-                effective_from_frame_seq,
-                fallback_reason,
-            } = update;
-            let (display_id, binding_generation) = cursor_scope_identity(stream);
-            Some(WebCursorControlEvent::CursorPresentationChanged(
-                WebCursorPresentationEvent {
-                    stream: WebCursorStreamScope::from(stream),
-                    display_id,
-                    binding_generation,
-                    epoch: *epoch,
-                    requested_mode: *requested_mode,
-                    capture_mode: *capture_mode,
-                    embedded: *capture_mode == CursorCaptureMode::Embedded,
-                    effective_mode: *effective_mode,
-                    effective_from_frame_seq: *effective_from_frame_seq,
-                    fallback_reason: *fallback_reason,
-                },
-            ))
-        }
-        ControlMessage::CursorState(update) => {
-            let CursorStateUpdate {
-                stream,
-                epoch,
-                sequence,
-                visible,
-                x_norm,
-                y_norm,
-                shape_id,
-                shape,
-            } = update;
-            let (display_id, binding_generation) = cursor_scope_identity(stream);
-            Some(WebCursorControlEvent::CursorState(WebCursorStateEvent {
-                stream: WebCursorStreamScope::from(stream),
-                display_id,
-                binding_generation,
-                epoch: *epoch,
-                sequence: *sequence,
-                visible: *visible,
-                x_norm: *x_norm,
-                y_norm: *y_norm,
-                shape_id: *shape_id,
-                shape: shape.clone(),
-            }))
-        }
-        ControlMessage::CursorShape(update) => Some(WebCursorControlEvent::CursorShape(
-            WebCursorShapeEvent::from(update),
-        )),
-        ControlMessage::PeerCapabilitiesExt {
-            feature_bits,
-            hw_encode,
-            capture_backend,
-        } => {
-            let info = PeerCapabilitiesExtInfo {
-                feature_bits: *feature_bits,
-                hw_encode: *hw_encode,
-                capture_backend: capture_backend.clone(),
-            };
-            let (supported, legacy_capture_mode) = cursor_negotiation_for_peer(Some(&info));
-            Some(WebCursorControlEvent::PeerCapabilitiesExt(
-                WebPeerCapabilitiesEvent {
-                    feature_bits: *feature_bits,
-                    hw_encode: *hw_encode,
-                    capture_backend: capture_backend.clone(),
-                    capture_backend_label: capture_backend.clone(),
-                    cursor_presentation_supported: supported,
-                    legacy_capture_mode,
-                },
-            ))
-        }
-        _ => None,
-    }
-}
-
-/// 将光标控制消息转为主机端可测试的 JSON；所有 64 位身份均已转为十进制字符串。
-pub fn cursor_control_message_to_json(
-    msg: &ControlMessage,
-) -> Result<Option<serde_json::Value>, String> {
-    normalize_cursor_control_message(msg)
-        .map(|event| {
-            serde_json::to_value(event)
-                .map_err(|err| format!("转换光标控制事件到 JSON 失败：{err}"))
-        })
-        .transpose()
-}
-
-/// Iroh 与 WebRTC 共用的 JS 转换入口，避免两条传输路径的 u64 序列化行为不一致。
-/// 直接序列化 DTO，不能经过 JSON Value（默认 serializer 会把对象变成 ES Map）。
-#[cfg(target_arch = "wasm32")]
-pub fn control_message_to_js(msg: &ControlMessage) -> Result<wasm_bindgen::JsValue, String> {
-    if let Some(event) = normalize_cursor_control_message(msg) {
-        serde_wasm_bindgen::to_value(&event)
-            .map_err(|err| format!("转换光标控制事件到 JS 对象失败：{err}"))
-    } else {
-        serde_wasm_bindgen::to_value(msg)
-            .map_err(|err| format!("转换控制消息到 JS 对象失败：{err}"))
-    }
 }
 
 fn default_client_name() -> String {
@@ -455,7 +281,7 @@ impl WebConnectConfig {
 
     /// 构造标准 `nndesk/1` Plane 0 握手首包 `ControlMessage::Hello`。
     pub fn build_hello(&self) -> ControlMessage {
-        let supported_codecs = if self.supports_hevc {
+        let supported_codecs = if self.supports_hevc && !self.text_mode {
             vec![VideoCodecKind::Hevc, VideoCodecKind::H264]
         } else {
             vec![VideoCodecKind::H264]
@@ -465,9 +291,14 @@ impl WebConnectConfig {
             supports_yuv444: false,
             supports_hdr10: false,
             yuv444_hdr_mutually_exclusive: true,
-            max_width: 3840,
-            max_height: 2160,
-            max_fps: self.target_fps.clamp(15, 144),
+            max_width: if self.text_mode { 2560 } else { 3840 },
+            max_height: if self.text_mode { 1440 } else { 2160 },
+            // 文字模式起步 30 帧，仍允许会话内切到 60 帧。
+            max_fps: if self.text_mode {
+                60
+            } else {
+                self.target_fps.clamp(15, 144)
+            },
             supports_virtual_display: true,
             supports_opus_audio: self.audio_enabled,
             supports_true_opus: self.audio_enabled,
@@ -527,10 +358,15 @@ impl WebConnectConfig {
         let max_kbps = self.max_bitrate_kbps.clamp(1_000, 150_000);
         ControlMessage::UpdateProfile(StreamProfile {
             quality_preset: QualityPreset::Balanced,
-            target_fps: self.target_fps.clamp(15, 144),
+            target_fps: if self.text_mode {
+                30
+            } else {
+                self.target_fps.clamp(15, 144)
+            },
             min_bitrate_kbps: 1_500.min(max_kbps),
             max_bitrate_kbps: max_kbps,
-            preferred_codec: if self.supports_hevc {
+            bitrate_mode: BitrateMode::Auto,
+            preferred_codec: if self.supports_hevc && !self.text_mode {
                 VideoCodecKind::Hevc
             } else {
                 VideoCodecKind::H264
@@ -543,7 +379,14 @@ impl WebConnectConfig {
         })
     }
 
-    /// 构造浏览器端扩展能力声明；光标位在现代呈现/状态事件及旧端推断接线后显式宣告。
+    /// 构造同账号显式接管请求；仅在用户确认接管弹窗后的重试路径调用，绝不影响常规建链。
+    pub fn build_takeover_request(&self) -> ControlMessage {
+        ControlMessage::SessionTakeoverRequest {
+            force_replace_desktop: true,
+        }
+    }
+
+    /// 构造浏览器端扩展能力声明；光标位与同账号接管位在对应接线完成后显式宣告。
     pub fn build_peer_capabilities_ext(&self) -> ControlMessage {
         ControlMessage::PeerCapabilitiesExt {
             feature_bits: FEAT_DIAG_PROBE
@@ -551,7 +394,8 @@ impl WebConnectConfig {
                 | FEAT_MOBILE_VIEWPORT_FIT
                 | FEAT_APPS_CATALOG_V2
                 | FEAT_WEBRTC_SIGNAL
-                | FEAT_CURSOR_PRESENTATION,
+                | FEAT_CURSOR_PRESENTATION
+                | FEAT_SAME_ACCOUNT_TAKEOVER,
             hw_encode: false,
             capture_backend: "webcodecs".to_owned(),
         }

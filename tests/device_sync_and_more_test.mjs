@@ -12,9 +12,13 @@ import {
   isCurrentAuthGeneration,
   renameHostDevice,
   renameLocalBrowserDevice,
+  resetAccountSessionUi,
+  restoreLoggedOutSession,
   stopAccountSyncTimer,
   syncAccountAndDevices,
   toggleFavoriteHostDevice,
+  wireTextModePreference,
+  wireDeviceSessionButtons,
 } from "../web/ui_console.js";
 import {
   LOCAL_BROWSER_KEY,
@@ -23,9 +27,9 @@ import {
   formatLocalTimestamp,
   heartbeatDevice,
   logoutAccount,
+  loadServerSettings,
   patchDevice,
   projectAccountDevices,
-  registerBrowserController,
   registerDevice,
 } from "../web/api.js";
 import {
@@ -284,7 +288,7 @@ test("projectAccountDevices 忽略大小写重复的本机 controller", () => {
   assert.equal(moreDevices[1].name, "其他控制器");
 });
 
-test("registerBrowserController 在请求体中声明 client_kind 为 web", async () => {
+test("registerDevice 在请求体中声明 client_kind 为 web", async () => {
   let requestBody;
   const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   Object.defineProperty(globalThis, "navigator", {
@@ -296,7 +300,7 @@ test("registerBrowserController 在请求体中声明 client_kind 为 web", asyn
       requestBody = JSON.parse(init.body);
       return jsonResponse({ status: "ok" });
     }, async () => {
-      await registerBrowserController("https://desk.example", "token-a", "browser-ep", "Chrome", "https://desk.example/relay");
+      await registerDevice("https://desk.example", "token-a", "browser-ep", "Chrome", "https://desk.example/relay");
     });
   } finally {
     if (previousNavigator) Object.defineProperty(globalThis, "navigator", previousNavigator);
@@ -345,7 +349,7 @@ test("迟到的旧账号登出响应不会清除随后登录的新会话", async
 });
 
 test("账号会话代次递增后拒绝旧响应", () => {
-  const state = { authGeneration: 8 };
+  const state = { sessionGeneration: 8 };
   assert.equal(isCurrentAuthGeneration(state, 8), true);
   assert.equal(advanceAuthGeneration(state), 9);
   assert.equal(isCurrentAuthGeneration(state, 8), false);
@@ -377,7 +381,6 @@ function makeSyncState(overrides = {}) {
   return {
     settings: { serverUrl: "https://desk.example", relayUrl: "" },
     auth: { token: "token-a", serverUrl: "https://desk.example", user: { username: "alice" } },
-    authGeneration: 0,
     sessionGeneration: 0,
     mutationVersion: 0,
     devices: [],
@@ -489,7 +492,7 @@ test("patchDevice 外部取消保持可区分的 AbortError", async () => {
 test("registerDevice 与 heartbeatDevice 返回解析记录且对旧版空响应回退 null", async () => {
   await withFetch(async () => jsonResponse({}), async () => {
     assert.equal(
-      await registerBrowserController("https://desk.example", "token-a", "local-ep", "Chrome", ""),
+      await registerDevice("https://desk.example", "token-a", "local-ep", "Chrome", ""),
       null
     );
     assert.equal(await heartbeatDevice("https://desk.example", "token-a", "local-ep", ""), null);
@@ -1186,6 +1189,12 @@ function createFakeElement(tagName = "div") {
       html = String(value ?? "");
       if (!html) element.children = [];
     },
+    replaceChildren(...nodes) {
+      html = "";
+      element.children = nodes.map((node) =>
+        typeof node === "string" ? { tagName: "#text", textContent: node } : node
+      );
+    },
     classList: {
       add: (token) => classes.add(token),
       remove: (token) => classes.delete(token),
@@ -1357,4 +1366,100 @@ test("本机浏览器选择跨 EndpointId 初始化保持且切换视图清除�
       dom.restore();
     }
   });
+});
+
+test("清晰文字初始关闭，快速连接和设备列表共享浏览器上次选择", async () => {
+  await withLocalStorage(async (storage) => {
+    const dom = installFakeDom(["sidebar-device-list", "dev-workbench", "assist-text-clarity", "dev-text-clarity"]);
+    try {
+      const quick = dom.elements.get("assist-text-clarity");
+      const device = dom.elements.get("dev-text-clarity");
+      const open = () => {
+        const state = makeSyncState({
+          devices: [makeHost(), makeHost({ endpoint_id: "host-2" })],
+          settings: loadServerSettings(),
+        });
+        wireTextModePreference(state);
+        return state;
+      };
+      const state = open();
+      assert.equal(quick.checked, false);
+      assert.equal(device.checked, false);
+      quick.checked = true;
+      quick.onchange();
+      assert.equal(device.checked, true);
+      for (const endpointId of ["host-1", "host-2"]) {
+        state.selectedItem = { kind: "host", endpointId };
+        renderDevices(state);
+        assert.equal(device.checked, true);
+      }
+      assert.equal(open().settings.textMode, true);
+      assert.equal(quick.checked, true);
+      device.checked = false;
+      device.onchange();
+      assert.equal(quick.checked, false);
+      assert.equal(open().settings.textMode, false);
+      assert.doesNotMatch(JSON.stringify([...storage]), /host-1|host-2|token-a/);
+    } finally {
+      dom.restore();
+    }
+  });
+});
+
+test("登出和跨账号切换只清除强制中继，保留本浏览器的画质偏好", () => {
+  const dom = installFakeDom(["assist-text-clarity", "dev-text-clarity", "assist-force-relay"]);
+  try {
+    for (const reset of [restoreLoggedOutSession, resetAccountSessionUi]) {
+      const state = makeSyncState({ settings: { textMode: true } });
+      wireTextModePreference(state);
+      dom.elements.get("assist-force-relay").checked = true;
+      reset(state);
+      assert.equal(dom.elements.get("assist-force-relay").checked, false);
+      assert.equal(dom.elements.get("assist-text-clarity").checked, true);
+      assert.equal(dom.elements.get("dev-text-clarity").checked, true);
+    }
+  } finally {
+    dom.restore();
+  }
+});
+
+test("记住画质选择不会重载其他标签的服务器和中继设置", async () => {
+  await withLocalStorage(async () => {
+    const dom = installFakeDom(["assist-text-clarity", "dev-text-clarity"]);
+    try {
+      const state = makeSyncState({ settings: { serverUrl: "https://desk.example", relayUrl: "https://relay.example" } });
+      const before = Object.freeze(state.settings);
+      wireTextModePreference(state);
+      const box = dom.elements.get("assist-text-clarity");
+      box.checked = true;
+      box.onchange();
+      assert.deepEqual(state.settings, { ...before, textMode: true });
+      assert.equal(loadServerSettings().textMode, true);
+    } finally {
+      dom.restore();
+    }
+  });
+});
+
+test("文件和仅观看入口也沿用本次文字模式，断开授权后不启动会话", () => {
+  const buttons = ["connect", "viewonly", "files", "force-relay"].map(id => "btn-dev-" + id);
+  const dom = installFakeDom(["dev-text-clarity", ...buttons]);
+  try {
+    const state = { auth: { token: "local" } };
+    const sessions = [];
+    wireDeviceSessionButtons(state, () => makeHost({ online: true }), opts => sessions.push(opts));
+    const open = id => dom.elements.get(id).onclick();
+    open(buttons[0]);
+    dom.elements.get("dev-text-clarity").checked = true;
+    buttons.forEach(open);
+    assert.deepEqual(sessions.map(s => s.textMode), [false, true, true, true, true]);
+    assert.equal(sessions[2].viewOnly, true);
+    assert.equal(sessions[3].openFilesAfter, true);
+    assert.equal(sessions[4].forceRelay, true);
+    state.auth = null;
+    open(buttons[0]);
+    assert.equal(sessions.length, 5);
+  } finally {
+    dom.restore();
+  }
 });

@@ -13,9 +13,15 @@ import { CursorOwnershipPolicy, applyCursorToCanvas } from "./cursor.js";
 import { abortLinkDiagnosis, handleDiagProbeResponse } from "./diag_probe.js";
 import { StreamingFileManager } from "./files.js";
 import { RemoteInputController } from "./input.js";
-import { DisplayVideoDecoder, OpusAudioPlayer, probeHevcSupport } from "./media.js";
+import { DisplayVideoDecoder, OpusAudioPlayer, probeHevcSupport, sessionCodecOptions } from "./media.js";
 import { SessionPopoutManager } from "./popout.js";
-import { NnDeskHybridTransport, detectBrowserOs, ensureWasmLoaded } from "./transport.js";
+import { NnDeskHybridTransport, buildProfileUpdate, detectBrowserOs, ensureWasmLoaded } from "./transport.js";
+import {
+  createTakeoverConfirmController,
+  formatTakenOverMessage,
+  isTakeoverAllowedConflict,
+} from "./takeover_modal.js";
+import { raceWithAbort } from "./webrtc_bulk.js";
 import { renderDevices, renderRecentChips, saveRecentTarget, syncAccountAndDevices, wireConsoleEvents } from "./ui_console.js";
 import {
   loadRemoteDir,
@@ -39,15 +45,18 @@ const state = {
   devicesCollapsed: false,
   moreCollapsed: true,
   registerMode: false,
-  authGeneration: 0,
+  sessionGeneration: 0,
   syncInFlight: null,
   devices: [],
   moreDevices: [],
   selectedItem: null,
   localEndpointId: "",
+  textMode: false,
+  browserSupportsHevc: false,
   hevcCapable: false,
   preferredCodec: "H264",
   hevcFallbackNotified: false,
+  connectAbort: null,
   transport: null,
   decoders: new Map(),
   audio: new OpusAudioPlayer(),
@@ -78,6 +87,7 @@ const state = {
 };
 
 let toastTimer = null;
+let takeoverModal = null;
 
 /** 在底部展示非阻塞轻量提示 Toast。 */
 function showToast(msg, ms = 2600) {
@@ -121,7 +131,8 @@ function isInputCaptured() {
     $("popover-network").hidden &&
     $("popover-control").hidden &&
     $("file-drawer").hidden &&
-    $("connecting-card").hidden
+    $("connecting-card").hidden &&
+    !takeoverModal?.isOpen()
   );
 }
 
@@ -212,24 +223,13 @@ function cycleDisplay(step) {
 function sendQualityProfile(maxBitrateKbps = null, targetFps = null, codec = null) {
   if (typeof maxBitrateKbps === "number" && maxBitrateKbps > 0) state.qualityProfile.maxBitrateKbps = maxBitrateKbps;
   if (typeof targetFps === "number" && targetFps > 0) state.qualityProfile.targetFps = targetFps;
-  if (codec === "Hevc" && state.hevcCapable) state.preferredCodec = "Hevc";
+  if (codec === "Hevc" && !state.textMode && state.hevcCapable) state.preferredCodec = "Hevc";
   else if (codec === "H264") state.preferredCodec = "H264";
-  const { maxBitrateKbps: kbps, targetFps: fps } = state.qualityProfile;
-  const preferred = state.preferredCodec === "Hevc" && state.hevcCapable ? "Hevc" : "H264";
-  state.transport?.sendControlMsg({
-    UpdateProfile: {
-      quality_preset: kbps >= 25000 ? "Ultra" : kbps >= 12000 ? "Balanced" : "Smooth",
-      target_fps: fps,
-      min_bitrate_kbps: Math.min(2000, kbps),
-      max_bitrate_kbps: kbps,
-      preferred_codec: preferred,
-      chroma: "Yuv420",
-      color_depth: "Bit8",
-      cursor_mode: "DesktopLocal",
-      audio_enabled: state.audio.enabled,
-      clipboard_sync: true,
-    },
-  });
+  state.transport?.sendControlMsg(buildProfileUpdate({
+    ...state.qualityProfile,
+    useHevc: state.hevcCapable && state.preferredCodec === "Hevc",
+    audioEnabled: state.audio.enabled,
+  }));
 }
 
 /** 启动拖拽或选取的大文件 64 KiB 真流式上传（受 `canMutateRemote` 门禁保护）。 */
@@ -296,9 +296,6 @@ function handleControlEvent(msg) {
   } else if (msg.AppsCatalogV2) {
     state.appsV2 = msg.AppsCatalogV2.apps || [];
     renderAppsV2List(state, closePopovers, showToast);
-  } else if (msg.InstalledAppsList) {
-    state.appsV2 = (msg.InstalledAppsList.apps || []).map((a) => ({ ...a, english_name: null, is_running: false, window_titles: [] }));
-    renderAppsV2List(state, closePopovers, showToast);
   } else if (msg.MobileViewportFitAck) {
     state.mobileFitActive = Boolean(msg.MobileViewportFitAck.active);
     syncControlCenterVisuals(state);
@@ -309,11 +306,17 @@ function handleControlEvent(msg) {
 }
 
 /** 发起远程会话连接，保留分享 PIN 的显式来源；失败时彻底退回控制台，避免黑屏画布卡死。 */
-async function startSession({
-  rawTarget, credential = "", authMethod = "", relayUrlOverride = "",
-  hostNameHint = "", viewOnly = false, forceRelay = false, openFilesAfter = false,
-}) {
+async function startSession(sessionOpts) {
+  const {
+    rawTarget, credential = "", authMethod = "", relayUrlOverride = "",
+    hostNameHint = "", viewOnly = false, forceRelay = false, openFilesAfter = false,
+    textMode = false, forceTakeover = false,
+  } = sessionOpts;
+  takeoverModal?.close();
   closeSession(false);
+  // 关闭会话时即使 WASM 仍在加载、传输对象尚未创建，也要作废本次拨号。
+  const attempt = new AbortController();
+  state.connectAbort = attempt;
   $("session-view").hidden = false;
   $("connecting-card").hidden = false;
   $("connecting-title").textContent = hostNameHint ? `正在连接 ${hostNameHint}` : "正在连接远端主机";
@@ -323,11 +326,14 @@ async function startSession({
 
   state.grantedFullControl = true;
   state.viewOnly = viewOnly;
+  state.textMode = textMode;
+  if (textMode) state.qualityProfile.targetFps = 30;
   syncMutationControls(state);
   updateSignalAndHud(state);
 
   try {
-    const wasm = await ensureWasmLoaded();
+    const wasm = await raceWithAbort(ensureWasmLoaded(), attempt.signal);
+    if (attempt.signal.aborted) return;
     const identity = wasm.get_or_create_browser_identity();
     state.localEndpointId = identity.endpoint_id;
     $("local-ep-display").value = identity.endpoint_id;
@@ -340,6 +346,7 @@ async function startSession({
       },
     });
 
+    Object.assign(state, sessionCodecOptions(state.browserSupportsHevc, textMode));
     const transport = new NnDeskHybridTransport({
       getActiveDisplayId: () => state.activeDisplayId,
       onStep: (_s, detail) => { $("connecting-detail").textContent = detail; },
@@ -357,9 +364,34 @@ async function startSession({
         if (reason && reason !== "soft_timeout") showToast("P2P 通道中断，已无缝热回退至加密中继");
         updateSignalAndHud(state);
       },
-      onDisconnected: (reason) => {
-        // 远端断连不等待用户点击返回：立即作废解码代次并停掉所有已排程音频，防止残留声音。
+      onTakenOver: ({ byClientName }) => {
+        // 被接管后立即停音视频、释放输入并销毁解码器，同时切换顶栏与 HUD 为中性终止态，严禁自动重连。
+        if (state.timerInterval) clearInterval(state.timerInterval);
+        state.timerInterval = null;
+        state.files?.abortAll();
+        state.input?.releaseAllModifiers();
+        state.input?.destroy();
+        state.input = null;
         state.audio.stop();
+        for (const dec of state.decoders.values()) dec.close();
+        state.decoders.clear();
+        state.telemetry = { linkMode: "taken_over", p2pActive: false, rttMs: 0, hostEncodeMs: 0 };
+        updateSignalAndHud(state);
+        resetCursorOwnership();
+        closePopovers();
+        closeFileDrawer();
+        $("stage-banner-text").textContent = formatTakenOverMessage(byClientName);
+        $("btn-banner-action").textContent = "返回控制台";
+        $("btn-banner-action").onclick = () => closeSession(true);
+        $("stage-banner").hidden = false;
+      },
+      onDisconnected: (reason) => {
+        // 远端断连不等待用户点击返回：立即停计时器、作废解码代次并停掉已排程音频，HUD 切为已断开。
+        if (state.timerInterval) clearInterval(state.timerInterval);
+        state.timerInterval = null;
+        state.audio.stop();
+        state.telemetry = { linkMode: "disconnected", p2pActive: false, rttMs: 0, hostEncodeMs: 0 };
+        updateSignalAndHud(state);
         resetCursorOwnership();
         $("stage-banner-text").textContent = `连接已断开：${reason || "远端结束会话"}`;
         $("btn-banner-action").textContent = "返回控制台";
@@ -367,17 +399,18 @@ async function startSession({
         $("stage-banner").hidden = false;
         state.input?.releaseAllModifiers();
       },
-    });
+    }, wasm);
     state.transport = transport;
 
-    const { bootstrap } = await transport.connect({
+    const connecting = transport.connect({
       endpointId, relayUrls: safeRelayUrls, authMethod: effectiveAuthMethod, credential: effectiveCred,
-      viewOnly, forceRelay, supportsHevc: state.hevcCapable, audioEnabled: true,
+      viewOnly, forceRelay, textMode, forceTakeover, supportsHevc: state.hevcCapable, audioEnabled: true,
       maxBitrateKbps: state.qualityProfile.maxBitrateKbps, targetFps: state.qualityProfile.targetFps,
       customIce: state.settings.customIceUrl
         ? { url: state.settings.customIceUrl, username: state.settings.customIceUser, credential: state.settings.customIceCredential }
         : null,
     });
+    const { bootstrap } = await raceWithAbort(connecting, attempt.signal);
     if (state.transport !== transport || transport.closed) {
       transport.close(false);
       return;
@@ -392,7 +425,6 @@ async function startSession({
     state.cursor.setPeerCapabilities(bootstrap.peer_ext, {
       displayId: state.activeDisplayId,
       presentationSupported: bootstrap.cursor_presentation_supported,
-      legacyCaptureMode: bootstrap.legacy_cursor_capture_mode,
     }, $("remote-canvas"));
     if (bootstrap.negotiated?.target_fps) state.qualityProfile.targetFps = bootstrap.negotiated.target_fps;
     $("sess-host-name").textContent = state.remoteHostName;
@@ -412,10 +444,20 @@ async function startSession({
     if (!isTouch) state.input?.focusIme();
     if (openFilesAfter) openFileDrawer();
   } catch (err) {
-    if (err?.message === "连接已取消") return;
+    if (attempt.signal.aborted || err?.message === "连接已取消") return;
     $("connecting-card").hidden = true;
     closeSession(true);
+    if (isTakeoverAllowedConflict(err)) {
+      takeoverModal?.open({
+        holderName: err.holderName,
+        reason: err.reason,
+        retryOpts: { ...sessionOpts, forceTakeover: true },
+      });
+      return;
+    }
     showToast(`连接失败：${err?.message || err}`, 4200);
+  } finally {
+    if (state.connectAbort === attempt) state.connectAbort = null;
   }
 }
 
@@ -426,6 +468,7 @@ function mountSessionControllers() {
     getHostName: () => state.remoteHostName,
     getActiveDisplayId: () => state.activeDisplayId,
     getRemoteOs: () => state.remoteOs,
+    getMacWheelPercent: () => state.settings.macWheelPercent,
     getTransport: () => state.transport,
     isViewOnly: () => !canMutateRemote(),
     shouldSwapCtrlCmd: () => state.settings.swapCtrlCmd !== false,
@@ -444,6 +487,7 @@ function mountSessionControllers() {
     onPopupClipboardText: (text) => state.input?.pushExplicitClipboardText(text),
     onFramePresented: (dispId, frameSeq) => {
       if (dispId !== state.activeDisplayId) return;
+      state.decoders.get(dispId)?.markPresented();
       applyCursorCss(state.cursor.onFramePresented(frameSeq));
     },
   });
@@ -453,6 +497,7 @@ function mountSessionControllers() {
     canvas: $("remote-canvas"), imeInput: $("ime-proxy"),
     getTransport: () => state.transport, getActiveDisplayId: () => state.activeDisplayId,
     getRemoteOs: () => state.remoteOs, getLocalOs: () => detectBrowserOs(),
+    getMacWheelPercent: () => state.settings.macWheelPercent,
     isSessionActive: () => isInputCaptured(), isViewOnly: () => !canMutateRemote(),
     shouldSwapCtrlCmd: () => state.settings.swapCtrlCmd !== false,
     onLocalShortcut: (code) => {
@@ -471,6 +516,8 @@ function mountSessionControllers() {
 
 /** 彻底关闭当前会话并回收所有解码器、弹出窗、输入监听器与 QUIC/WebRTC 资源。 */
 function closeSession(hideView = true) {
+  state.connectAbort?.abort();
+  state.connectAbort = null;
   abortLinkDiagnosis(state);
   if (state.timerInterval) clearInterval(state.timerInterval);
   state.timerInterval = null;
@@ -499,6 +546,16 @@ function closeSession(hideView = true) {
 async function bootstrapApp() {
   applyTheme(state.settings.theme);
   $("set-swap-mod").checked = state.settings.swapCtrlCmd !== false;
+  takeoverModal = createTakeoverConfirmController({
+    backdrop: $("modal-takeover-confirm"),
+    form: $("form-takeover-confirm"),
+    holderEl: $("takeover-holder-name"),
+    reasonEl: $("takeover-reason"),
+    confirmBtn: $("btn-takeover-confirm"),
+    cancelBtn: $("btn-takeover-cancel"),
+    closeBtn: $("modal-takeover-confirm")?.querySelector?.('[data-modal-close="takeover"]'),
+    onConfirm: (retryOpts) => startSession(retryOpts),
+  });
   wireConsoleEvents({ state, applyTheme, showToast, startSession });
   wireSessionEvents({
     state, showToast, closeSession, openPopover, closePopovers, openFileDrawer, closeFileDrawer,
@@ -509,12 +566,11 @@ async function bootstrapApp() {
   window.addEventListener("beforeunload", () => closeSession(false));
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).catch(() => {});
 
-  state.hevcCapable = await probeHevcSupport();
-  state.preferredCodec = state.hevcCapable ? "Hevc" : "H264";
+  state.browserSupportsHevc = await probeHevcSupport();
   const hasWebCodecs = typeof VideoDecoder !== "undefined";
   $("cap-webcodecs-dot").className = `dot${hasWebCodecs ? " online" : " warning"}`;
   $("cap-webcodecs").textContent = hasWebCodecs
-    ? `WebCodecs 硬解：已就绪（${state.hevcCapable ? "HEVC + H.264" : "H.264"}）`
+    ? `WebCodecs 已就绪（${state.browserSupportsHevc ? "HEVC + H.264" : "H.264"}）`
     : "WebCodecs：需在 HTTPS 或 localhost 安全上下文运行";
   const hasFsa = typeof window.showSaveFilePicker === "function";
   $("cap-fsa-dot").className = `dot${hasFsa ? " online" : ""}`;
